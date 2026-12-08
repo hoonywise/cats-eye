@@ -287,16 +287,18 @@ def _move(
     if new_due < now:
         return state, "that time has already passed"
     end = _end_of_day(now, tz)
-    taken = _taken_slots(state.runs, job.key)
-    left = [s for s in times.slots(job, now, end, tz) if s < end and s not in taken]
+    to_come = _runs_to_come_today(state, job, now, end, tz)
     if from_ is not None:
         slot = times.local_to_utc(today, from_, tz)
-        if slot not in left:
+        if slot not in to_come:
             return state, f"it has no run at {from_text} left today"
-    elif left:
-        slot = left[0]
+    elif to_come:
+        slot = min(to_come, key=lambda s: (to_come[s], s))
     else:
         return state, "it has no run left today"
+    # Two runs at one moment would make the catch-up rule call one of them missed.
+    if any(due == new_due for other, due in to_come.items() if other != slot):
+        return state, "it already has a run at that time"
 
     earlier = {c.id for c in _unused(state.changes, job.key, "move") if c.slot == slot}
     if earlier:
@@ -338,6 +340,27 @@ def _taken_slots(runs: Iterable[Run], job_key: str) -> set[datetime]:
 
 def _unused(changes: Iterable[Change], job_key: str, kind: str) -> list[Change]:
     return [c for c in changes if c.job_key == job_key and c.kind == kind and not c.used]
+
+
+def _runs_to_come_today(
+    state: State, job: Job, now: datetime, end: datetime, tz: tzinfo
+) -> dict[datetime, datetime]:
+    """The job's runs still to come today: each slot, with the moment its run would start.
+
+    These are its rule times later than now that have no run, and the slots of its unused moves
+    whose new time is later than now (their rule time may have passed).
+    """
+    taken = _taken_slots(state.runs, job.key)
+    moved = {
+        c.slot: c.new_due_at
+        for c in _unused(state.changes, job.key, "move")
+        if c.slot is not None and c.new_due_at is not None and c.slot not in taken
+    }
+    to_come = {
+        slot: slot for slot in times.slots(job, now, end, tz) if slot < end and slot not in taken
+    }
+    to_come.update((slot, due) for slot, due in moved.items() if due > now)
+    return to_come
 
 
 def _first_open_slot(

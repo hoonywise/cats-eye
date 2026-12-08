@@ -185,6 +185,8 @@ def test_a_move_to_a_time_when_the_job_was_off_does_not_count():
     w.to(local(8, 20))
     turned_on = replace(w.state.jobs["build"], on=True, on_since=local(8, 20))
     w.state = replace(w.state, jobs={"build": turned_on})
+    w.to(local(9))
+    assert w.request("move", "build", to="11:00") == "it has no run left today"
     w.to(local(23, 59))
     assert w.runs("build") == []  # 8:15 was before it was turned on, and 8:45 had moved
 
@@ -378,6 +380,59 @@ def test_a_move_with_a_time_that_does_not_fit(args, reason):
     assert w.state.changes == ()
 
 
+@pytest.mark.parametrize("pick", [{}, {"from": "08:45"}])
+def test_a_moved_run_still_to_come_can_be_moved_again(pick):
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.request("move", "build", to="10:30")
+    w.to(local(9))  # 8:45 has passed, but its run is still to come at 10:30
+    assert w.request("move", "build", to="11:00", **pick) is None
+    w.to(local(10, 30))
+    assert w.runs("build") == []
+    w.to(local(11))
+    assert [(r.slot, r.due_at, r.state) for r in w.runs("build")] == [
+        (local(8, 45), local(11), "running")
+    ]
+
+
+def test_a_move_picks_the_run_that_would_start_first():
+    w = World(job("build", start=at("08:45", "12:00")), start=local(8))
+    w.request("move", "build", to="13:00")  # the 8:45 run now starts at 13:00
+    assert w.request("move", "build", to="11:00") is None  # so this one is the 12:00 run
+    assert {(c.slot, c.new_due_at) for c in w.state.changes} == {
+        (local(8, 45), local(13)),
+        (local(12), local(11)),
+    }
+
+
+@pytest.mark.parametrize(
+    "rule, first, then",
+    [
+        (at("08:45", "10:30"), None, {"to": "10:30"}),  # onto its own 10:30 run
+        (at("08:45", "12:00"), {"to": "10:00", "from": "12:00"}, {"to": "10:00"}),  # onto a move
+    ],
+)
+def test_a_move_onto_the_jobs_own_run_is_refused(rule, first, then):
+    w = World(job("build", start=rule), start=local(8))
+    if first is not None:
+        assert w.request("move", "build", **first) is None
+    before = w.state.changes
+    assert w.request("move", "build", **then) == "it already has a run at that time"
+    assert w.state.changes == before
+
+
+def test_a_move_onto_a_time_whose_run_moved_away_is_allowed():
+    w = World(job("build", start=at("08:45", "10:30")), start=local(8))
+    assert w.request("move", "build", to="12:00", **{"from": "10:30"}) is None
+    assert w.request("move", "build", to="10:30") is None  # nothing starts at 10:30 any more
+    w.to(local(10, 30))
+    w.finish("build")
+    w.to(local(12))
+    assert [(r.slot, r.due_at, r.state) for r in w.runs("build")] == [
+        (local(8, 45), local(10, 30), "succeeded"),
+        (local(10, 30), local(12), "running"),
+    ]
+
+
 def test_midnight_is_not_left_today():
     w = World(job("night", start=at("00:00")), start=local(8))
     assert w.request("move", "night", to="10:30") == "it has no run left today"
@@ -399,6 +454,7 @@ def test_a_second_move_of_the_same_run_replaces_the_first():
     w = World(job("build", start=at("08:45")), start=local(8))
     w.request("move", "build", to="10:30")
     w.request("move", "build", to="11:00")
+    assert w.request("move", "build", to="11:00") is None  # its own time is not another run
     (change,) = w.state.changes
     assert (change.slot, change.new_due_at, change.expires_at) == (
         local(8, 45),
