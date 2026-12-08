@@ -57,8 +57,11 @@ def tick(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]]:
             break
     else:
         raise RuntimeError(f"the rules did not settle after {_MAX_PASSES} passes at {now}")
-    if now > state.scheduled_through:
-        state = replace(state, scheduled_through=now)
+    # Only now, with every pass done, are expired changes dropped: a change's slot is never
+    # later than its expiry, so `scheduled_through = now` has already gone past it. Dropping one
+    # inside the loop would let a later pass see its slot again, with the old scheduled_through.
+    changes = tuple(c for c in state.changes if c.expires_at > now)
+    state = replace(state, changes=changes, scheduled_through=max(now, state.scheduled_through))
     return state, effects
 
 
@@ -100,9 +103,7 @@ def _due_runs(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effe
             made, used_here = _due_for(job, state, now, tz, ids)
             runs += made
             used |= used_here
-    changes = tuple(
-        replace(c, used=True) if c.id in used else c for c in state.changes if c.expires_at > now
-    )
+    changes = tuple(replace(c, used=True) if c.id in used else c for c in state.changes)
     return replace(state, runs=tuple(runs), changes=changes), []
 
 
@@ -131,8 +132,11 @@ def _due_for(
     )
     due.sort(key=lambda d: (d[1], d[0]))
 
-    # Each slot appears once in `due`. The catch-up rule picks the latest one not skipped.
+    # Each slot appears once in `due`. The catch-up rule considers the latest one not skipped.
+    # Only one run of the pass may reach the jobs after it: that one, or the latest skipped run
+    # when every run of the pass is skipped by the owner.
     latest = next((slot for slot, _, _ in reversed(due) if slot not in skips), None)
+    reaches_followers = latest if latest is not None or not due else due[-1][0]
     busy = any(r.job_key == job.key and r.state in ACTIVE for r in state.runs)
     used = {move.id for _, _, move in due if move is not None}
     made: list[Run] = []
@@ -140,7 +144,8 @@ def _due_for(
         fields: dict[str, Any]
         if slot in skips:
             used.add(skips[slot].id)
-            fields = _ended(RunState.SKIPPED, SKIPPED_BY_OWNER, now)
+            done = slot != reaches_followers
+            fields = _ended(RunState.SKIPPED, SKIPPED_BY_OWNER, now, followers_done=done)
         elif slot != latest:
             fields = _ended(RunState.MISSED, NOT_RUNNING, now, followers_done=True)
         elif now - due_at > timedelta(seconds=job.if_missed_s):
@@ -252,10 +257,14 @@ def _skip(
         slot = None
         expires = _end_of_day(now, tz)
     else:
-        # The next rule time that has no run yet; one moved earlier may already have run.
-        slot = _first_open_slot(job, now, _taken_slots(state.runs, job.key), tz)
-        if slot is None:
-            return state, "it has no run coming up"
+        # The run that starts next, as `move` picks it; with none left today, a later day's.
+        to_come = _runs_to_come_today(state, job, now, _end_of_day(now, tz), tz)
+        if to_come:
+            slot = _starts_first(to_come)
+        else:
+            slot = _first_open_slot(job, now, _taken_slots(state.runs, job.key), tz)
+            if slot is None:
+                return state, "it has no run coming up"
         expires = slot + timedelta(days=1)
     if any(c.slot == slot for c in _unused(state.changes, job.key, "skip")):
         return state, "that run is already going to be skipped"
@@ -293,7 +302,7 @@ def _move(
         if slot not in to_come:
             return state, f"it has no run at {from_text} left today"
     elif to_come:
-        slot = min(to_come, key=lambda s: (to_come[s], s))
+        slot = _starts_first(to_come)
     else:
         return state, "it has no run left today"
     # Two runs at one moment would make the catch-up rule call one of them missed.
@@ -361,6 +370,11 @@ def _runs_to_come_today(
     }
     to_come.update((slot, due) for slot, due in moved.items() if due > now)
     return to_come
+
+
+def _starts_first(to_come: dict[datetime, datetime]) -> datetime:
+    """The slot whose run would start first (ties to the earlier slot)."""
+    return min(to_come, key=lambda slot: (to_come[slot], slot))
 
 
 def _first_open_slot(

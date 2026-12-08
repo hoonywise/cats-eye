@@ -139,6 +139,30 @@ def test_runs_that_end_as_they_are_made_owe_the_jobs_after_them_only_when_latest
     ]
 
 
+def test_a_skipped_run_that_is_not_the_latest_of_its_pass_owes_nothing():
+    w = World(job("look", start=every("1h")), start=local(5, 30))
+    assert w.request("skip", "look") is None  # the 6:00 run
+    w.down_until(local(9, 10))
+    assert [(r.due_at, r.state, r.followers_done) for r in w.runs("look")] == [
+        (local(6), "skipped", True),
+        (local(7), "missed", True),
+        (local(8), "missed", True),
+        (local(9), "running", False),
+    ]
+
+
+def test_a_run_that_starts_after_downtime_keeps_its_followers_over_a_later_skip():
+    w = World(job("build", start=at("08:45", "12:00")), start=local(8))
+    w.request("move", "build", to="13:00")  # 8:45 now starts at 13:00 ...
+    w.request("skip", "build")  # ... so this skips the 12:00 run
+    w.request("move", "build", to="11:00", **{"from": "08:45"})  # then 8:45 moves before it
+    w.down_until(local(12, 10))
+    assert [(r.slot, r.due_at, r.state, r.followers_done) for r in w.runs("build")] == [
+        (local(8, 45), local(11), "running", False),
+        (local(12), local(12), "skipped", True),
+    ]
+
+
 def test_a_start_dropped_for_overlap_ends_at_once_and_owes_nothing():
     w = World(job("look", start=every("1h")), start=local(8, 59))
     w.to(local(10))
@@ -189,6 +213,65 @@ def test_a_move_to_a_time_when_the_job_was_off_does_not_count():
     assert w.request("move", "build", to="11:00") == "it has no run left today"
     w.to(local(23, 59))
     assert w.runs("build") == []  # 8:15 was before it was turned on, and 8:45 had moved
+    w.to(local(9, day=WED))
+    assert [(r.slot, r.state) for r in w.runs("build")] == [(local(8, 45, day=WED), "running")]
+
+
+def _moved_while_off() -> World:
+    """8:45 was moved to 8:15, and the job was off from 8:10 to 8:20. It is now 8:21."""
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.request("move", "build", to="08:15")
+    w.state = replace(w.state, jobs={"build": replace(w.state.jobs["build"], on=False)})
+    w.to(local(8, 20))
+    turned_on = replace(w.state.jobs["build"], on=True, on_since=local(8, 20))
+    w.state = replace(w.state, jobs={"build": turned_on})
+    w.to(local(8, 21))
+    return w
+
+
+@pytest.mark.parametrize("way", ["straight to Wednesday", "a tick at 9:00 first", "down"])
+def test_a_move_that_did_not_count_never_comes_back_as_a_missed_run(way):
+    w = _moved_while_off()
+    if way == "a tick at 9:00 first":
+        w.to(local(9))
+    if way == "down":
+        w.down_until(local(9, day=WED))
+    else:
+        w.to(local(9, day=WED))
+    assert [(r.slot, r.state) for r in w.runs("build")] == [(local(8, 45, day=WED), "running")]
+    assert w.state.changes == ()
+
+
+def test_how_often_tick_runs_does_not_change_the_result():
+    straight, with_a_stop = _moved_while_off(), _moved_while_off()
+    with_a_stop.to(local(9))
+    straight.to(local(9, day=WED))
+    with_a_stop.to(local(9, day=WED))
+    assert straight.state == with_a_stop.state
+
+
+def test_a_skip_takes_todays_moved_run_even_after_its_rule_time():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.request("move", "build", to="10:30")
+    w.to(local(9))
+    assert w.request("skip", "build") is None
+    w.to(local(10, 30))
+    assert [(r.slot, r.due_at, r.state, r.reason, r.followers_done) for r in w.runs("build")] == [
+        (local(8, 45), local(10, 30), "skipped", "skipped by the owner", False)
+    ]
+    w.to(local(8, 45, day=WED))
+    assert w.run("build").state == "running"
+
+
+def test_a_skip_takes_the_run_that_starts_first():
+    w = World(job("build", start=at("08:45", "12:00")), start=local(8))
+    w.request("move", "build", to="13:00")
+    assert w.request("skip", "build") is None
+    w.to(local(13))
+    assert [(r.slot, r.due_at, r.state) for r in w.runs("build")] == [
+        (local(12), local(12), "skipped"),
+        (local(8, 45), local(13), "running"),
+    ]
 
 
 def test_a_skipped_run_that_was_moved_is_still_skipped():
