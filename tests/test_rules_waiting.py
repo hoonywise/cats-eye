@@ -440,7 +440,12 @@ def test_the_world_fails_loudly_when_no_runner_can_die():
 # ---------------------------------------------------------------- removed jobs
 
 
-def test_a_run_of_a_removed_job_is_left_as_it_is():
+def remove(w: World, *keys: str) -> None:
+    """The jobs are gone from the jobs file, as a reload would leave them (load_jobs is later)."""
+    w.state = replace(w.state, jobs={k: j for k, j in w.state.jobs.items() if k not in keys})
+
+
+def test_the_runs_of_a_removed_job_share_nothing_wait_and_send_no_alerts():
     w = World(
         job("gone", start=at("08:00"), shares=("t",)),
         job("left", start=at("08:01"), shares=("t",)),
@@ -451,23 +456,53 @@ def test_a_run_of_a_removed_job_is_left_as_it_is():
     )
     w.to(local(8, 2))
     w.finish("again", exit_code=1)
-    w.runner_dies("gone")
-    removed = {"gone", "left", "checked", "again"}
-    kept = {key: j for key, j in w.state.jobs.items() if key not in removed}
-    w.state = replace(w.state, jobs=kept)
+    remove(w, "gone", "left", "checked", "again")
     w.to(local(8, 2))  # the tick after the reload
     assert w.run("stays").started_at == local(8, 2)
     w.to(local(11))
     assert w.states() == {
-        "gone": "running",  # its runner is silent, but nothing is judged
+        "gone": "running",  # its runner is still alive
         "left": "waiting_turn",  # it does not start or claim anything
         "stays": "running",  # what "gone" shared is free
         "checked": "waiting_check",
         "again": "retrying",
     }
     assert sum(isinstance(e, AskCheck) for e in w.effects) == 1  # 8:00, before it was removed
-    assert alerts(w) == []
-    assert rules.next_time(w.state, w.now, LA) == local(11, 1)  # only the heartbeat of "stays"
+    assert alerts(w) == []  # "left" is never late
+    assert rules.next_time(w.state, w.now, LA) == local(11, 1)  # only the heartbeats
+
+
+def test_a_removed_jobs_run_whose_runner_is_gone_is_interrupted_without_an_alert():
+    w = World(job("a", start=at("08:45"), if_interrupted="run_again"), start=local(8))
+    w.to(local(8, 45))
+    w.runner_dies("a")
+    remove(w, "a")
+    assert rules.next_time(w.state, w.now, LA) == local(8, 46)  # its heartbeat is still watched
+    w.to(local(8, 46))
+    r = w.run("a")
+    assert (r.state, r.ended_at, r.tries_used) == ("interrupted", local(8, 46), 1)
+    assert w.effects == [StartTry(r.id)]  # never started again, and nobody to email
+
+
+def test_stop_a_waiting_run_of_a_removed_job():
+    w = World(
+        job("holder", start=at("08:00"), shares=("t",)),
+        job("a", start=at("08:05"), shares=("t",)),
+        start=local(7),
+    )
+    w.to(local(8, 5))
+    remove(w, "a")
+    assert w.request("stop", "a") is None
+    assert (w.run("a").state, w.run("a").ended_at) == ("stopped", local(8, 5))
+    assert w.request("stop", "a") == 'there is no job called "a"'  # no job and nothing active
+
+
+def test_stop_a_running_run_of_a_removed_job():
+    w = World(job("a", start=at("08:45")), start=local(8))
+    w.to(local(8, 45))
+    remove(w, "a")
+    assert w.request("stop", "a") is None
+    assert (w.run("a").state, w.run("a").stop_requested) == ("running", True)  # for its runner
 
 
 # ---------------------------------------------------------------- next_time

@@ -100,6 +100,10 @@ def next_time(state: State, now: datetime, tz: tzinfo) -> datetime | None:
 def _run_moments(state: State) -> Iterator[datetime]:
     """The moments at which a phase acts on a run by itself: checks, retries, late starts and
     heartbeats. Some may have passed already."""
+    for run in state.runs:
+        if run.state is RunState.RUNNING:  # a removed job's run too: its runner can still vanish
+            yield _last_beat(run) + _HEARTBEAT_LIMIT
+            yield state.awake_since + _HEARTBEAT_LIMIT
     for run, job in _runs_with_jobs(state):
         if run.state is RunState.WAITING_CHECK:
             yield from (m for m in (run.check_next_at, run.check_deadline) if m is not None)
@@ -107,9 +111,6 @@ def _run_moments(state: State) -> Iterator[datetime]:
             yield run.retry_at
         if _may_be_late(run):
             yield run.due_at + timedelta(seconds=job.late_start_s)
-        if run.state is RunState.RUNNING:
-            yield _last_beat(run) + _HEARTBEAT_LIMIT
-            yield state.awake_since + _HEARTBEAT_LIMIT
 
 
 # ---------------------------------------------------------------- phase 1: stops
@@ -118,11 +119,12 @@ def _run_moments(state: State) -> Iterator[datetime]:
 def _stops(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]]:
     """A run waiting for its check, its turn or a retry that has a stop request becomes stopped.
 
-    A running run's stop request is for its runner, which ends the try as stopped.
+    A running run's stop request is for its runner, which ends the try as stopped. This holds
+    for a removed job's run too.
     """
     stopped = {
         run.id: replace(run, state=RunState.STOPPED, ended_at=now)
-        for run, _ in _runs_with_jobs(state)
+        for run in state.runs
         if run.stop_requested and run.state in _WAITING
     }
     return _with(state, stopped), []
@@ -134,16 +136,20 @@ def _stops(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]
 def _interrupted(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]]:
     """A running run whose runner has gone quiet. A job set to run again if interrupted waits
     its turn again, once, unless the owner asked to stop the run; any other run is interrupted.
-    Either way an alert."""
+    Either way an alert. A removed job's run is interrupted too, with no alert: there is no job
+    to say who wants one."""
     if now - state.awake_since < _HEARTBEAT_LIMIT:
         return state, []
     changed: dict[int, Run] = {}
     effects: list[Effect] = []
-    for run, job in _runs_with_jobs(state):
+    for run in state.runs:
         if run.state is not RunState.RUNNING or now - _last_beat(run) < _HEARTBEAT_LIMIT:
             continue
-        if job.if_interrupted == "run_again" and not (
-            run.rerun_after_interrupt or run.stop_requested
+        job = state.jobs.get(run.job_key)
+        if (
+            job is not None
+            and job.if_interrupted == "run_again"
+            and not (run.rerun_after_interrupt or run.stop_requested)
         ):
             changed[run.id] = replace(run, state=RunState.WAITING_TURN, rerun_after_interrupt=True)
         else:
@@ -508,16 +514,17 @@ def _move(
 def _stop(
     state: State, req: Request, now: datetime, tz: tzinfo, live: bool
 ) -> tuple[State, str | None]:
-    if (req.job_key or "") not in state.jobs:
-        return state, _no_such_job(req)
+    # A removed job's run can still be stopped; only a key with no run in ACTIVE needs its job.
     active = {
         r.id: replace(r, stop_requested=True)
         for r in state.runs
         if r.job_key == req.job_key and r.state in ACTIVE
     }
-    if not active:
-        return state, "it is not running or waiting"
-    return _with(state, active), None
+    if active:
+        return _with(state, active), None
+    if (req.job_key or "") not in state.jobs:
+        return state, _no_such_job(req)
+    return state, "it is not running or waiting"
 
 
 _REQUESTS: dict[str, Handler] = {"skip": _skip, "move": _move, "stop": _stop}
@@ -537,8 +544,9 @@ def _counts(job: Job, moment: datetime) -> bool:
 
 
 def _runs_with_jobs(state: State) -> Iterator[tuple[Run, Job]]:
-    """Each run whose job still exists, with its job. The rules leave a removed job's runs as
-    they are: running or waiting, sharing nothing, and with no alerts."""
+    """Each run whose job still exists, with its job. The phases that need the job leave a removed
+    job's runs out: they share nothing, are never late or started, and send no alerts. Stops
+    (phase 1) and vanished runners (phase 2) still apply to them."""
     for run in state.runs:
         job = state.jobs.get(run.job_key)
         if job is not None:
@@ -552,9 +560,9 @@ def _with(state: State, changed: dict[int, Run]) -> State:
     return replace(state, runs=tuple(changed.get(r.id, r) for r in state.runs))
 
 
-def _alert(kind: str, run: Run, job: Job) -> list[Effect]:
-    """The alert, when the job emails about that kind of event."""
-    return [Alert(kind, run.id, run.job_key)] if kind in job.email else []
+def _alert(kind: str, run: Run, job: Job | None) -> list[Effect]:
+    """The alert, when the job still exists and emails about that kind of event."""
+    return [Alert(kind, run.id, run.job_key)] if job is not None and kind in job.email else []
 
 
 def _last_beat(run: Run) -> datetime:
