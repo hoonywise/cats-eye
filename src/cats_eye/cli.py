@@ -4,7 +4,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from cats_eye import __version__, keeper, paths, scheduler, setup_cmd
+from cats_eye import __version__, doctor, keeper, paths, scheduler, setup_cmd
 from cats_eye.clock import Clock, SystemClock
 
 
@@ -23,6 +23,15 @@ def _setup(args: argparse.Namespace) -> int:
     return code
 
 
+def _doctor(args: argparse.Namespace) -> int:
+    home = paths.home(str(args.home) if args.home else None)
+    results = doctor.checks(home, args.clock)
+    labels = {"ok": "ok", "warn": "WARN", "fail": "FAIL"}
+    for result in results:
+        print(f"{labels[result.level]:<4}  {result.text}")
+    return 1 if any(result.level == "fail" for result in results) else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m cats_eye", description="A small job scheduler."
@@ -37,6 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     commands.add_parser("setup", help="print the keep-alive registration for Windows").set_defaults(
         func=_setup
+    )
+    commands.add_parser("doctor", help="check what commonly goes wrong on this PC").set_defaults(
+        func=_doctor
     )
     return parser
 

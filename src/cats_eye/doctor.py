@@ -1,0 +1,299 @@
+"""Checks for the things that commonly go wrong on a locked-down PC. Each result starts with what
+was checked and a colon. `checks` never raises: an unexpected error becomes a failed result."""
+
+import hashlib
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import timedelta, tzinfo
+from pathlib import Path
+from typing import Literal
+
+from cats_eye import db, durations, paths, secrets, store
+from cats_eye.clock import Clock, local_zone, show
+from cats_eye.scheduler import STALE_AFTER_S
+from cats_eye.setup_cmd import TASK_NAME
+
+MINIMUM_PYTHON = (3, 12)
+KEEPER_SILENT_S = 20 * 60
+_NS = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
+_UTC_PINNED = re.compile(r"(Z|[+-]\d\d:?\d\d)$")
+_ISO_LIMIT = re.compile(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$")
+
+type Level = Literal["ok", "warn", "fail"]
+type Run = Callable[[Sequence[str]], tuple[int, bytes]]
+
+
+@dataclass(frozen=True)
+class Result:
+    level: Level
+    text: str
+
+
+def default_run(args: Sequence[str]) -> tuple[int, bytes]:
+    """Run a program and return its exit code and what it printed."""
+    done = subprocess.run(list(args), capture_output=True, timeout=30, check=False)
+    return done.returncode, done.stdout
+
+
+def _decode(data: bytes, platform: str) -> str:
+    if platform == "win32":
+        try:
+            return data.decode("oem")
+        except LookupError:
+            pass
+    return data.decode("utf-8", errors="replace")
+
+
+def _ok(text: str) -> Result:
+    return Result("ok", text)
+
+
+def _warn(text: str) -> Result:
+    return Result("warn", text)
+
+
+def _fail(text: str) -> Result:
+    return Result("fail", text)
+
+
+def _limit_text(limit: str) -> str:
+    match = _ISO_LIMIT.fullmatch(limit)
+    if match is None or not any(match.groups()):
+        return limit
+    hours, minutes, seconds = (int(part or 0) for part in match.groups())
+    return durations.show(hours * 3600 + minutes * 60 + seconds)
+
+
+def check_task(xml: str | None, python: str, home: Path) -> list[Result]:
+    """Judge the keep-alive task from its definition (None: there is no such task)."""
+    label = "Keep-alive task"
+    if xml is None:
+        return [
+            _fail(
+                f"{label}: there is no task named '{TASK_NAME}'; "
+                "run python -m cats_eye setup and follow what it prints"
+            )
+        ]
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError:
+        return [_fail(f"{label}: the task's definition could not be read")]
+
+    def text_of(path: str) -> str | None:
+        node = root.find("./" + "/".join(_NS + part for part in path.split("/")))
+        return None if node is None or node.text is None else node.text.strip()
+
+    results: list[Result] = []
+    if (text_of("Settings/Enabled") or "true").lower() == "false":
+        results.append(_fail(f"{label}: the task is switched off"))
+    else:
+        results.append(_ok(f"{label}: the task is switched on"))
+
+    starts = [node.text or "" for node in root.iter(f"{_NS}StartBoundary")]
+    pinned = [start for start in starts if _UTC_PINNED.search(start.strip())]
+    if pinned:
+        results.append(
+            _fail(
+                f"{label}: the start time {pinned[0]} is pinned to UTC, so it moves an hour "
+                "when daylight saving changes; run setup again and use what it prints"
+            )
+        )
+    else:
+        results.append(_ok(f"{label}: the start time follows the PC's local clock"))
+
+    logon = text_of("Principals/Principal/LogonType")
+    if logon == "Password":
+        results.append(_ok(f"{label}: runs whether or not anyone is logged on"))
+    elif logon == "InteractiveToken":
+        results.append(
+            _fail(
+                f"{label}: the task only runs while someone is logged on; "
+                "run setup again and give it your password"
+            )
+        )
+    else:
+        results.append(_fail(f"{label}: the task logs on as '{logon}', not with a password"))
+
+    limit = text_of("Settings/ExecutionTimeLimit") or "PT72H"
+    if limit == "PT0S":
+        results.append(_ok(f"{label}: the task has no time limit"))
+    else:
+        results.append(
+            _fail(
+                f"{label}: the task would be stopped after {_limit_text(limit)}; remove the limit"
+            )
+        )
+
+    command = text_of("Actions/Exec/Command") or ""
+    command = command.strip('"')
+    if command.casefold() == python.casefold():
+        results.append(_ok(f"{label}: the task starts this Python"))
+    else:
+        results.append(
+            _warn(f"{label}: the task starts a different Python ({command}), not {python}")
+        )
+
+    arguments = text_of("Actions/Exec/Arguments") or ""
+    if str(home).casefold() in arguments.casefold():
+        results.append(_ok(f"{label}: the task uses this data folder"))
+    else:
+        results.append(_warn(f"{label}: the task's arguments do not name the data folder {home}"))
+    return results
+
+
+def _python() -> list[Result]:
+    version = ".".join(str(part) for part in sys.version_info[:3])
+    if sys.version_info[:2] >= MINIMUM_PYTHON:
+        return [_ok(f"Python: {version} at {sys.executable}")]
+    return [_fail(f"Python: {version} is too old, 3.12 or newer is needed ({sys.executable})")]
+
+
+def _signature(run: Run, platform: str) -> list[Result]:
+    if platform != "win32":
+        return []
+    command = f"(Get-AuthenticodeSignature -LiteralPath '{sys.executable}').Status"
+    code, out = run(["powershell.exe", "-NoProfile", "-Command", command])
+    status = _decode(out, platform).strip()
+    if code == 0 and status == "Valid":
+        return [_ok("Python signature: this Python is signed")]
+    return [
+        _fail(
+            f"Python signature: this Python is not signed (status: {status or 'unknown'}), "
+            "so the PC may block it; use the python.exe inside the virtual environment"
+        )
+    ]
+
+
+def _data_folder(home: Path, env: Mapping[str, str]) -> list[Result]:
+    probe = home / ".write-check"
+    probe.write_text("x")
+    probe.unlink()
+    results = [_ok(f"Data folder: {home} can be written")]
+    onedrive = env.get("OneDrive")
+    if onedrive and home.resolve().is_relative_to(Path(onedrive).resolve()):
+        results.append(
+            _warn(
+                "Data folder: it is inside OneDrive, which can lock or sync the database; "
+                "choose a folder outside it with --home"
+            )
+        )
+    return results
+
+
+def _time_zone(tz: tzinfo | None) -> list[Result]:
+    zone = tz or local_zone()
+    return [_ok(f"Time zone: {getattr(zone, 'key', None) or str(zone)}")]
+
+
+def _scheduler(conn: sqlite3.Connection, clock: Clock, tz: tzinfo) -> list[Result]:
+    beat = store.heartbeat(conn, "scheduler")
+    if beat is None:
+        return [_fail("Scheduler: not running, and it has never run")]
+    now = clock.now()
+    if (now - beat.beat_at) < timedelta(seconds=STALE_AFTER_S):
+        return [_ok(f"Scheduler: running since {show(beat.started_at, tz)}")]
+    return [_fail(f"Scheduler: not running; it was last seen {show(beat.beat_at, tz)}")]
+
+
+def _keeper(conn: sqlite3.Connection, clock: Clock, platform: str) -> list[Result]:
+    beat = store.heartbeat(conn, "keeper")
+    if beat is None:
+        text = "Keep-alive: it has never checked in"
+        return [_fail(text) if platform == "win32" else _warn(text)]
+    age = max(0, int((clock.now() - beat.beat_at).total_seconds()))
+    mode = store.get_setting(conn, "keeper.mode")
+    suffix = {
+        "stays": ", and it stays running",
+        "exits": ", and it exits after each check",
+    }.get(mode or "", "")
+    text = f"Keep-alive: checked in {durations.show(age)} ago{suffix}"
+    results = [_fail(text) if age >= KEEPER_SILENT_S else _ok(text)]
+    problem = store.get_setting(conn, "keeper.problem")
+    if problem:
+        results.append(_fail(f"Keep-alive: its last check found a problem: {problem}"))
+    return results
+
+
+def _task(home: Path, run: Run, platform: str) -> list[Result]:
+    if platform != "win32":
+        return [_warn("Keep-alive task: the keep-alive is set up on Windows only for now")]
+    code, out = run(["schtasks", "/Query", "/TN", TASK_NAME, "/XML"])
+    xml: str | None = None
+    if code == 0:
+        lines = _decode(out, platform).lstrip("﻿").splitlines()
+        if lines and lines[0].lstrip().startswith("<?xml"):
+            lines = lines[1:]
+        xml = "\n".join(lines)
+    return check_task(xml, sys.executable, home)
+
+
+def _password_store(conn: sqlite3.Connection) -> list[Result]:
+    try:
+        name = secrets.backend()
+        token = os.urandom(16).hex()
+        secrets.put("probe", token)
+        store.set_setting(conn, "probe.sha256", hashlib.sha256(token.encode()).hexdigest())
+        readable = secrets.get("probe") == token
+    except secrets.Unavailable as error:
+        return [_fail(f"Password store: it cannot be used here ({error})")]
+    seen = store.get_setting(conn, "selfcheck.password_store") or "not checked yet"
+    text = f"Password store: {name}; read by the scheduler: {seen}"
+    if not readable:
+        return [_fail(f"Password store: {name} did not give back what was stored")]
+    if seen == "ok":
+        return [_ok(text)]
+    if seen in ("not checked yet", "no probe yet"):
+        return [_warn(text)]
+    return [_fail(text)]
+
+
+def _safe(label: str, check: Callable[[], list[Result]]) -> list[Result]:
+    try:
+        return check()
+    except Exception as error:  # noqa: BLE001 - a check must never take the others down
+        return [_fail(f"{label}: this check could not run ({type(error).__name__})")]
+
+
+def checks(
+    home: Path,
+    clock: Clock,
+    *,
+    tz: tzinfo | None = None,
+    run: Run = default_run,
+    platform: str = sys.platform,
+    env: Mapping[str, str] | None = None,
+) -> list[Result]:
+    """Every check, in order."""
+    zone = tz or local_zone()
+    results = _safe("Python", _python)
+    results += _safe("Python signature", lambda: _signature(run, platform))
+    results += _safe("Data folder", lambda: _data_folder(home, os.environ if env is None else env))
+
+    conn_box: list[sqlite3.Connection] = []
+
+    def open_db() -> list[Result]:
+        conn_box.append(db.connect(home))
+        return [_ok(f"Database: opens ({paths.db_file(home)})")]
+
+    results += _safe("Database", open_db)
+    results += _safe("Time zone", lambda: _time_zone(zone))
+
+    def needs_db(label: str, check: Callable[[sqlite3.Connection], list[Result]]) -> None:
+        if conn_box:
+            results.extend(_safe(label, lambda: check(conn_box[0])))
+        else:
+            results.append(_fail(f"{label}: not checked, because the database did not open"))
+
+    needs_db("Scheduler", lambda conn: _scheduler(conn, clock, zone))
+    needs_db("Keep-alive", lambda conn: _keeper(conn, clock, platform))
+    results += _safe("Keep-alive task", lambda: _task(home, run, platform))
+    needs_db("Password store", _password_store)
+    for conn in conn_box:
+        conn.close()
+    return results
