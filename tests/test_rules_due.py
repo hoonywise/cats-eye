@@ -1,11 +1,13 @@
 from dataclasses import replace
-from datetime import time
+from datetime import date, time
 
 import pytest
 
 from cats_eye import rules
 from cats_eye.model import Alert, At, Check, Run, RunState, StartTry
 from tests.builders import LA, WED, World, after, at, every, job, local
+
+FALL_BACK = date(2027, 11, 7)  # 25 hours long in Los Angeles
 
 # ---------------------------------------------------------------- from the brief
 
@@ -274,6 +276,43 @@ def test_a_skip_takes_the_run_that_starts_first():
     ]
 
 
+def test_a_skip_passes_over_a_run_whose_move_will_never_count():
+    w = _moved_while_off()  # 8:45 was moved to 8:15, which passed while the job was off
+    assert w.request("skip", "build") is None  # so the run that starts next is Wednesday's
+    w.to(local(9, day=WED))
+    assert [(r.slot, r.state, r.reason) for r in w.runs("build")] == [
+        (local(8, 45, day=WED), "skipped", "skipped by the owner")
+    ]
+
+
+def test_a_move_passes_over_a_run_whose_move_will_never_count():
+    w = _moved_while_off()
+    assert w.request("move", "build", to="11:00") == "it has no run left today"
+
+
+def test_a_skip_takes_a_moved_run_that_came_due_before_its_tick():
+    w = World(job("build", start=at("08:45", "12:00")), start=local(8))
+    w.request("move", "build", to="10:30")
+    w.to(local(10, 29))
+    w.now = local(10, 30)  # the request is read just before the tick at 10:30
+    assert w.request("skip", "build") is None
+    assert [(r.slot, r.due_at, r.state) for r in w.runs("build")] == [
+        (local(8, 45), local(10, 30), "skipped")
+    ]
+
+
+def test_a_skip_lasts_to_the_end_of_a_25_hour_day():
+    w = World(job("build", start=at("00:30")), start=local(0, 10, day=FALL_BACK))
+    w.request("move", "build", to="23:45")
+    w.to(local(9, day=FALL_BACK))
+    assert w.request("skip", "build") is None  # the 00:30 run, which now starts at 23:45
+    (skip,) = (c for c in w.state.changes if c.kind == "skip")
+    assert skip.expires_at == local(0, day=date(2027, 11, 8))
+    w.to(local(23, 40, day=FALL_BACK))  # one more tick, 24 hours and 10 minutes after 00:30
+    w.to(local(23, 45, day=FALL_BACK))
+    assert [(r.state, r.reason) for r in w.runs("build")] == [("skipped", "skipped by the owner")]
+
+
 def test_a_skipped_run_that_was_moved_is_still_skipped():
     w = World(job("build", start=at("08:45")), start=local(8))
     w.request("move", "build", to="10:30")
@@ -305,7 +344,7 @@ def test_a_job_with_a_check_waits_for_it():
     r = w.run("build")
     assert (r.state, r.check_next_at, r.check_deadline) == (
         "waiting_check",
-        local(8, 45),
+        local(8, 50),  # asked at 8:45, as soon as it was due
         local(9, 30),
     )
     w.check("build", False)
@@ -353,6 +392,7 @@ def test_next_time_is_the_next_rule_time():
     w = World(job("build", start=at("08:45")), job("look", start=every("1h")), start=local(8))
     assert rules.next_time(w.state, w.now, LA) == local(8, 45)
     w.to(local(8, 45))
+    w.finish("build")  # while it runs, its heartbeat is due every minute
     assert rules.next_time(w.state, w.now, LA) == local(9)
 
 
@@ -377,6 +417,7 @@ def test_next_time_after_an_earlier_move_leaves_out_the_time_that_already_ran():
     w.request("move", "build", to="08:15")
     assert rules.next_time(w.state, w.now, LA) == local(8, 15)
     w.to(local(8, 15))
+    w.finish("build")
     assert rules.next_time(w.state, w.now, LA) == local(8, 45, day=WED)
 
 

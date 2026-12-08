@@ -1,0 +1,507 @@
+from dataclasses import replace
+
+import pytest
+
+from cats_eye import rules
+from cats_eye.model import Alert, AskCheck, Check, Run, RunState, StartTry
+from tests.builders import LA, World, at, every, job, local
+
+READY = Check("ready")  # every 5 minutes, for 45 minutes, then run anyway
+
+
+def alerts(w: World) -> list[Alert]:
+    return [e for e in w.effects if isinstance(e, Alert)]
+
+
+# ---------------------------------------------------------------- from the brief
+
+
+def test_a_check_is_asked_every_5_minutes_for_45():
+    w = World(job("refresh", start=at("08:45"), waits_for=READY), start=local(8))
+    w.to(local(9, 29))  # nobody answers yes
+    assert sum(isinstance(e, AskCheck) for e in w.effects) == 9  # 8:45, 8:50 ... 9:25
+    assert w.run("refresh").state == "waiting_check"
+    w.to(local(9, 30))
+    assert w.run("refresh").state == "running"
+
+
+def test_when_the_time_is_up_it_can_skip_and_tell():
+    w = World(
+        job("refresh", start=at("08:45"), waits_for=Check("ready", then="skip")), start=local(8)
+    )
+    w.to(local(9, 30))
+    r = w.run("refresh")
+    assert (r.state, r.reason) == ("skipped", "its check did not pass in time")
+    assert Alert("check", r.id, "refresh") in w.effects
+
+
+def test_a_job_waiting_on_a_check_does_not_hold_what_it_shares():
+    w = World(
+        job("a", start=at("08:45"), shares=("token",), waits_for=READY),
+        job("b", start=at("08:50"), shares=("token",)),
+        start=local(8),
+    )
+    w.to(local(8, 50))
+    assert w.states() == {"a": "waiting_check", "b": "running"}
+    w.check("a", True)
+    assert w.states()["a"] == "waiting_turn"
+
+
+def test_turns_go_by_due_time_then_by_name():
+    w = World(
+        job("a", start=at("08:00"), shares=("token",)),
+        job("c", start=at("08:05"), shares=("token",)),
+        job("b", start=at("08:05"), shares=("token",)),
+        start=local(7),
+    )
+    w.to(local(8, 5))
+    assert w.states() == {"a": "running", "b": "waiting_turn", "c": "waiting_turn"}
+    w.finish("a")
+    assert w.states() == {"a": "succeeded", "b": "running", "c": "waiting_turn"}
+
+
+def test_a_later_job_cannot_jump_ahead_for_one_of_two_things():
+    w = World(
+        job("holder", start=at("08:00"), shares=("y",)),
+        job("first", start=at("08:01"), shares=("x", "y")),
+        job("later", start=at("08:02"), shares=("x",)),
+        start=local(7),
+    )
+    w.to(local(8, 2))
+    assert w.states() == {"holder": "running", "first": "waiting_turn", "later": "waiting_turn"}
+
+
+def test_a_retry_lets_go_of_what_it_shares_while_it_waits():
+    w = World(
+        job("a", start=at("08:45"), shares=("token",), tries=1, retry_wait_s=300),
+        job("b", start=at("08:46"), shares=("token",)),
+        start=local(8),
+    )
+    w.to(local(8, 46))
+    w.finish("a", exit_code=1)
+    assert w.states() == {"a": "retrying", "b": "running"} and w.run("a").retry_at == local(8, 51)
+    w.finish("b")
+    w.to(local(8, 51))
+    assert (w.run("a").state, w.run("a").tries_used) == ("running", 2)
+    w.finish("a", exit_code=1)
+    assert w.run("a").state == "failed" and Alert("failed", w.run("a").id, "a") in w.effects
+
+
+@pytest.mark.parametrize(
+    "ending, state",
+    [
+        (dict(exit_code=0), "succeeded"),
+        (dict(exit_code=75), "not_yet"),  # 75 is this job's "not yet" code
+        (dict(exit_code=1), "retrying"),  # one try left
+        (dict(exit_code=None), "retrying"),  # it could not start at all
+        (dict(exit_code=1, timed_out=True), "timed_out"),  # never retried
+        (dict(exit_code=1, stopped=True), "stopped"),  # never retried
+    ],
+)
+def test_how_a_try_ends(ending, state):
+    j = job("a", not_yet=frozenset({75}), tries=1, retry_wait_s=300)
+    running = Run(
+        1, "a", "schedule", local(8), RunState.RUNNING, local(8), started_at=local(8), tries_used=1
+    )
+    done = rules.finish_try(running, j, local(9), **ending)
+    assert done.state == state and (done.ended_at is None) == (state == "retrying")
+
+
+def test_a_late_start_is_told_once_and_the_job_keeps_waiting():  # 1 hour by default
+    w = World(
+        job("a", start=at("08:00"), shares=("token",)),
+        job("b", start=at("08:05"), shares=("token",)),
+        start=local(7),
+    )
+    w.to(local(9, 4))
+    assert not any(isinstance(e, Alert) for e in w.effects)
+    w.to(local(11))
+    assert [e for e in w.effects if isinstance(e, Alert)] == [Alert("late", w.run("b").id, "b")]
+    assert w.run("b").state == "waiting_turn"
+
+
+def test_an_event_the_job_does_not_email_about():
+    w = World(job("a", start=at("08:45"), email=frozenset({"late"})), start=local(8))
+    w.to(local(8, 45))
+    w.finish("a", exit_code=1)
+    assert not any(isinstance(e, Alert) for e in w.effects)
+
+
+def test_stop_a_run_that_is_still_waiting():
+    w = World(
+        job("a", start=at("08:00"), shares=("token",)),
+        job("b", start=at("08:05"), shares=("token",)),
+        start=local(7),
+    )
+    w.to(local(8, 5))
+    assert w.request("stop", "b") is None
+    assert w.run("b").state == "stopped"
+    assert w.request("stop", "b") == "it is not running or waiting"
+
+
+def test_a_vanished_runner_means_interrupted():
+    w = World(job("a", start=at("08:45")), start=local(8))
+    w.to(local(8, 45))
+    w.runner_dies("a")
+    w.to(local(8, 45, 59))
+    assert w.run("a").state == "running"
+    w.to(local(8, 46))
+    r = w.run("a")
+    assert r.state == "interrupted" and Alert("interrupted", r.id, "a") in w.effects
+
+
+def test_run_again_if_interrupted_happens_once():
+    w = World(job("a", start=at("08:45"), if_interrupted="run_again"), start=local(8))
+    w.to(local(8, 45))
+    w.runner_dies("a")
+    w.to(local(8, 46))
+    assert (w.run("a").state, w.run("a").tries_used) == ("running", 2)
+    w.runner_dies("a")
+    w.to(local(8, 47))
+    assert w.run("a").state == "interrupted"
+
+
+def test_nothing_is_judged_in_the_first_minute_after_waking():  # the PC slept for two hours
+    w = World(job("a", start=at("08:45")), start=local(8))
+    w.to(local(8, 45))
+    w.runner_dies("a")
+    w.down_until(local(10, 45))
+    assert w.run("a").state == "running"
+    w.to(local(10, 46))
+    assert w.run("a").state == "interrupted"
+
+
+# ---------------------------------------------------------------- checks, beyond the brief
+
+
+def test_a_check_uses_its_own_settings():
+    ready = Check("ready", every_s=600, up_to_s=1200)  # every 10 minutes, for 20 minutes
+    w = World(job("refresh", start=at("08:45"), waits_for=ready), start=local(8))
+    w.to(local(9, 4))
+    assert w.effects == [AskCheck(w.run("refresh").id)] * 2  # 8:45 and 8:55
+    w.to(local(9, 5))
+    assert w.run("refresh").state == "running"
+
+
+def test_when_the_time_is_up_it_still_waits_its_turn():
+    w = World(
+        job("holder", start=at("08:00"), shares=("token",)),
+        job("refresh", start=at("08:45"), shares=("token",), waits_for=READY),
+        start=local(7),
+    )
+    w.to(local(9, 30))
+    assert w.states() == {"holder": "running", "refresh": "waiting_turn"}
+
+
+def test_a_skip_for_a_check_that_ran_out_is_told_only_when_asked_for():
+    late_only = frozenset({"late"})
+    w = World(
+        job("refresh", start=at("08:45"), waits_for=Check("ready", then="skip"), email=late_only),
+        start=local(8),
+    )
+    w.to(local(9, 30))
+    assert w.run("refresh").state == "skipped" and alerts(w) == []
+
+
+def test_a_run_whose_job_no_longer_has_a_check_waits_its_turn():
+    w = World(job("refresh", start=at("08:45"), waits_for=READY), start=local(8))
+    w.to(local(8, 45))
+    w.state = replace(w.state, jobs={"refresh": replace(w.state.jobs["refresh"], waits_for=None)})
+    w.to(local(8, 46))
+    assert w.run("refresh").state == "running"
+
+
+# ---------------------------------------------------------------- turns, beyond the brief
+
+
+def test_what_a_waiting_run_claims_does_not_hold_up_other_things():
+    w = World(
+        job("holder", start=at("08:00"), shares=("y",)),
+        job("first", start=at("08:01"), shares=("x", "y")),
+        job("other", start=at("08:02"), shares=("z",)),
+        job("free", start=at("08:02")),
+        start=local(7),
+    )
+    w.to(local(8, 2))
+    assert w.states() == {
+        "holder": "running",
+        "first": "waiting_turn",
+        "other": "running",
+        "free": "running",
+    }
+
+
+# ---------------------------------------------------------------- tries, beyond the brief
+
+
+def test_tries_counts_the_tries_after_the_first():
+    w = World(job("a", start=at("08:00"), tries=2, retry_wait_s=600), start=local(7))
+    w.to(local(8))
+    w.finish("a", exit_code=1)
+    assert (w.run("a").state, w.run("a").retry_at) == ("retrying", local(8, 10))
+    w.to(local(8, 10))
+    w.finish("a", exit_code=1)
+    assert (w.run("a").state, w.run("a").retry_at) == ("retrying", local(8, 20))
+    w.to(local(8, 20))
+    w.finish("a", exit_code=1)
+    r = w.run("a")
+    assert (r.state, r.tries_used, r.ended_at, r.started_at) == (
+        "failed",
+        3,
+        local(8, 20),
+        local(8),
+    )
+    assert w.effects.count(StartTry(r.id)) == 3
+
+
+def test_a_retry_whose_wait_is_over_still_waits_its_turn():
+    w = World(
+        job("a", start=at("08:45"), shares=("token",), tries=1, retry_wait_s=300),
+        job("b", start=at("08:46"), shares=("token",)),
+        start=local(8),
+    )
+    w.to(local(8, 46))
+    w.finish("a", exit_code=1)
+    w.to(local(8, 51))
+    assert w.states() == {"a": "waiting_turn", "b": "running"}
+
+
+@pytest.mark.parametrize("exit_code", [1, None])
+def test_with_no_tries_left_a_failure_is_final(exit_code):
+    running = Run(1, "a", "schedule", local(8), RunState.RUNNING, local(8), tries_used=1)
+    done = rules.finish_try(running, job("a"), local(9), exit_code=exit_code)
+    assert (done.state, done.ended_at, done.retry_at) == ("failed", local(9), None)
+
+
+@pytest.mark.parametrize(
+    "ending, state",
+    [
+        (dict(exit_code=0, timed_out=True, stopped=True), "stopped"),
+        (dict(exit_code=0, timed_out=True), "timed_out"),
+        (dict(exit_code=75, timed_out=True), "timed_out"),
+        (dict(exit_code=75, stopped=True), "stopped"),
+    ],
+)
+def test_stopped_wins_then_timed_out(ending, state):
+    j = job("a", not_yet=frozenset({75}), tries=3)
+    running = Run(1, "a", "schedule", local(8), RunState.RUNNING, local(8), tries_used=1)
+    done = rules.finish_try(running, j, local(9), **ending)
+    assert (done.state, done.ended_at) == (state, local(9))
+
+
+# ---------------------------------------------------------------- the failure alert
+
+
+def test_a_timed_out_run_sends_the_failure_alert_once():
+    w = World(job("a", start=at("08:45")), start=local(8))
+    w.to(local(8, 45))
+    w.finish("a", exit_code=None, timed_out=True)
+    w.to(local(12))
+    assert alerts(w) == [Alert("failed", w.run("a").id, "a")]
+    assert w.run("a").followers_done is True
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [dict(exit_code=0), dict(exit_code=75), dict(exit_code=1, stopped=True)],
+)
+def test_other_endings_send_no_failure_alert(ending):
+    w = World(job("a", start=at("08:45"), not_yet=frozenset({75})), start=local(8))
+    w.to(local(8, 45))
+    w.finish("a", **ending)
+    assert alerts(w) == []
+
+
+# ---------------------------------------------------------------- late starts, beyond the brief
+
+
+def test_a_run_waiting_for_its_check_can_be_late():
+    patient = Check("ready", up_to_s=7200)
+    w = World(job("refresh", start=at("08:45"), waits_for=patient), start=local(8))
+    w.to(local(9, 45))
+    r = w.run("refresh")
+    assert (r.state, r.late_alerted) == ("waiting_check", True)
+    assert alerts(w) == [Alert("late", r.id, "refresh")]
+
+
+def test_a_run_that_already_started_is_not_late():
+    w = World(
+        job("holder", start=at("08:00"), shares=("token",)),
+        job("a", shares=("token",)),
+        start=local(7),
+    )
+    w.to(local(8))
+    back_in_line = Run(
+        -9,
+        "a",
+        "manual",
+        local(7, 30),
+        RunState.WAITING_TURN,
+        local(7, 30),
+        started_at=local(7, 30),
+        tries_used=1,
+        rerun_after_interrupt=True,
+    )
+    w.state = replace(w.state, runs=(*w.state.runs, back_in_line))
+    w.to(local(10))
+    assert w.run("a").state == "waiting_turn" and alerts(w) == []
+
+
+def test_a_late_start_the_job_does_not_email_about_is_still_marked():
+    w = World(
+        job("a", start=at("08:00"), shares=("token",)),
+        job("b", start=at("08:05"), shares=("token",), email=frozenset()),
+        start=local(7),
+    )
+    w.to(local(9, 5))
+    assert w.run("b").late_alerted is True and alerts(w) == []
+
+
+# ---------------------------------------------------------------- stops, beyond the brief
+
+
+def test_stop_a_running_run_asks_its_runner():
+    w = World(job("a", start=at("08:45")), start=local(8))
+    w.to(local(8, 45))
+    assert w.request("stop", "a") is None
+    assert (w.run("a").state, w.run("a").stop_requested) == ("running", True)  # the runner ends it
+    w.finish("a", exit_code=1, stopped=True)
+    assert w.run("a").state == "stopped" and alerts(w) == []
+
+
+@pytest.mark.parametrize("waiting", ["for its check", "to try again"])
+def test_stop_a_run_waiting_for_its_check_or_to_try_again(waiting):
+    w = World(
+        job("a", start=at("08:45"), waits_for=READY if waiting == "for its check" else None),
+        job("b", start=at("08:45"), tries=1, retry_wait_s=300),
+        start=local(8),
+    )
+    w.to(local(8, 45))
+    key = "a" if waiting == "for its check" else "b"
+    if key == "b":
+        w.finish("b", exit_code=1)
+    assert w.request("stop", key) is None
+    r = w.run(key)
+    assert (r.state, r.ended_at) == ("stopped", local(8, 45))
+    w.to(local(9, 30))
+    assert w.run(key).state == "stopped" and alerts(w) == []
+
+
+def test_stop_a_job_that_does_not_exist():
+    w = World(job("a", start=at("08:45")), start=local(8))
+    assert w.request("stop", "nobody") == 'there is no job called "nobody"'
+
+
+# ---------------------------------------------------------------- interrupted, beyond the brief
+
+
+def test_an_interrupted_run_the_job_does_not_email_about():
+    w = World(job("a", start=at("08:45"), email=frozenset({"failed"})), start=local(8))
+    w.to(local(8, 45))
+    w.runner_dies("a")
+    w.to(local(8, 46))
+    r = w.run("a")
+    assert (r.state, r.ended_at) == ("interrupted", local(8, 46)) and alerts(w) == []
+
+
+def test_runner_dies_stops_the_heartbeat_of_the_run_that_is_running():
+    w = World(job("look", start=every("1h")), start=local(8, 59))
+    w.to(local(10))  # the 9:00 run is still running, so the 10:00 start was skipped
+    w.runner_dies("look")
+    w.to(local(10, 1))
+    assert [r.state for r in w.runs("look")] == ["interrupted", "skipped"]
+
+
+def test_a_run_the_owner_asked_to_stop_is_not_run_again_when_interrupted():
+    w = World(job("a", start=at("08:45"), if_interrupted="run_again"), start=local(8))
+    w.to(local(8, 45))
+    w.runner_dies("a")
+    assert w.request("stop", "a") is None
+    w.to(local(8, 46))
+    r = w.run("a")
+    assert (r.state, r.tries_used, r.ended_at) == ("interrupted", 1, local(8, 46))
+    assert w.effects == [StartTry(r.id), Alert("interrupted", r.id, "a")]
+
+
+def test_a_new_try_has_a_live_runner_again():
+    w = World(job("a", start=at("08:45"), if_interrupted="run_again"), start=local(8))
+    w.to(local(8, 45))
+    w.runner_dies("a")
+    w.to(local(9))
+    assert (w.run("a").state, w.run("a").tries_used) == ("running", 2)
+
+
+def test_the_world_fails_loudly_when_no_runner_can_die():
+    w = World(job("a", start=at("08:45")), start=local(8))
+    with pytest.raises(AssertionError, match='"a" has no running run'):
+        w.runner_dies("a")
+
+
+# ---------------------------------------------------------------- removed jobs
+
+
+def test_a_run_of_a_removed_job_is_left_as_it_is():
+    w = World(
+        job("gone", start=at("08:00"), shares=("t",)),
+        job("left", start=at("08:01"), shares=("t",)),
+        job("stays", start=at("08:02"), shares=("t",)),
+        job("checked", start=at("08:00"), waits_for=READY),
+        job("again", start=at("08:00"), tries=1, retry_wait_s=3600),
+        start=local(7),
+    )
+    w.to(local(8, 2))
+    w.finish("again", exit_code=1)
+    w.runner_dies("gone")
+    removed = {"gone", "left", "checked", "again"}
+    kept = {key: j for key, j in w.state.jobs.items() if key not in removed}
+    w.state = replace(w.state, jobs=kept)
+    w.to(local(8, 2))  # the tick after the reload
+    assert w.run("stays").started_at == local(8, 2)
+    w.to(local(11))
+    assert w.states() == {
+        "gone": "running",  # its runner is silent, but nothing is judged
+        "left": "waiting_turn",  # it does not start or claim anything
+        "stays": "running",  # what "gone" shared is free
+        "checked": "waiting_check",
+        "again": "retrying",
+    }
+    assert sum(isinstance(e, AskCheck) for e in w.effects) == 1  # 8:00, before it was removed
+    assert alerts(w) == []
+    assert rules.next_time(w.state, w.now, LA) == local(11, 1)  # only the heartbeat of "stays"
+
+
+# ---------------------------------------------------------------- next_time
+
+
+def test_next_time_is_the_next_check_or_its_deadline():
+    ready = Check("ready", every_s=600, up_to_s=900)  # asked at 8:45 and 8:55; time is up at 9:00
+    w = World(job("refresh", start=at("08:45"), waits_for=ready), start=local(8))
+    w.to(local(8, 45))
+    assert rules.next_time(w.state, w.now, LA) == local(8, 55)
+    w.to(local(8, 55))
+    assert rules.next_time(w.state, w.now, LA) == local(9)
+
+
+def test_next_time_is_the_retry():
+    w = World(job("a", start=at("08:45"), tries=1, retry_wait_s=300), start=local(8))
+    w.to(local(8, 45))
+    w.finish("a", exit_code=1)
+    assert rules.next_time(w.state, w.now, LA) == local(8, 50)
+
+
+def test_next_time_is_the_late_start():
+    slow = Check("ready", every_s=7200, up_to_s=7200)  # asked at 8:05, then not before 10:05
+    w = World(job("b", start=at("08:05"), waits_for=slow), start=local(7))
+    w.to(local(8, 5))
+    assert rules.next_time(w.state, w.now, LA) == local(9, 5)
+    w.to(local(9, 5))
+    assert rules.next_time(w.state, w.now, LA) == local(10, 5)  # told once
+
+
+def test_next_time_is_the_heartbeat_and_the_first_minute_after_waking():
+    w = World(job("a", start=at("08:45")), start=local(8))
+    w.to(local(8, 45))
+    assert rules.next_time(w.state, w.now, LA) == local(8, 46)
+    w.runner_dies("a")
+    w.down_until(local(10, 45))
+    assert rules.next_time(w.state, w.now, LA) == local(10, 46)

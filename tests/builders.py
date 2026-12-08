@@ -17,6 +17,7 @@ from cats_eye.model import (
     Request,
     Run,
     RunState,
+    StartTry,
     State,
 )
 
@@ -76,7 +77,7 @@ class World:
         )
         self.effects: list[Effect] = []
         self._known_jobs: dict[str, Job] = dict(self.state.jobs)  # removed jobs stay here
-        self._dead: set[tuple[int, int]] = set()  # (run id, try number) with no heartbeat
+        self._dead: set[int] = set()  # runs with no heartbeat until they start another try
 
     # ------------------------------------------------------------ moving the clock
 
@@ -99,8 +100,14 @@ class World:
     # ------------------------------------------------------------ playing the runners and checks
 
     def finish(
-        self, job_key: str, exit_code: int = 0, *, timed_out: bool = False, stopped: bool = False
+        self,
+        job_key: str,
+        exit_code: int | None = 0,
+        *,
+        timed_out: bool = False,
+        stopped: bool = False,
     ) -> None:
+        """End the job's running try; an exit code of None is a try that could not start."""
         running = self._latest(job_key, RunState.RUNNING, "running run")
         done = rules.finish_try(
             running,
@@ -119,9 +126,9 @@ class World:
         self._tick(self.now)
 
     def runner_dies(self, job_key: str) -> None:
-        """No more heartbeats for that job's latest run until it starts another try."""
-        latest = self.run(job_key)
-        self._dead.add((latest.id, latest.tries_used))
+        """No more heartbeats for that job's running run until it starts another try."""
+        running = self._latest(job_key, RunState.RUNNING, "running run")
+        self._dead.add(running.id)
 
     # ------------------------------------------------------------ requests
 
@@ -162,11 +169,12 @@ class World:
         self.state, effects = rules.tick(self.state, when, self.tz)
         self.effects.extend(effects)
         self._known_jobs.update(self.state.jobs)
+        self._dead -= {e.run_id for e in effects if isinstance(e, StartTry)}  # a new runner
 
     def _beat(self) -> None:
         runs = tuple(
             replace(r, beat_at=self.now)
-            if r.state is RunState.RUNNING and (r.id, r.tries_used) not in self._dead
+            if r.state is RunState.RUNNING and r.id not in self._dead
             else r
             for r in self.state.runs
         )
