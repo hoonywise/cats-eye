@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>cats-eye: drag prototype</title>
+<style>
+body { --good:#0aac23; --crit:#dc3c3d; --warn:#fbb315; --run:#257de0; --grid:#e7e7e7; --axis:#c2c2c2; --surface:#ffffff; --ink:#191919; --ink2:#666666; --page:#f5f5f7;
+  margin:0; font-family:system-ui,-apple-system,BlinkMacSystemFont,sans-serif; background:var(--page); color:var(--ink); line-height:1.5; }
+body.dark { --run:#338ced; --grid:#303030; --axis:#474747; --surface:#191919; --ink:#efefef; --ink2:#9c9c9c; --page:#0b0b0b; }
+body.dragging, body.dragging * { cursor:grabbing !important; user-select:none; }
+.page { padding:28px 32px 60px; max-width:1260px; }
+h2 { font-size:1.5rem; margin:0 0 6px; }
+.sub { color:var(--ink2); margin:0 0 18px; max-width:1000px; }
+.ce { font-size:13px; }
+.ce-app { background:var(--surface); border:1px solid var(--grid); border-radius:10px; max-width:1180px; }
+.ce-top { display:flex; align-items:center; gap:14px; padding:10px 16px; border-bottom:1px solid var(--grid); }
+.ce-eye { width:28px; height:17px; border-radius:50%; background:var(--warn); position:relative; flex:none; }
+.ce-eye::after { content:''; position:absolute; left:50%; top:2px; bottom:2px; width:4px; margin-left:-2px; background:#0b0b0b; border-radius:50%; }
+.ce-brand { font-weight:700; font-size:15px; }
+.ce-sum { color:var(--ink2); }
+.ce-sum b { color:var(--ink); font-weight:600; }
+.ce-sp { flex:1; }
+.ce-btn { border:1px solid var(--axis); border-radius:6px; padding:3px 10px; font-size:12px; background:transparent; color:var(--ink); white-space:nowrap; display:inline-block; font-family:inherit; cursor:pointer; }
+.ce-btn.pri { background:var(--run); border-color:var(--run); color:#fff; }
+.ce-seg { display:inline-flex; border:1px solid var(--axis); border-radius:6px; overflow:hidden; font-size:12px; }
+.ce-seg span { padding:3px 9px; cursor:pointer; }
+.ce-seg span + span { border-left:1px solid var(--axis); }
+.ce-chip { border:1px solid var(--axis); border-radius:999px; padding:2px 10px; font-size:12px; color:var(--ink2); white-space:nowrap; }
+.ce-chip.on { background:var(--ink); color:var(--surface); border-color:var(--ink); }
+.ce-sec { padding:12px 16px 14px; }
+.ce-sech { display:flex; align-items:center; gap:8px; margin-bottom:8px; }
+.ce-sech h4 { font-size:13px; font-weight:700; margin:0 6px 0 0; }
+.ce-row { display:grid; grid-template-columns:310px 1fr; }
+.ce-name { padding:5px 10px 5px 8px; border-top:1px solid var(--grid); min-width:0; }
+.ce-name b { display:block; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ce-name small { display:block; color:var(--ink2); font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ce-track { position:relative; min-height:40px; border-top:1px solid var(--grid); border-right:1px solid var(--grid); background-image:linear-gradient(to right, var(--grid) 1px, transparent 1px); background-size:12.5% 100%; }
+.ce-hours, .ce-foot { min-height:22px; background:none; border-top:none; border-right:none; }
+.ce-foot { border-top:1px solid var(--grid); }
+.ce-hours span { position:absolute; top:2px; font-size:11px; color:var(--ink2); transform:translateX(-50%); white-space:nowrap; }
+.ce-hours span.first { transform:none; }
+.ce-hours span.last { transform:translateX(-100%); }
+.ce-foot span { position:absolute; top:3px; font-size:11px; font-weight:700; transform:translateX(-50%); white-space:nowrap; }
+.ce-now { position:absolute; top:-1px; bottom:0; width:2px; margin-left:-1px; background:var(--ink); z-index:2; pointer-events:none; }
+.ce-bar { position:absolute; top:50%; height:16px; margin-top:-8px; border-radius:4px; min-width:8px; box-sizing:border-box; }
+.ce-ok { background:var(--good); }
+.ce-run { background:var(--run); }
+.ce-bar.ce-run { border-radius:4px 0 0 4px; }
+.ce-exp { border:1.5px solid var(--run); background:repeating-linear-gradient(135deg, var(--run) 0 2px, transparent 2px 7px); }
+.ce-bar.ce-exp { border-left:none; border-radius:0 4px 4px 0; }
+.ce-plan { border:1.5px dashed var(--ink2); background:color-mix(in srgb, var(--ink) 6%, var(--surface)); }
+.ce-drag { cursor:grab; touch-action:none; z-index:3; min-width:12px; height:20px; margin-top:-10px; border-style:solid; border-color:var(--ink); }
+.ce-drag:hover { background:color-mix(in srgb, var(--ink) 18%, var(--surface)); }
+.ce-due { position:absolute; top:50%; width:4px; height:20px; margin:-10px 0 0 -2px; border-radius:2px; background:var(--ink); cursor:grab; touch-action:none; z-index:3; }
+.ce-wait { position:absolute; top:50%; height:0; border-top:2px dotted var(--ink2); pointer-events:none; }
+.ce-dia { position:absolute; top:50%; width:8px; height:8px; margin:-6px 0 0 -6px; transform:rotate(45deg); border:2px solid var(--ink2); background:var(--surface); }
+.ce-dia.plan { border-style:dashed; }
+.ce-lab { position:absolute; top:50%; transform:translateY(-50%); font-size:11.5px; white-space:nowrap; background:var(--surface); padding:0 3px; z-index:1; pointer-events:none; }
+.ce-lab.dim { color:var(--ink2); }
+.ce-leg { display:flex; flex-wrap:wrap; gap:6px 16px; margin-top:10px; color:var(--ink2); font-size:11.5px; align-items:center; }
+.ce-k { display:inline-block; width:18px; height:10px; border-radius:3px; vertical-align:-1px; margin-right:5px; box-sizing:border-box; }
+#bubble, #pop { position:fixed; z-index:20; background:var(--ink); color:var(--surface); border-radius:8px; font-size:12.5px; display:none; box-shadow:0 6px 20px rgba(0,0,0,.25); }
+#bubble { padding:5px 10px; pointer-events:none; white-space:nowrap; transform:translate(-50%,-100%); }
+#pop { padding:12px 14px; max-width:340px; }
+#pop p { margin:0 0 10px; }
+#pop .row { display:flex; gap:8px; flex-wrap:wrap; }
+#pop button { font:inherit; font-size:12.5px; border-radius:6px; padding:5px 11px; border:1px solid color-mix(in srgb, var(--surface) 55%, transparent); background:transparent; color:var(--surface); cursor:pointer; }
+#pop button.pri { background:var(--surface); color:var(--ink); border-color:var(--surface); font-weight:600; }
+.note { color:var(--ink2); font-size:0.85rem; margin:14px 0 0; max-width:1000px; }
+.try { margin:18px 0 0; padding:0 0 0 18px; max-width:1000px; }
+.try li { margin-bottom:4px; }
+</style>
+</head>
+<body>
+<div class="page">
+  <h2>Drag a job to a new time</h2>
+  <p class="sub">A working prototype in plain JavaScript, with no React. The two jobs with a solid outline are still to run today, so you can drag them. Nothing here is saved.</p>
+
+  <div class="ce"><div class="ce-app">
+    <div class="ce-top">
+      <span class="ce-eye"></span>
+      <span class="ce-brand">cats-eye</span>
+      <span class="ce-sum"><b>1 running</b> · 3 planned · all done by about <b id="doneBy">11:25 AM</b></span>
+      <span class="ce-sp"></span>
+      <span class="ce-sum">Tue Dec 8 · 9:20 AM</span>
+      <span class="ce-seg"><span onclick="document.body.classList.remove('dark')">☀ Light</span><span onclick="document.body.classList.add('dark')">☾ Dark</span></span>
+      <span class="ce-btn pri">+ Add job</span>
+    </div>
+    <div class="ce-sec">
+      <div class="ce-sech">
+        <h4>Today</h4>
+        <span class="ce-chip on">5 AM to 1 PM</span><span class="ce-chip">Whole day</span>
+        <span class="ce-sp"></span>
+        <span class="ce-btn" onclick="resetAll()">↺ Reset the prototype</span>
+      </div>
+
+      <div class="ce-row">
+        <div></div>
+        <div class="ce-track ce-hours">
+          <span class="first" style="left:0">5 AM</span><span style="left:12.5%">6</span><span style="left:25%">7</span><span style="left:37.5%">8</span><span style="left:50%">9</span><span style="left:62.5%">10</span><span style="left:75%">11</span><span style="left:87.5%">12 PM</span><span class="last" style="left:100%">1 PM</span>
+        </div>
+      </div>
+
+      <div class="ce-row">
+        <div class="ce-name"><b>Warehouse build</b><small>at 5:30 AM</small></div>
+        <div class="ce-track">
+          <div class="ce-bar ce-ok" style="left:6.25%;width:8.75%" onpointerdown="hint(event,'Already done. A finished run cannot be moved.')"></div>
+          <span class="ce-lab" style="left:calc(15% + 6px)">✓ 5:30 to 6:12 AM · 42 min</span>
+          <div class="ce-now" style="left:54.167%"></div>
+        </div>
+      </div>
+
+      <div class="ce-row">
+        <div class="ce-name"><b>Staff dashboard</b><small>at 7:00 AM · uses BI token</small></div>
+        <div class="ce-track">
+          <div class="ce-bar ce-ok" style="left:25%" onpointerdown="hint(event,'Already done. A finished run cannot be moved.')"></div>
+          <span class="ce-lab" style="left:calc(25% + 14px)">✓ 7:00 to 7:03 AM · 3 min</span>
+          <div class="ce-now" style="left:54.167%"></div>
+        </div>
+      </div>
+
+      <div class="ce-row">
+        <div class="ce-name"><b>Dashboard refresh</b><small>at 8:45 AM · waits for server build · uses BI token</small></div>
+        <div class="ce-track">
+          <div class="ce-wait" style="left:46.875%;width:1.458%"></div>
+          <div class="ce-bar ce-run" style="left:48.333%;width:5.834%" onpointerdown="hint(event,'Already running. You can stop it, but not move it.')"></div>
+          <div class="ce-bar ce-exp" style="left:54.167%;width:8.75%" onpointerdown="hint(event,'Already running. You can stop it, but not move it.')"></div>
+          <span class="ce-lab" style="left:calc(62.917% + 6px)">● running · should end about 10:02</span>
+          <div class="ce-now" style="left:54.167%"></div>
+        </div>
+      </div>
+
+      <div class="ce-row">
+        <div class="ce-name"><b>Weekly publish</b><small id="adjRule">Tuesdays 9:30 AM · uses BI token</small></div>
+        <div class="ce-track">
+          <div class="ce-wait" id="adjWait"></div>
+          <div class="ce-due" id="adjDue" onpointerdown="down(event,'adj')" title="The time it is due. Drag me."></div>
+          <div class="ce-bar ce-plan ce-drag" id="adjBar" onpointerdown="down(event,'adj')" title="Drag me to another time"></div>
+          <span class="ce-lab" id="adjLab"></span>
+          <div class="ce-now" style="left:54.167%"></div>
+        </div>
+      </div>
+
+      <div class="ce-row">
+        <div class="ce-name"><b>Weekly extract</b><small id="extRule">Tuesdays 11:00 AM · usually takes 20 min</small></div>
+        <div class="ce-track">
+          <div class="ce-bar ce-plan ce-drag" id="extBar" onpointerdown="down(event,'ext')" title="Drag me to another time"></div>
+          <span class="ce-lab" id="extLab"></span>
+          <div class="ce-now" style="left:54.167%"></div>
+        </div>
+      </div>
+
+      <div class="ce-row">
+        <div class="ce-name"><b>Extract to CSV</b><small>after Weekly extract · usually takes 5 min</small></div>
+        <div class="ce-track">
+          <div class="ce-bar ce-plan" id="folBar" onpointerdown="hint(event,'This job starts after Weekly extract, so it follows that job. Drag Weekly extract instead.')"></div>
+          <span class="ce-lab dim" id="folLab"></span>
+          <div class="ce-now" style="left:54.167%"></div>
+        </div>
+      </div>
+
+      <div class="ce-row">
+        <div class="ce-name"><b>Vendor download</b><small>every 6 hours, until the file arrives</small></div>
+        <div class="ce-track">
+          <div class="ce-dia" style="left:12.5%"></div>
+          <span class="ce-lab" style="left:calc(12.5% + 12px)">◇ not yet at 6:00 · looks again at 12:00 PM</span>
+          <div class="ce-dia plan" style="left:87.5%"></div>
+          <div class="ce-now" style="left:54.167%"></div>
+        </div>
+      </div>
+
+      <div class="ce-row">
+        <div></div>
+        <div class="ce-track ce-foot"><span style="left:54.167%">▲ now, 9:20 AM</span></div>
+      </div>
+
+      <div class="ce-leg">
+        <span><i class="ce-k ce-plan" style="border-style:solid;border-color:var(--ink)"></i>planned, can be dragged</span>
+        <span><i class="ce-k ce-plan"></i>planned, follows another job</span>
+        <span><i class="ce-k" style="width:4px;height:14px;background:var(--ink);vertical-align:-3px"></i>the time it is due, when it has to wait</span>
+      </div>
+    </div>
+  </div></div>
+
+  <ol class="try">
+    <li><b>Drag "Weekly extract"</b> left or right. "Extract to CSV" follows it, because it starts after that job.</li>
+    <li><b>Drag "Weekly publish"</b> earlier than 10:02. It still runs at about 10:02, because Dashboard refresh has the BI token until then. Drag it past 10:02 and it runs when you put it.</li>
+    <li><b>Let go</b>, and it asks whether the change is for today only or from now on.</li>
+    <li><b>Try to drag a finished or running job</b>, or "Extract to CSV". It tells you why it can't move.</li>
+  </ol>
+  <p class="note">Times snap to 5 minutes, and a job can't be moved into the past. In this prototype the browser works out the plan, to keep the file small. In cats-eye, Python works out the plan and the browser only draws it.</p>
+</div>
+
+<div id="bubble"></div>
+<div id="pop"></div>
+
+<script>
+const START = 300, SPAN = 480, END = START + SPAN, NOW = 560, TOKEN_FREE = 602;
+const el = id => document.getElementById(id);
+const pct = m => ((m - START) / SPAN * 100) + '%';
+const fmt = m => { let h = Math.floor(m / 60), mm = m % 60, ap = h >= 12 ? 'PM' : 'AM'; h = h % 12 || 12; return h + ':' + String(mm).padStart(2, '0') + ' ' + ap; };
+const fresh = () => ({
+  adj: { t: 570, regular: 570, dur: 2, token: true, name: 'Weekly publish', every: 'Every Tuesday', tag: '' },
+  ext: { t: 660, regular: 660, dur: 20, token: false, name: 'Weekly extract', every: 'Every Tuesday', tag: '' }
+});
+let jobs = fresh();
+const FOLLOW_DUR = 5;
+const startOf = j => j.token ? Math.max(j.t, TOKEN_FREE) : j.t;
+
+function layout() {
+  const a = jobs.adj, as = startOf(a), held = as > a.t;
+  el('adjWait').style.display = held ? 'block' : 'none';
+  el('adjWait').style.left = pct(a.t);
+  el('adjWait').style.width = ((as - a.t) / SPAN * 100) + '%';
+  el('adjDue').style.display = held ? 'block' : 'none';
+  el('adjDue').style.left = pct(a.t);
+  el('adjBar').style.left = pct(as);
+  el('adjLab').style.left = 'calc(' + pct(as) + ' + 18px)';
+  el('adjLab').textContent = (held
+    ? '⏸ due ' + fmt(a.t) + ' · held for BI token · starts about ' + fmt(as)
+    : 'planned ' + fmt(as) + ' · about ' + a.dur + ' min') + a.tag;
+  el('adjRule').textContent = 'Tuesdays ' + fmt(a.regular) + ' · uses BI token';
+
+  const e = jobs.ext, ee = e.t + e.dur;
+  el('extBar').style.left = pct(e.t);
+  el('extBar').style.width = (e.dur / SPAN * 100) + '%';
+  el('extLab').style.left = 'calc(' + pct(ee) + ' + 6px)';
+  el('extLab').textContent = 'planned ' + fmt(e.t) + ' to ' + fmt(ee) + e.tag;
+  el('extRule').textContent = 'Tuesdays ' + fmt(e.regular) + ' · usually takes 20 min';
+
+  el('folBar').style.left = pct(ee);
+  el('folLab').style.left = 'calc(' + pct(ee) + ' + 14px)';
+  el('folLab').textContent = 'starts about ' + fmt(ee) + ' · after Weekly extract';
+
+  el('doneBy').textContent = fmt(Math.max(as + a.dur, ee + FOLLOW_DUR));
+}
+
+let drag = null, pending = null, hintTimer = null;
+
+function down(ev, key) {
+  closePop(true);
+  const tr = ev.currentTarget.closest('.ce-track'), r0 = tr.getBoundingClientRect(), j0 = jobs[key];
+  const grabbed = ev.currentTarget.id === 'adjBar' ? startOf(j0) : j0.t;
+  drag = { key: key, track: tr, before: j0.t, x0: ev.clientX, moved: false, off: (START + (ev.clientX - r0.left) / r0.width * SPAN) - grabbed };
+  ev.currentTarget.setPointerCapture(ev.pointerId);
+  ev.preventDefault();
+}
+
+window.addEventListener('pointermove', function (ev) {
+  if (!drag) return;
+  if (!drag.moved && Math.abs(ev.clientX - drag.x0) < 4) return;
+  drag.moved = true;
+  document.body.classList.add('dragging');
+  const r = drag.track.getBoundingClientRect(), j = jobs[drag.key];
+  let m = START + (ev.clientX - r.left) / r.width * SPAN - drag.off;
+  m = Math.round(m / 5) * 5;
+  m = Math.max(NOW, Math.min(END - j.dur, m));
+  j.t = m;
+  j.tag = '';
+  layout();
+  const s = startOf(j);
+  showBubble(ev.clientX, r.top - 6, fmt(m) + (s > m ? ' → runs about ' + fmt(s) + ', waits for the BI token' : ''));
+});
+
+window.addEventListener('pointerup', function (ev) {
+  if (!drag) return;
+  const d = drag; drag = null;
+  document.body.classList.remove('dragging');
+  el('bubble').style.display = 'none';
+  const j = jobs[d.key];
+  if (!d.moved || j.t === d.before) { j.t = d.before; layout(); return; }
+  pending = d;
+  const p = el('pop');
+  p.innerHTML = '<p>Move <b>' + j.name + '</b> from ' + fmt(d.before) + ' to <b>' + fmt(j.t) + '</b>?</p>' +
+    '<div class="row"><button class="pri" onclick="choose(\'today\')">Just today</button>' +
+    '<button onclick="choose(\'always\')">' + j.every + ' from now on</button>' +
+    '<button onclick="closePop(true)">Cancel</button></div>';
+  p.style.display = 'block';
+  p.style.left = Math.max(12, Math.min(window.innerWidth - 360, ev.clientX - 150)) + 'px';
+  p.style.top = (ev.clientY + 22) + 'px';
+});
+
+function choose(kind) {
+  if (!pending) return;
+  const j = jobs[pending.key];
+  if (kind === 'today') { j.tag = ' · moved for today'; }
+  else { j.regular = j.t; j.tag = ' · new regular time'; }
+  pending = null;
+  el('pop').style.display = 'none';
+  layout();
+}
+
+function closePop(revert) {
+  if (pending && revert) { jobs[pending.key].t = pending.before; }
+  pending = null;
+  el('pop').style.display = 'none';
+  layout();
+}
+
+function showBubble(x, y, text) {
+  const b = el('bubble');
+  b.textContent = text;
+  b.style.display = 'block';
+  b.style.left = Math.max(170, Math.min(window.innerWidth - 170, x)) + 'px';
+  b.style.top = y + 'px';
+}
+
+function hint(ev, text) {
+  const r = ev.currentTarget.getBoundingClientRect();
+  showBubble(ev.clientX, r.top - 6, text);
+  clearTimeout(hintTimer);
+  hintTimer = setTimeout(function () { if (!drag) el('bubble').style.display = 'none'; }, 2600);
+}
+
+function resetAll() { pending = null; el('pop').style.display = 'none'; jobs = fresh(); layout(); }
+
+layout();
+</script>
+</body>
+</html>

@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>cats-eye: live updates prototype</title>
+<style>
+body { --good:#0aac23; --crit:#dc3c3d; --warn:#fbb315; --run:#257de0; --grid:#e7e7e7; --axis:#c2c2c2; --surface:#ffffff; --ink:#191919; --ink2:#666666; --page:#f5f5f7;
+  margin:0; font-family:system-ui,-apple-system,BlinkMacSystemFont,sans-serif; background:var(--page); color:var(--ink); line-height:1.5; }
+body.dark { --run:#338ced; --grid:#303030; --axis:#474747; --surface:#191919; --ink:#efefef; --ink2:#9c9c9c; --page:#0b0b0b; }
+.page { padding:24px 32px 60px; max-width:1260px; }
+h2 { font-size:1.5rem; margin:0 0 6px; }
+.sub { color:var(--ink2); margin:0 0 14px; max-width:1000px; }
+.ctl { display:flex; align-items:center; gap:10px; margin:0 0 14px; max-width:1180px; flex-wrap:wrap; }
+.ctl button { font:inherit; font-size:13px; border:1px solid var(--axis); border-radius:6px; padding:6px 14px; background:var(--surface); color:var(--ink); cursor:pointer; }
+.ctl button.on { background:var(--ink); color:var(--surface); border-color:var(--ink); }
+.ctl input[type=range] { flex:1; min-width:260px; accent-color:var(--ink); }
+.ctl small { color:var(--ink2); }
+.ce { font-size:13px; }
+.ce-app { background:var(--surface); border:1px solid var(--grid); border-radius:10px; max-width:1180px; }
+.ce-top { display:flex; align-items:center; gap:14px; padding:10px 16px; border-bottom:1px solid var(--grid); }
+.ce-eye { width:28px; height:17px; border-radius:50%; background:var(--warn); position:relative; flex:none; transition:background .4s; }
+.ce-eye::after { content:''; position:absolute; left:50%; top:2px; bottom:2px; width:4px; margin-left:-2px; background:#0b0b0b; border-radius:50%; }
+.ce-eye.good { background:var(--good); }
+.ce-eye.crit { background:var(--crit); }
+.ce-brand { font-weight:700; font-size:15px; }
+.ce-sum { color:var(--ink2); }
+.ce-sum b { color:var(--ink); font-weight:600; }
+.ce-sp { flex:1; }
+.ce-live { font-size:11.5px; color:var(--ink2); white-space:nowrap; }
+.ce-live i { display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--good); margin-right:5px; animation:pulse 3s infinite; }
+@keyframes pulse { 0% { opacity:1; transform:scale(1.5); } 25% { opacity:1; transform:scale(1); } 100% { opacity:.35; } }
+.ce-btn { border:1px solid var(--axis); border-radius:6px; padding:3px 10px; font-size:12px; background:transparent; color:var(--ink); white-space:nowrap; display:inline-block; }
+.ce-btn.pri { background:var(--run); border-color:var(--run); color:#fff; }
+.ce-btn.off { opacity:.35; }
+.ce-seg { display:inline-flex; border:1px solid var(--axis); border-radius:6px; overflow:hidden; font-size:12px; }
+.ce-seg span { padding:3px 9px; cursor:pointer; }
+.ce-seg span + span { border-left:1px solid var(--axis); }
+.ce-sec { padding:12px 16px 10px; }
+.ce-row { display:grid; grid-template-columns:310px 1fr; }
+.ce-name { padding:5px 10px 5px 8px; border-top:1px solid var(--grid); min-width:0; }
+.ce-name b { display:block; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ce-name small { display:block; color:var(--ink2); font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ce-row.sel .ce-name { box-shadow:inset 3px 0 0 var(--ink); }
+.ce-row.sel .ce-name, .ce-row.sel .ce-track { background-color:color-mix(in srgb, var(--ink) 7%, var(--surface)); }
+.ce-row.sel .ce-lab { background:color-mix(in srgb, var(--ink) 7%, var(--surface)); }
+.ce-track { position:relative; min-height:38px; border-top:1px solid var(--grid); border-right:1px solid var(--grid); background-image:linear-gradient(to right, var(--grid) 1px, transparent 1px); background-size:12.5% 100%; }
+.ce-hours, .ce-foot { min-height:22px; background:none; border-top:none; border-right:none; }
+.ce-foot { border-top:1px solid var(--grid); }
+.ce-hours span { position:absolute; top:2px; font-size:11px; color:var(--ink2); transform:translateX(-50%); white-space:nowrap; }
+.ce-hours span.first { transform:none; }
+.ce-hours span.last { transform:translateX(-100%); }
+.ce-foot span { position:absolute; top:3px; font-size:11px; font-weight:700; transform:translateX(-50%); white-space:nowrap; }
+.ce-now { position:absolute; top:-1px; bottom:0; width:2px; margin-left:-1px; background:var(--ink); z-index:2; }
+.ce-bar { position:absolute; top:50%; height:16px; margin-top:-8px; border-radius:4px; min-width:8px; box-sizing:border-box; transition:background-color .5s; }
+.ce-ok { background:var(--good); }
+.ce-bad { background:var(--crit); }
+.ce-run { background:var(--run); }
+.ce-bar.ce-run { border-radius:4px 0 0 4px; }
+.ce-bar.ce-run.solo { border-radius:4px; }
+.ce-exp { border:1.5px solid var(--run); background:repeating-linear-gradient(135deg, var(--run) 0 2px, transparent 2px 7px); }
+.ce-bar.ce-exp { border-left:none; border-radius:0 4px 4px 0; min-width:0; }
+.ce-plan { border:1.5px dashed var(--ink2); background:transparent; }
+.ce-wait { position:absolute; top:50%; height:0; border-top:2px dotted var(--ink2); }
+.ce-dia { position:absolute; top:50%; width:8px; height:8px; margin:-6px 0 0 -6px; transform:rotate(45deg); border:2px solid var(--ink2); background:var(--surface); }
+.ce-dia.plan { border-style:dashed; }
+.ce-lab { position:absolute; top:50%; transform:translateY(-50%); font-size:11.5px; white-space:nowrap; background:var(--surface); padding:0 3px; z-index:3; }
+.ce-lab.dim { color:var(--ink2); }
+.ce-det { border-top:2px solid var(--ink); padding:12px 16px 14px; }
+.ce-deth { display:flex; align-items:center; gap:10px; margin-bottom:10px; }
+.ce-deth h4 { font-size:15px; margin:0; }
+.ce-pill { border-radius:999px; padding:2px 10px; font-size:12px; border:1px solid var(--axis); white-space:nowrap; }
+.ce-cols { display:grid; grid-template-columns:1fr 1.3fr; gap:30px; }
+.ce-col h5 { font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--ink2); margin:0 0 8px; font-weight:600; }
+.ce-runrow { display:grid; grid-template-columns:78px 1fr auto; gap:10px; padding:5px 0; border-bottom:1px solid var(--grid); align-items:baseline; }
+.ce-runrow > span:first-child { color:var(--ink2); }
+.ce-runrow.new { background:color-mix(in srgb, var(--good) 14%, var(--surface)); }
+.log { max-width:1180px; margin:16px 0 0; }
+.log h4 { font-size:13px; margin:0 0 6px; }
+.log ul { list-style:none; margin:0; padding:0; font-size:13px; }
+.log li { padding:4px 0; border-bottom:1px solid var(--grid); color:var(--ink2); }
+.log li:first-child { color:var(--ink); font-weight:600; }
+.log li span { display:inline-block; width:78px; color:var(--ink2); font-weight:400; }
+.note { color:var(--ink2); font-size:0.85rem; margin:14px 0 0; max-width:1000px; }
+</style>
+</head>
+<body>
+<div class="page">
+  <h2>Live updates, with no page reload</h2>
+  <p class="sub">Press Play and watch the morning run. The page never reloads: the bars, the header, the eye and the open job pane all change in place. Plain JavaScript, no React. You can also drag the slider to any time.</p>
+
+  <div class="ctl">
+    <button id="bPlay" onclick="setSpeed(1)">▶ Play</button>
+    <button id="bFast" onclick="setSpeed(6)">▶▶ Fast</button>
+    <button id="bPause" class="on" onclick="setSpeed(0)">⏸ Pause</button>
+    <button onclick="setSpeed(0); jump(560)">↺ Back to 9:20</button>
+    <input type="range" id="scrub" min="560" max="730" step="0.5" value="560" oninput="setSpeed(0); jump(this.value)">
+    <small>Play: 1 second = 1 minute</small>
+  </div>
+
+  <div class="ce"><div class="ce-app">
+    <div class="ce-top">
+      <span class="ce-eye" id="eye"></span>
+      <span class="ce-brand">cats-eye</span>
+      <span class="ce-sum" id="sum"></span>
+      <span class="ce-sp"></span>
+      <span class="ce-live" title="In cats-eye the browser checks with Python every few seconds"><i></i>live</span>
+      <span class="ce-sum" id="clock"></span>
+      <span class="ce-seg"><span onclick="document.body.classList.remove('dark')">☀ Light</span><span onclick="document.body.classList.add('dark')">☾ Dark</span></span>
+      <span class="ce-btn pri">+ Add job</span>
+    </div>
+    <div class="ce-sec">
+      <div class="ce-row">
+        <div></div>
+        <div class="ce-track ce-hours">
+          <span class="first" style="left:0">5 AM</span><span style="left:12.5%">6</span><span style="left:25%">7</span><span style="left:37.5%">8</span><span style="left:50%">9</span><span style="left:62.5%">10</span><span style="left:75%">11</span><span style="left:87.5%">12 PM</span><span class="last" style="left:100%">1 PM</span>
+        </div>
+      </div>
+
+      <div class="ce-row">
+        <div class="ce-name"><b>Warehouse build</b><small>at 5:30 AM</small></div>
+        <div class="ce-track">
+          <div class="ce-bar ce-ok" style="left:6.25%;width:8.75%"></div>
+          <span class="ce-lab" style="left:calc(15% + 6px)">✓ 5:30 to 6:12 AM · 42 min</span>
+          <div class="ce-now"></div>
+        </div>
+      </div>
+
+      <div class="ce-row">
+        <div class="ce-name"><b>Staff dashboard</b><small>at 7:00 AM · uses BI token</small></div>
+        <div class="ce-track">
+          <div class="ce-bar ce-ok" style="left:25%"></div>
+          <span class="ce-lab" style="left:calc(25% + 14px)">✓ 7:00 to 7:03 AM · 3 min</span>
+          <div class="ce-now"></div>
+        </div>
+      </div>
+
+      <div class="ce-row">
+        <div class="ce-name"><b>Dashboard refresh</b><small>at 8:45 AM · waits for server build · uses BI token</small></div>
+        <div class="ce-track">
+          <div class="ce-wait" style="left:46.875%;width:1.458%"></div>
+          <div id="pRun"></div>
+          <div id="pExp"></div>
+          <span class="ce-lab" id="pLab"></span>
+          <div class="ce-now"></div>
+        </div>
+      </div>
+
+      <div class="ce-row sel">
+        <div class="ce-name"><b>Weekly publish</b><small>Tuesdays 9:30 AM · uses BI token</small></div>
+        <div class="ce-track">
+          <div class="ce-wait" id="aWait"></div>
+          <div id="aBar"></div>
+          <span class="ce-lab" id="aLab"></span>
+          <div class="ce-now"></div>
+        </div>
+      </div>
+
+      <div class="ce-row">
+        <div class="ce-name"><b>Weekly extract</b><small>Tuesdays 11:00 AM · usually takes 20 min</small></div>
+        <div class="ce-track">
+          <div id="wRun"></div>
+          <div id="wExp"></div>
+          <span class="ce-lab" id="wLab"></span>
+          <div class="ce-now"></div>
+        </div>
+      </div>
+
+      <div class="ce-row">
+        <div class="ce-name"><b>Extract to CSV</b><small>after Weekly extract · retries 2 times</small></div>
+        <div class="ce-track">
+          <div id="c1"></div>
+          <div id="c2"></div>
+          <span class="ce-lab" id="cLab"></span>
+          <div class="ce-now"></div>
+        </div>
+      </div>
+
+      <div class="ce-row">
+        <div class="ce-name"><b>Vendor download</b><small>every 6 hours, until the file arrives</small></div>
+        <div class="ce-track">
+          <div class="ce-dia" style="left:12.5%"></div>
+          <span class="ce-lab" id="nLab" style="left:calc(12.5% + 12px)"></span>
+          <div class="ce-dia plan" id="nDia2" style="left:87.5%"></div>
+          <div class="ce-now"></div>
+        </div>
+      </div>
+
+      <div class="ce-row">
+        <div></div>
+        <div class="ce-track ce-foot"><span id="nowLab"></span></div>
+      </div>
+    </div>
+
+    <div class="ce-det">
+      <div class="ce-deth">
+        <h4>Weekly publish</h4>
+        <span class="ce-pill" id="panePill"></span>
+        <span class="ce-sp"></span>
+        <span class="ce-sum">This pane stays open while everything updates</span>
+      </div>
+      <div class="ce-cols">
+        <div class="ce-col">
+          <h5>Today's run</h5>
+          <span class="ce-btn" id="btn1">▶ Run now</span>
+          <span class="ce-btn" id="btn2">Skip today</span>
+          <span class="ce-btn" id="btn3">Move today's run…</span>
+        </div>
+        <div class="ce-col">
+          <h5>Recent runs · usually takes 2 min</h5>
+          <div class="ce-runrow new" id="todayRun"><span>Tue Dec 8</span><span>10:07 to 10:09 AM <small style="color:var(--ink2)">held 37 min</small></span><span>✓ 2 min</span></div>
+          <div class="ce-runrow"><span>Tue Dec 1</span><span>9:30 to 9:32 AM</span><span>✓ 2 min</span></div>
+          <div class="ce-runrow"><span>Tue Nov 24</span><span>9:41 to 9:43 AM <small style="color:var(--ink2)">held 11 min</small></span><span>✓ 2 min</span></div>
+        </div>
+      </div>
+    </div>
+  </div></div>
+
+  <div class="log">
+    <h4>What changed, newest first</h4>
+    <ul id="log"></ul>
+  </div>
+  <p class="note">Here the browser plays a recorded morning. In cats-eye the same drawing code would get each change from Python within about 3 seconds, and it would move the running bar and the "now" line by itself in between.</p>
+</div>
+
+<script>
+const START = 300, SPAN = 480, T0 = 560, TEND = 730;
+const P_START = 532, P_EXP = 602, P_END = 607;
+const A_DUE = 570, A_START = 607, A_END = 609;
+const W_AT = 660, W_EXP = 680, W_END = 678;
+const C1_START = 678, C1_FAIL = 679, C2_START = 684, C2_END = 688;
+const N_LOOK = 720;
+const el = id => document.getElementById(id);
+const pct = m => ((m - START) / SPAN * 100) + '%';
+const fmt = x => { const m = Math.floor(x); let h = Math.floor(m / 60), mm = m % 60, ap = h >= 12 ? 'PM' : 'AM'; h = h % 12 || 12; return h + ':' + String(mm).padStart(2, '0') + ' ' + ap; };
+function place(id, from, to, cls) { const e = el(id); e.className = cls; e.style.display = 'block'; e.style.left = pct(from); e.style.width = (Math.max(0, to - from) / SPAN * 100) + '%'; }
+function pill(id, at, cls) { const e = el(id); e.className = cls; e.style.display = 'block'; e.style.left = pct(at); e.style.width = ''; }
+function hide(id) { el(id).style.display = 'none'; }
+function lab(id, at, gap, text, dim) { const e = el(id); e.style.left = 'calc(' + pct(at) + ' + ' + gap + 'px)'; e.textContent = text; e.className = 'ce-lab' + (dim ? ' dim' : ''); }
+
+const MARKS = [
+  [602, 'Dashboard refresh passed its usual length. Its expected end shifts, and so does the job waiting behind it.'],
+  [607, 'Dashboard refresh finished: 1 h 15 min, 5 min longer than usual.'],
+  [607, 'Weekly publish started by itself: the BI token is free.'],
+  [609, 'Weekly publish finished: 2 min.'],
+  [660, 'Weekly extract started.'],
+  [678, 'Weekly extract finished: 18 min. Extract to CSV started after it.'],
+  [679, 'Extract to CSV failed. It will try again in 5 minutes.'],
+  [684, 'Extract to CSV: second try started.'],
+  [688, 'Extract to CSV finished on the second try.'],
+  [720, 'Vendor download looked: not yet. It looks again at 6:00 PM.']
+];
+
+function render(now) {
+  const n = Math.min(Math.max(now, T0), TEND);
+  document.querySelectorAll('.ce-now').forEach(e => { e.style.left = pct(n); });
+  el('nowLab').style.left = pct(n);
+  el('nowLab').textContent = '▲ now, ' + fmt(n);
+  el('clock').textContent = 'Tue Dec 8 · ' + fmt(n);
+
+  // Dashboard refresh
+  const pExp = Math.max(P_EXP, n + 2);
+  if (n < P_END) {
+    place('pRun', P_START, n, 'ce-bar ce-run');
+    place('pExp', n, pExp, 'ce-bar ce-exp');
+    lab('pLab', pExp, 6, n < P_EXP ? '● running · should end about ' + fmt(P_EXP) : '● running longer than usual · now about ' + fmt(pExp));
+  } else {
+    place('pRun', P_START, P_END, 'ce-bar ce-ok'); hide('pExp');
+    lab('pLab', P_END, 6, '✓ 8:52 to 10:07 AM · 1 h 15 min');
+  }
+
+  // Weekly publish: held behind Dashboard refresh for the BI token
+  let aText;
+  const aStart = n < A_START ? pExp : A_START;
+  el('aWait').style.left = pct(A_DUE);
+  el('aWait').style.width = ((aStart - A_DUE) / SPAN * 100) + '%';
+  if (n < A_START) { pill('aBar', aStart, 'ce-bar ce-plan'); aText = '⏸ held for BI token · starts about ' + fmt(aStart); }
+  else if (n < A_END) { pill('aBar', A_START, 'ce-bar ce-run solo'); aText = '● running since 10:07 AM'; }
+  else { pill('aBar', A_START, 'ce-bar ce-ok'); aText = '✓ 10:07 to 10:09 AM · 2 min'; }
+  lab('aLab', aStart, 16, aText);
+  el('panePill').textContent = aText;
+  ['btn1', 'btn2', 'btn3'].forEach(b => el(b).classList.toggle('off', n >= A_START));
+  el('todayRun').style.display = n >= A_END ? 'grid' : 'none';
+
+  // Weekly extract
+  if (n < W_AT) { place('wRun', W_AT, W_EXP, 'ce-bar ce-plan'); hide('wExp'); lab('wLab', W_EXP, 6, 'planned 11:00 to 11:20 AM'); }
+  else if (n < W_END) { place('wRun', W_AT, n, 'ce-bar ce-run'); place('wExp', n, W_EXP, 'ce-bar ce-exp'); lab('wLab', W_EXP, 6, '● running · should end about 11:20'); }
+  else { place('wRun', W_AT, W_END, 'ce-bar ce-ok'); hide('wExp'); lab('wLab', W_END, 6, '✓ 11:00 to 11:18 AM · 18 min'); }
+
+  // Extract to CSV: starts after Weekly extract, fails once, then the retry works
+  if (n < C1_START) { pill('c1', W_EXP, 'ce-bar ce-plan'); hide('c2'); lab('cLab', W_EXP, 16, 'starts about 11:20 AM · after Weekly extract', true); }
+  else if (n < C1_FAIL) { pill('c1', C1_START, 'ce-bar ce-run solo'); hide('c2'); lab('cLab', C1_START, 16, '● running since 11:18 AM'); }
+  else if (n < C2_START) { pill('c1', C1_START, 'ce-bar ce-bad'); pill('c2', C2_START, 'ce-bar ce-plan'); lab('cLab', C2_START, 16, '✕ failed 11:19 · tries again at 11:24'); }
+  else if (n < C2_END) { pill('c1', C1_START, 'ce-bar ce-bad'); pill('c2', C2_START, 'ce-bar ce-run solo'); lab('cLab', C2_START, 16, '✕ failed 11:19 · ● second try running'); }
+  else { pill('c1', C1_START, 'ce-bar ce-bad'); place('c2', C2_START, C2_END, 'ce-bar ce-ok'); lab('cLab', C2_END, 8, '✕ failed 11:19 · ✓ retry worked 11:24 to 11:28'); }
+
+  // Vendor download
+  el('nDia2').className = 'ce-dia' + (n >= N_LOOK ? '' : ' plan');
+  el('nLab').textContent = n >= N_LOOK ? '◇ not yet at 6:00 and 12:00 · looks again at 6:00 PM' : '◇ not yet at 6:00 · looks again at 12:00 PM';
+
+  // Header and eye
+  let eye = '', sum;
+  if (n < A_START) sum = '<b>1 running</b> · 1 held · all done by about <b>' + fmt(Math.max(685, pExp + 2)) + '</b>';
+  else if (n < A_END) sum = '<b>1 running</b> · all done by about <b>11:25 AM</b>';
+  else if (n < W_AT) { sum = '<b>nothing running</b> · next: Weekly extract at 11:00 AM'; eye = 'good'; }
+  else if (n < C1_FAIL) sum = '<b>1 running</b> · all done by about <b>11:25 AM</b>';
+  else if (n < C2_START) { sum = '<b>1 failed</b> · trying again at 11:24 AM'; eye = 'crit'; }
+  else if (n < C2_END) sum = '<b>1 running</b> (second try) · all done by about <b>11:29 AM</b>';
+  else if (n < N_LOOK) { sum = '<b>all done for the morning</b> · next: Vendor download looks at 12:00 PM'; eye = 'good'; }
+  else { sum = '<b>all done</b> · Vendor download looks again at 6:00 PM'; eye = 'good'; }
+  el('sum').innerHTML = sum;
+  el('eye').className = 'ce-eye' + (eye ? ' ' + eye : '');
+
+  // What changed
+  const seen = MARKS.filter(m => m[0] <= n).reverse();
+  el('log').innerHTML = seen.length
+    ? seen.map(m => '<li><span>' + fmt(m[0]) + '</span>' + m[1] + '</li>').join('')
+    : '<li><span>9:20 AM</span>Nothing yet. Press Play.</li>';
+}
+
+let sim = T0, speed = 0, last = null;
+function marks() {
+  el('bPlay').classList.toggle('on', speed === 1);
+  el('bFast').classList.toggle('on', speed === 6);
+  el('bPause').classList.toggle('on', speed === 0);
+}
+function setSpeed(s) { if (s > 0 && sim >= TEND) { sim = T0; } speed = s; marks(); }
+function jump(m) { sim = Number(m); render(sim); el('scrub').value = sim; }
+function frame(ts) {
+  if (last !== null && speed > 0) {
+    sim = Math.min(TEND, sim + (ts - last) / 1000 * speed);
+    if (sim >= TEND) { speed = 0; marks(); }
+    render(sim);
+    el('scrub').value = sim;
+  }
+  last = ts;
+  requestAnimationFrame(frame);
+}
+render(sim);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

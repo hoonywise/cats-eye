@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>cats-eye: home screen with one job selected</title>
+<style>
+body { --text-secondary:#666666; margin:0; padding:28px 32px 60px; font-family:system-ui,-apple-system,BlinkMacSystemFont,sans-serif; background:#f5f5f7; color:#1d1d1f; line-height:1.5; }
+h2 { font-size:1.5rem; margin:0 0 6px; }
+.subtitle { color:#666666; margin:0 0 18px; max-width:1000px; }
+.mockup { max-width:1230px; }
+.mockup-header { display:none; }
+</style>
+</head>
+<body>
+<style>
+.ce { --good:#0aac23; --crit:#dc3c3d; --warn:#fbb315; --run:#257de0; --grid:#e7e7e7; --axis:#c2c2c2; --surface:#ffffff; --ink:#191919; --ink2:#666666; font-size:13px; color:var(--ink); }
+@media (prefers-color-scheme: dark) { .ce:not(.light) { --run:#338ced; --grid:#303030; --axis:#474747; --surface:#191919; --ink:#efefef; --ink2:#9c9c9c; } }
+.ce.dark { --run:#338ced; --grid:#303030; --axis:#474747; --surface:#191919; --ink:#efefef; --ink2:#9c9c9c; }
+.ce-app { background:var(--surface); border:1px solid var(--grid); border-radius:10px; overflow:hidden; max-width:1180px; }
+.ce-top { display:flex; align-items:center; gap:14px; padding:10px 16px; border-bottom:1px solid var(--grid); }
+.ce-eye { width:28px; height:17px; border-radius:50%; background:var(--warn); position:relative; flex:none; }
+.ce-eye::after { content:''; position:absolute; left:50%; top:2px; bottom:2px; width:4px; margin-left:-2px; background:#0b0b0b; border-radius:50%; }
+.ce-brand { font-weight:700; font-size:15px; }
+.ce-sum { color:var(--ink2); }
+.ce-sum b { color:var(--ink); font-weight:600; }
+.ce-sp { flex:1; }
+.ce-btn { border:1px solid var(--axis); border-radius:6px; padding:3px 10px; font-size:12px; background:transparent; color:var(--ink); white-space:nowrap; display:inline-block; }
+.ce-btn.pri { background:var(--run); border-color:var(--run); color:#fff; }
+.ce-seg { display:inline-flex; border:1px solid var(--axis); border-radius:6px; overflow:hidden; font-size:12px; }
+.ce-seg span { padding:3px 9px; cursor:pointer; color:var(--ink); }
+.ce-seg span + span { border-left:1px solid var(--axis); }
+.ce-chip { border:1px solid var(--axis); border-radius:999px; padding:2px 10px; font-size:12px; color:var(--ink2); white-space:nowrap; }
+.ce-chip.on { background:var(--ink); color:var(--surface); border-color:var(--ink); }
+.ce-sec { padding:12px 16px 14px; }
+.ce-sech { display:flex; align-items:center; gap:8px; margin-bottom:8px; }
+.ce-sech h4 { font-size:13px; font-weight:700; margin:0 6px 0 0; }
+.ce-row { display:grid; grid-template-columns:310px 1fr; }
+.ce-name { padding:5px 10px 5px 8px; border-top:1px solid var(--grid); min-width:0; }
+.ce-name b { display:block; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ce-name small { display:block; color:var(--ink2); font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ce-track { position:relative; min-height:38px; border-top:1px solid var(--grid); border-right:1px solid var(--grid); background-image:linear-gradient(to right, var(--grid) 1px, transparent 1px); background-size:12.5% 100%; }
+.ce-hours, .ce-foot { min-height:22px; background:none; border-top:none; border-right:none; }
+.ce-foot { border-top:1px solid var(--grid); }
+.ce-hours span { position:absolute; top:2px; font-size:11px; color:var(--ink2); transform:translateX(-50%); white-space:nowrap; }
+.ce-hours span.first { transform:none; }
+.ce-hours span.last { transform:translateX(-100%); }
+.ce-foot span { position:absolute; top:3px; font-size:11px; font-weight:700; transform:translateX(-50%); white-space:nowrap; }
+.ce-now { position:absolute; top:-1px; bottom:0; width:2px; margin-left:-1px; background:var(--ink); z-index:2; }
+.ce-bar { position:absolute; top:50%; height:16px; margin-top:-8px; border-radius:4px; min-width:8px; box-sizing:border-box; }
+.ce-ok { background:var(--good); }
+.ce-bad { background:var(--crit); }
+.ce-run { background:var(--run); }
+.ce-bar.ce-run { border-radius:4px 0 0 4px; }
+.ce-exp { border:1.5px solid var(--run); background:repeating-linear-gradient(135deg, var(--run) 0 2px, transparent 2px 7px); }
+.ce-bar.ce-exp { border-left:none; border-radius:0 4px 4px 0; }
+.ce-plan { border:1.5px dashed var(--ink2); background:transparent; }
+.ce-wait { position:absolute; top:50%; height:0; border-top:2px dotted var(--ink2); }
+.ce-dia { position:absolute; top:50%; width:8px; height:8px; margin:-6px 0 0 -6px; transform:rotate(45deg); border:2px solid var(--ink2); background:var(--surface); }
+.ce-dia.plan { border-style:dashed; }
+.ce-lab { position:absolute; top:50%; transform:translateY(-50%); font-size:11.5px; white-space:nowrap; background:var(--surface); padding:0 3px; z-index:1; }
+.ce-lab.dim { color:var(--ink2); }
+.ce-row.sel .ce-name { box-shadow:inset 3px 0 0 var(--ink); }
+.ce-row.sel .ce-name, .ce-row.sel .ce-track { background-color:color-mix(in srgb, var(--ink) 7%, var(--surface)); }
+.ce-row.sel .ce-lab { background:transparent; }
+.ce-det { border-top:2px solid var(--ink); padding:14px 16px 18px; }
+.ce-deth { display:flex; align-items:center; gap:10px; margin-bottom:14px; }
+.ce-deth h4 { font-size:15px; margin:0; }
+.ce-pill { border-radius:999px; padding:2px 10px; font-size:12px; border:1px solid var(--axis); white-space:nowrap; }
+.ce-sw { display:inline-block; width:30px; height:17px; border-radius:999px; background:var(--ink); position:relative; vertical-align:middle; }
+.ce-sw::after { content:''; position:absolute; top:2px; right:2px; width:13px; height:13px; border-radius:50%; background:var(--surface); }
+.ce-cols { display:grid; grid-template-columns:0.9fr 1.5fr 1.1fr; gap:26px; }
+.ce-col h5 { font-size:11px; text-transform:uppercase; letter-spacing:.05em; color:var(--ink2); margin:0 0 8px; font-weight:600; }
+.ce-act { margin-bottom:10px; }
+.ce-act .ce-btn { padding:5px 12px; font-size:12.5px; }
+.ce-act small { color:var(--ink2); font-size:11px; display:block; margin:3px 0 0 2px; }
+.ce-rule { display:grid; grid-template-columns:96px 1fr auto; gap:10px; padding:6px 0; border-bottom:1px solid var(--grid); align-items:baseline; }
+.ce-rule > span:first-child { color:var(--ink2); }
+.ce-rule u { font-size:12px; text-decoration:underline; color:var(--ink2); white-space:nowrap; }
+.ce-code { font-family:ui-monospace, Menlo, Consolas, monospace; font-size:11.5px; background:color-mix(in srgb, var(--ink) 8%, transparent); padding:1px 6px; border-radius:4px; }
+.ce-runrow { display:grid; grid-template-columns:78px 1fr auto; gap:10px; padding:6px 0; border-bottom:1px solid var(--grid); align-items:baseline; }
+.ce-runrow > span:first-child { color:var(--ink2); }
+.ce-note { color:var(--text-secondary); font-size:0.85rem; margin:0.5rem 0 1.75rem; }
+</style>
+
+<h2>Home screen with one job selected</h2>
+<p class="subtitle">Reference prototype. The timeline stays on top and the lower half shows the selected job. It is static: nothing moves or saves. The Light and Dark buttons switch the theme.</p>
+
+<div class="mockup">
+  <div class="mockup-header">Home screen with one job selected</div>
+  <div class="mockup-body">
+    <div class="ce"><div class="ce-app">
+      <div class="ce-top">
+        <span class="ce-eye"></span>
+        <span class="ce-brand">cats-eye</span>
+        <span class="ce-sum"><b>1 running</b> · 1 held · all done by about <b>10:04 AM</b></span>
+        <span class="ce-sp"></span>
+        <span class="ce-sum">Tue Dec 8 · 9:20 AM</span>
+        <span class="ce-seg"><span onclick="var r=this.closest('.ce');r.classList.remove('dark');r.classList.add('light')">☀ Light</span><span onclick="var r=this.closest('.ce');r.classList.remove('light');r.classList.add('dark')">☾ Dark</span></span>
+        <span class="ce-btn pri">+ Add job</span>
+      </div>
+      <div class="ce-sec" style="padding-bottom:6px">
+        <div class="ce-sech">
+          <h4>Today</h4>
+          <span class="ce-chip on">5 AM to 1 PM</span><span class="ce-chip">Whole day</span>
+          <span class="ce-sp"></span>
+          <span class="ce-btn">◀ Mon Dec 7</span><span class="ce-btn">Today</span>
+        </div>
+
+        <div class="ce-row">
+          <div></div>
+          <div class="ce-track ce-hours">
+            <span class="first" style="left:0">5 AM</span><span style="left:12.5%">6</span><span style="left:25%">7</span><span style="left:37.5%">8</span><span style="left:50%">9</span><span style="left:62.5%">10</span><span style="left:75%">11</span><span style="left:87.5%">12 PM</span><span class="last" style="left:100%">1 PM</span>
+          </div>
+        </div>
+
+        <div class="ce-row">
+          <div class="ce-name"><b>Warehouse build</b><small>at 5:30 AM</small></div>
+          <div class="ce-track">
+            <div class="ce-bar ce-ok" style="left:6.25%;width:8.75%" title="Done. 5:30 to 6:12 AM, 42 min."></div>
+            <span class="ce-lab" style="left:calc(15% + 6px)">✓ 5:30 to 6:12 AM · 42 min</span>
+            <div class="ce-now" style="left:54.167%"></div>
+          </div>
+        </div>
+        <div class="ce-row">
+          <div class="ce-name"><b>Sales export to CSV</b><small>after Warehouse build · retries 2 times</small></div>
+          <div class="ce-track">
+            <div class="ce-bar ce-bad" style="left:15%" title="Failed at 6:12 AM. Tried again 5 minutes later."></div>
+            <div class="ce-bar ce-ok" style="left:16.25%" title="The retry worked. 6:18 to 6:20 AM."></div>
+            <span class="ce-lab" style="left:calc(16.25% + 14px)">✕ failed 6:12 · ✓ retry worked 6:18</span>
+            <div class="ce-now" style="left:54.167%"></div>
+          </div>
+        </div>
+        <div class="ce-row">
+          <div class="ce-name"><b>Staff dashboard</b><small>at 7:00 AM · uses BI token</small></div>
+          <div class="ce-track">
+            <div class="ce-bar ce-ok" style="left:25%" title="Done. 7:00 to 7:03 AM, 3 min."></div>
+            <span class="ce-lab" style="left:calc(25% + 14px)">✓ 7:00 to 7:03 AM · 3 min</span>
+            <div class="ce-now" style="left:54.167%"></div>
+          </div>
+        </div>
+        <div class="ce-row">
+          <div class="ce-name"><b>Dashboard refresh</b><small>at 8:45 AM · waits for server build · uses BI token</small></div>
+          <div class="ce-track">
+            <div class="ce-wait" style="left:46.875%;width:1.458%" title="Waited 7 minutes for the check to pass"></div>
+            <div class="ce-bar ce-run" style="left:48.333%;width:5.834%" title="Running since 8:52 AM"></div>
+            <div class="ce-bar ce-exp" style="left:54.167%;width:8.75%" title="Expected to end about 10:02 AM"></div>
+            <span class="ce-lab" style="left:calc(62.917% + 6px)">● running · should end about 10:02</span>
+            <div class="ce-now" style="left:54.167%"></div>
+          </div>
+        </div>
+        <div class="ce-row sel">
+          <div class="ce-name"><b>Weekly publish</b><small>Tuesdays 9:30 AM · uses BI token</small></div>
+          <div class="ce-track">
+            <div class="ce-wait" style="left:56.25%;width:6.667%" title="Due at 9:30, waiting its turn for the BI token"></div>
+            <div class="ce-bar ce-plan" style="left:62.917%" title="Will start when Dashboard refresh ends, about 10:02 AM"></div>
+            <span class="ce-lab" style="left:calc(62.917% + 14px)">⏸ held for BI token · starts about 10:02</span>
+            <div class="ce-now" style="left:54.167%"></div>
+          </div>
+        </div>
+        <div class="ce-row">
+          <div class="ce-name"><b>Vendor download</b><small>every 6 hours, until the file arrives</small></div>
+          <div class="ce-track">
+            <div class="ce-dia" style="left:12.5%" title="6:00 AM: not yet"></div>
+            <span class="ce-lab" style="left:calc(12.5% + 12px)">◇ not yet at 6:00 · looks again at 12:00 PM</span>
+            <div class="ce-dia plan" style="left:87.5%" title="Next look: 12:00 PM"></div>
+            <div class="ce-now" style="left:54.167%"></div>
+          </div>
+        </div>
+        <div class="ce-row">
+          <div class="ce-name"><b>Vendor load</b><small>after Vendor download</small></div>
+          <div class="ce-track">
+            <span class="ce-lab dim" style="left:8px">… waits for Vendor download</span>
+            <div class="ce-now" style="left:54.167%"></div>
+          </div>
+        </div>
+        <div class="ce-row">
+          <div></div>
+          <div class="ce-track ce-foot"><span style="left:54.167%">▲ now, 9:20 AM</span></div>
+        </div>
+      </div>
+
+      <div class="ce-det">
+        <div class="ce-deth">
+          <h4>Weekly publish</h4>
+          <span class="ce-pill">⏸ held for BI token · starts about 10:02 AM</span>
+          <span class="ce-sp"></span>
+          <span class="ce-sum">On</span><span class="ce-sw"></span>
+          <span class="ce-btn">✕ Back to all jobs</span>
+        </div>
+        <div class="ce-cols">
+          <div class="ce-col">
+            <h5>Today's run</h5>
+            <div class="ce-act"><span class="ce-btn">▶ Run now</span><small>Goes next, as soon as the BI token is free.</small></div>
+            <div class="ce-act"><span class="ce-btn">Skip today</span><small>The next run would be Tue Dec 15.</small></div>
+            <div class="ce-act"><span class="ce-btn">Move today's run…</span><small>Pick another time, for today only.</small></div>
+          </div>
+          <div class="ce-col">
+            <h5>How it starts, every week</h5>
+            <div class="ce-rule"><span>When</span><span>Tuesdays at 9:30 AM</span><u>Change</u></div>
+            <div class="ce-rule"><span>Shares</span><span>BI token: one job at a time</span><u>Change</u></div>
+            <div class="ce-rule"><span>Waits for</span><span>nothing</span><u>Add a check</u></div>
+            <div class="ce-rule"><span>If it fails</span><span>try again 2 times, 5 min apart</span><u>Change</u></div>
+            <div class="ce-rule"><span>Too long</span><span>stop it after 30 min</span><u>Change</u></div>
+            <div class="ce-rule"><span>Email me</span><span>when it fails, or has not started by 11:00 AM</span><u>Change</u></div>
+            <div class="ce-rule"><span>Runs</span><span><span class="ce-code">python -m publish.weekly</span><br><small style="color:var(--ink2)">in C:\work\publish</small></span><u>Change</u></div>
+          </div>
+          <div class="ce-col">
+            <h5>Recent runs · usually takes 2 min</h5>
+            <div class="ce-runrow"><span>Tue Dec 1</span><span>9:30 to 9:32 AM</span><span>✓ 2 min</span></div>
+            <div class="ce-runrow"><span>Tue Nov 24</span><span>9:41 to 9:43 AM <small style="color:var(--ink2)">held 11 min</small></span><span>✓ 2 min</span></div>
+            <div class="ce-runrow"><span>Tue Nov 17</span><span>9:30 to 9:33 AM</span><span>✓ 3 min</span></div>
+            <div class="ce-runrow"><span>Tue Nov 10</span><span>9:30 AM <small style="color:var(--ink2)">retry worked 9:36</small></span><span>✕ then ✓</span></div>
+            <div style="margin-top:8px"><u style="color:var(--ink2);font-size:12px">All runs and their output ›</u></div>
+          </div>
+        </div>
+      </div>
+    </div></div>
+  </div>
+</div>
+<p class="ce-note">Left column: changes for today only. Middle: the job's standing rules, each one changeable. Right: what happened before. A change to the standing rules never needs admin rights.</p>
+</body>
+</html>
