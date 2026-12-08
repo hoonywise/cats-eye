@@ -21,6 +21,11 @@ SELFCHECK_EVERY = timedelta(hours=1)
 _Spawn = Callable[[Sequence[str], Path], proc.Spawned]
 
 
+def _due(now: datetime, last: datetime | None, every: timedelta) -> bool:
+    """True the first time, once `every` has passed, or when the clock stepped back."""
+    return last is None or now < last or now - last >= every
+
+
 class Scheduler:
     def __init__(
         self,
@@ -41,10 +46,10 @@ class Scheduler:
 
     def tick(self) -> None:
         now = self.clock.now()
-        if self._last_beat is None or now - self._last_beat >= timedelta(seconds=BEAT_EVERY_S):
+        if _due(now, self._last_beat, timedelta(seconds=BEAT_EVERY_S)):
             store.beat(self.conn, "scheduler", os.getpid(), now)
             self._last_beat = now
-        if self._last_selfcheck is None or now - self._last_selfcheck >= SELFCHECK_EVERY:
+        if _due(now, self._last_selfcheck, SELFCHECK_EVERY):
             self._selfcheck(now)
             self._last_selfcheck = now
 

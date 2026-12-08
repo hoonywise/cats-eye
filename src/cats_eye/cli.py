@@ -7,7 +7,7 @@ from cats_eye.clock import Clock, SystemClock
 
 
 def _scheduler(args: argparse.Namespace) -> int:
-    return scheduler.run(paths.home(str(args.home) if args.home else None), SystemClock())
+    return scheduler.run(paths.home(str(args.home) if args.home else None), args.clock)
 
 
 def build_parser() -> argparse.ArgumentParser:

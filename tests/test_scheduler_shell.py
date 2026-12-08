@@ -102,7 +102,7 @@ def test_sigterm_ends_the_loop_and_handlers_are_put_back(home: Path):
     def sleep(seconds: float) -> None:
         ticks.append(1)
         if len(ticks) == 3:
-            os.kill(os.getpid(), signal.SIGTERM)
+            signal.raise_signal(signal.SIGTERM)
 
     assert scheduler.run(home, clk, sleep=sleep) == 0
     assert len(ticks) == 3
@@ -122,7 +122,19 @@ def test_it_runs_outside_the_main_thread(home: Path):
 
 
 def test_the_scheduler_command_runs_it(home: Path, monkeypatch: pytest.MonkeyPatch):
-    seen: list[Path] = []
-    monkeypatch.setattr(scheduler, "run", lambda h, c: seen.append(h) or 0)
-    assert cli.main(["scheduler"]) == 0
-    assert seen == [home]
+    seen: list[tuple[Path, object]] = []
+    monkeypatch.setattr(scheduler, "run", lambda h, c: seen.append((h, c)) or 0)
+    clk = FakeClock(utc(2026, 12, 8, 16))
+    assert cli.main(["scheduler"], clock=clk) == 0
+    assert seen == [(home, clk)]
+
+
+def test_a_clock_that_steps_back_does_not_stall_the_beat(home: Path):
+    clk = FakeClock(utc(2026, 12, 8, 16))
+    sched = scheduler.Scheduler(home, clk)
+    sched.tick()
+    clk.set(utc(2026, 12, 8, 15))
+    sched.tick()
+    beat = store.heartbeat(db.connect(home), "scheduler")
+    assert beat is not None and beat.beat_at == utc(2026, 12, 8, 15)
+    sched.close()
