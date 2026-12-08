@@ -10,7 +10,7 @@ import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import timedelta, tzinfo
+from datetime import UTC, timedelta, tzinfo
 from pathlib import Path
 from typing import Literal
 
@@ -157,7 +157,8 @@ def _python() -> list[Result]:
 def _signature(run: Run, platform: str) -> list[Result]:
     if platform != "win32":
         return []
-    command = f"(Get-AuthenticodeSignature -LiteralPath '{sys.executable}').Status"
+    path = sys.executable.replace("'", "''")
+    command = f"(Get-AuthenticodeSignature -LiteralPath '{path}').Status"
     code, out = run(["powershell.exe", "-NoProfile", "-Command", command])
     status = _decode(out, platform).strip()
     if code == 0 and status == "Valid":
@@ -186,9 +187,18 @@ def _data_folder(home: Path, env: Mapping[str, str]) -> list[Result]:
     return results
 
 
-def _time_zone(tz: tzinfo | None) -> list[Result]:
-    zone = tz or local_zone()
-    return [_ok(f"Time zone: {getattr(zone, 'key', None) or str(zone)}")]
+def _time_zone(tz: tzinfo | None) -> tuple[tzinfo, list[Result]]:
+    """The zone to show times in, and the result. UTC stands in when the PC's zone is unreadable."""
+    try:
+        zone = tz or local_zone()
+        return zone, [_ok(f"Time zone: {getattr(zone, 'key', None) or str(zone)}")]
+    except Exception:  # noqa: BLE001 - tzlocal raises several kinds of error
+        return UTC, [
+            _fail(
+                "Time zone: the PC's time zone could not be read, so job times cannot be "
+                "trusted until it is fixed; times below are shown in UTC"
+            )
+        ]
 
 
 def _scheduler(conn: sqlite3.Connection, clock: Clock, tz: tzinfo) -> list[Result]:
@@ -270,7 +280,7 @@ def checks(
     env: Mapping[str, str] | None = None,
 ) -> list[Result]:
     """Every check, in order."""
-    zone = tz or local_zone()
+    zone, zone_results = _time_zone(tz)
     results = _safe("Python", _python)
     results += _safe("Python signature", lambda: _signature(run, platform))
     results += _safe("Data folder", lambda: _data_folder(home, os.environ if env is None else env))
@@ -282,7 +292,7 @@ def checks(
         return [_ok(f"Database: opens ({paths.db_file(home)})")]
 
     results += _safe("Database", open_db)
-    results += _safe("Time zone", lambda: _time_zone(zone))
+    results += zone_results
 
     def needs_db(label: str, check: Callable[[sqlite3.Connection], list[Result]]) -> None:
         if conn_box:

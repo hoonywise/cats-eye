@@ -270,3 +270,32 @@ def test_the_command_returns_0_when_nothing_failed(  # type: ignore[no-untyped-d
     )
     assert cli.main(["doctor"], clock=FakeClock(NOW)) == 0
     assert capsys.readouterr().out.splitlines() == ["ok    A: fine", "WARN  B: hm"]
+
+
+def test_an_unreadable_time_zone_is_a_failure_and_the_rest_still_runs(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken() -> ZoneInfo:
+        raise LookupError("no such zone")
+
+    monkeypatch.setattr(doctor, "local_zone", broken)
+    conn = db.connect(home)
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 16))
+    results = doctor.checks(home, FakeClock(NOW))
+    level = {r.text.split(":")[0]: r.level for r in results}
+    assert level["Time zone"] == "fail" and level["Scheduler"] == "ok"
+    (zone,) = [r for r in results if r.text.startswith("Time zone")]
+    assert "could not be read" in zone.text and "cannot be trusted" in zone.text
+    assert any("running since Tue Dec 8, 4:00 PM" in r.text for r in results)
+
+
+def test_a_quote_in_the_python_path_is_doubled_for_powershell(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "executable", r"C:\Users\o'brien\.venv\Scripts\python.exe")
+    run = _windows_run()
+    doctor.checks(home, FakeClock(NOW), platform="win32", run=run)
+    assert run.calls[0][-1] == (  # type: ignore[attr-defined]
+        r"(Get-AuthenticodeSignature -LiteralPath "
+        r"'C:\Users\o''brien\.venv\Scripts\python.exe').Status"
+    )
