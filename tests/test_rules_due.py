@@ -1,0 +1,409 @@
+from dataclasses import replace
+from datetime import time
+
+import pytest
+
+from cats_eye import rules
+from cats_eye.model import Alert, At, Check, Run, RunState, StartTry
+from tests.builders import LA, WED, World, after, at, every, job, local
+
+# ---------------------------------------------------------------- from the brief
+
+
+def test_it_starts_at_its_time():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.to(local(8, 44))
+    assert w.runs("build") == []
+    w.to(local(8, 45))
+    r = w.run("build")
+    assert (r.state, r.origin, r.due_at, r.slot, r.tries_used) == (
+        "running",
+        "schedule",
+        local(8, 45),
+        local(8, 45),
+        1,
+    )
+    assert w.effects == [StartTry(r.id)]
+
+
+def test_not_on_other_days():  # 2026-12-08 is a Tuesday
+    w = World(job("build", start=at("08:45", days="mon")), start=local(0))
+    w.to(local(23, 59))
+    assert w.runs("build") == []
+
+
+def test_a_job_never_overlaps_its_own_earlier_run():
+    w = World(job("look", start=every("1h")), job("load", start=after("look")), start=local(8, 59))
+    w.to(local(10))  # the 9:00 run is still running at 10:00
+    first, second = w.runs("look")
+    assert (first.state, second.state, second.reason) == (
+        "running",
+        "skipped",
+        "its earlier run had not finished",
+    )
+    assert w.runs("load") == [] and not any(isinstance(e, Alert) for e in w.effects)
+
+
+def test_times_from_before_it_was_turned_on_do_not_count():
+    w = World(replace(job("build", start=at("08:45")), on_since=local(9)), start=local(8))
+    w.to(local(23, 59))
+    assert w.runs("build") == []
+    w.to(local(8, 45, day=WED))
+    assert w.run("build").state == "running"
+
+
+def test_a_job_that_is_off_does_not_start():
+    w = World(job("build", start=at("08:45"), on=False), start=local(8))
+    w.to(local(23, 59))
+    assert w.runs("build") == []
+
+
+def test_skip_the_next_run():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    assert w.request("skip", "build") is None
+    w.to(local(8, 45))
+    r = w.run("build")
+    assert (r.state, r.reason) == ("skipped", "skipped by the owner")
+    w.to(local(8, 45, day=WED))
+    assert w.run("build").state == "running"
+
+
+def test_move_todays_run_only():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    assert w.request("move", "build", to="10:30") is None
+    w.to(local(10, 29))
+    assert w.runs("build") == []
+    w.to(local(10, 30))
+    r = w.run("build")
+    assert (r.slot, r.due_at, r.state) == (local(8, 45), local(10, 30), "running")
+    w.finish("build")
+    w.to(local(8, 45, day=WED))
+    assert w.run("build").due_at == local(8, 45, day=WED)
+
+
+@pytest.mark.parametrize(
+    "key, when, to, reason",
+    [
+        ("build", local(8), "07:00", "that time has already passed"),
+        ("build", local(9), "10:30", "it has no run left today"),
+        ("load", local(8), "10:30", "it starts after another job, so it has no time of its own"),
+        ("hand", local(8), "10:30", "it only runs by hand"),
+    ],
+)
+def test_a_move_that_cannot_be_done(key, when, to, reason):
+    w = World(
+        job("build", start=at("08:45")), job("load", start=after("build")), job("hand"), start=when
+    )
+    assert w.request("move", key, to=to) == reason
+
+
+def test_after_downtime_only_the_latest_run_starts():
+    w = World(job("look", start=every("1h")), start=local(5, 30))
+    w.down_until(local(9, 10))
+    assert [(r.due_at, r.state) for r in w.runs("look")] == [
+        (local(6), "missed"),
+        (local(7), "missed"),
+        (local(8), "missed"),
+        (local(9), "running"),
+    ]
+    assert w.runs("look")[0].reason == "cats-eye was not running"
+
+
+@pytest.mark.parametrize("back_at, state", [((9, 30), "running"), ((9, 31), "missed")])
+def test_catch_up_within_4_hours(back_at, state):
+    w = World(job("build", start=at("05:30")), start=local(5))
+    w.down_until(local(*back_at))
+    assert w.run("build").state == state
+
+
+def test_a_moved_run_is_not_started_twice():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.request("move", "build", to="08:15")
+    w.to(local(8, 15))
+    w.finish("build")
+    w.to(local(9))
+    assert len(w.runs("build")) == 1
+
+
+# ---------------------------------------------------------------- due runs, beyond the brief
+
+
+def test_runs_that_end_as_they_are_made_owe_the_jobs_after_them_only_when_latest():
+    w = World(job("look", start=every("1h"), if_missed_s=60), start=local(5, 30))
+    w.down_until(local(9, 10))  # 9:00 is past its one minute of catch-up too
+    assert [(r.state, r.followers_done, r.ended_at) for r in w.runs("look")] == [
+        ("missed", True, local(9, 10)),
+        ("missed", True, local(9, 10)),
+        ("missed", True, local(9, 10)),
+        ("missed", False, local(9, 10)),
+    ]
+
+
+def test_a_start_dropped_for_overlap_ends_at_once_and_owes_nothing():
+    w = World(job("look", start=every("1h")), start=local(8, 59))
+    w.to(local(10))
+    dropped = w.run("look")
+    assert (dropped.ended_at, dropped.followers_done) == (local(10), True)
+
+
+def test_a_moved_run_that_came_due_while_cats_eye_was_down_still_starts():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.request("move", "build", to="10:30")
+    w.down_until(local(11))
+    assert [(r.slot, r.due_at, r.state) for r in w.runs("build")] == [
+        (local(8, 45), local(10, 30), "running")
+    ]
+
+
+def test_catch_up_counts_a_moved_run_with_the_others():
+    w = World(job("build", start=at("08:45", "12:00")), start=local(8))
+    w.request("move", "build", to="10:30")
+    w.down_until(local(12, 10))
+    assert [(r.slot, r.due_at, r.state, r.reason) for r in w.runs("build")] == [
+        (local(8, 45), local(10, 30), "missed", "cats-eye was not running"),
+        (local(12), local(12), "running", None),
+    ]
+
+
+def test_a_skip_for_a_time_the_job_was_off_is_never_used_and_expires():
+    w = World(job("build", start=at("08:45"), on=False), start=local(8))
+    assert w.request("skip", "build") is None  # for 8:45 today, kept until 8:45 tomorrow
+    w.to(local(12))
+    assert w.runs("build") == [] and [c.used for c in w.state.changes] == [False]
+    turned_on = replace(w.state.jobs["build"], on=True, on_since=local(12))
+    w.state = replace(w.state, jobs={"build": turned_on})
+    w.to(local(8, 44, day=WED))
+    assert len(w.state.changes) == 1
+    w.to(local(8, 45, day=WED))
+    assert w.run("build").state == "running" and w.state.changes == ()
+
+
+def test_a_move_to_a_time_when_the_job_was_off_does_not_count():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.request("move", "build", to="08:15")
+    w.state = replace(w.state, jobs={"build": replace(w.state.jobs["build"], on=False)})
+    w.to(local(8, 20))
+    turned_on = replace(w.state.jobs["build"], on=True, on_since=local(8, 20))
+    w.state = replace(w.state, jobs={"build": turned_on})
+    w.to(local(23, 59))
+    assert w.runs("build") == []  # 8:15 was before it was turned on, and 8:45 had moved
+
+
+def test_a_skipped_run_that_was_moved_is_still_skipped():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.request("move", "build", to="10:30")
+    w.request("skip", "build")
+    w.to(local(10, 30))
+    r = w.run("build")
+    assert (r.slot, r.due_at, r.state, r.reason) == (
+        local(8, 45),
+        local(10, 30),
+        "skipped",
+        "skipped by the owner",
+    )
+    assert len(w.runs("build")) == 1
+
+
+def test_runs_due_together_start_in_order_of_job_name():
+    w = World(
+        job("a", name="Zeta", start=at("08:45")),
+        job("b", name="Alpha", start=at("08:45")),
+        start=local(8),
+    )
+    w.to(local(8, 45))
+    assert w.effects == [StartTry(w.run("b").id), StartTry(w.run("a").id)]
+
+
+def test_a_job_with_a_check_waits_for_it():
+    w = World(job("build", start=at("08:45"), waits_for=Check("ready")), start=local(8))
+    w.to(local(8, 45))
+    r = w.run("build")
+    assert (r.state, r.check_next_at, r.check_deadline) == (
+        "waiting_check",
+        local(8, 45),
+        local(9, 30),
+    )
+    w.check("build", False)
+    assert w.run("build").state == "waiting_check"
+    w.check("build", True)
+    assert w.run("build").state == "running"
+
+
+def test_a_check_result_for_a_run_that_no_longer_waits_changes_nothing():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.to(local(8, 45))
+    running = w.run("build")
+    assert rules.check_result(w.state, running.id, True, w.now) == w.state
+    assert rules.check_result(w.state, 999, True, w.now) == w.state
+
+
+@pytest.mark.parametrize("lowest, first_new", [(7, -1), (-3, -4)])
+def test_new_runs_count_down_from_below_the_lowest_id(lowest, first_new):
+    w = World(job("hand"), job("build", start=at("08:45")), start=local(8))
+    old = Run(lowest, "hand", "manual", local(7), RunState.SUCCEEDED, local(7))
+    w.state = replace(w.state, runs=(old,))
+    w.to(local(8, 45))
+    assert w.run("build").id == first_new
+
+
+def test_the_world_fails_loudly_when_there_is_nothing_to_finish_or_answer():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    with pytest.raises(AssertionError, match='"build" has no running run'):
+        w.finish("build")
+    with pytest.raises(AssertionError, match='"build" has no run waiting for a check'):
+        w.check("build", True)
+
+
+def test_scheduled_through_never_moves_back():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    earlier, _ = rules.tick(w.state, local(7), LA)
+    later, _ = rules.tick(w.state, local(9), LA)
+    assert (earlier.scheduled_through, later.scheduled_through) == (local(8), local(9))
+
+
+# ---------------------------------------------------------------- next_time
+
+
+def test_next_time_is_the_next_rule_time():
+    w = World(job("build", start=at("08:45")), job("look", start=every("1h")), start=local(8))
+    assert rules.next_time(w.state, w.now, LA) == local(8, 45)
+    w.to(local(8, 45))
+    assert rules.next_time(w.state, w.now, LA) == local(9)
+
+
+def test_next_time_ignores_jobs_that_are_off_or_have_no_time():
+    w = World(
+        job("off", start=at("08:45"), on=False),
+        job("hand"),
+        job("load", start=after("hand")),
+        start=local(8),
+    )
+    assert rules.next_time(w.state, w.now, LA) is None
+
+
+def test_next_time_is_the_moved_time():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.request("move", "build", to="10:30")
+    assert rules.next_time(w.state, w.now, LA) == local(10, 30)
+
+
+def test_next_time_after_an_earlier_move_leaves_out_the_time_that_already_ran():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.request("move", "build", to="08:15")
+    assert rules.next_time(w.state, w.now, LA) == local(8, 15)
+    w.to(local(8, 15))
+    assert rules.next_time(w.state, w.now, LA) == local(8, 45, day=WED)
+
+
+# ---------------------------------------------------------------- requests
+
+
+def test_a_request_about_a_job_that_does_not_exist():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    assert w.request("skip", "nobody") == 'there is no job called "nobody"'
+    assert w.state.changes == ()
+
+
+def test_a_request_cats_eye_does_not_know():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    assert w.request("dance", "build") == '"dance" is not something cats-eye can do'
+
+
+@pytest.mark.parametrize(
+    "rule, reason",
+    [
+        (None, "it only runs by hand"),
+        (At((time(8, 45),), frozenset()), "it has no run coming up"),  # on no day of the week
+    ],
+)
+def test_a_skip_that_cannot_be_done(rule, reason):
+    w = World(job("build", start=rule), start=local(8))
+    assert w.request("skip", "build") == reason
+    assert w.state.changes == ()
+
+
+def test_the_same_run_cannot_be_skipped_twice():
+    w = World(job("build", start=at("08:45")), job("load", start=after("build")), start=local(8))
+    assert w.request("skip", "build") is None
+    assert w.request("skip", "build") == "that run is already going to be skipped"
+    assert w.request("skip", "load") is None
+    assert w.request("skip", "load") == "that run is already going to be skipped"
+    assert len(w.state.changes) == 2
+
+
+def test_a_skip_is_kept_a_day_after_its_time():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.request("skip", "build")
+    (change,) = w.state.changes
+    assert (change.id, change.kind, change.slot, change.new_due_at, change.expires_at) == (
+        -1,
+        "skip",
+        local(8, 45),
+        None,
+        local(8, 45, day=WED),
+    )
+
+
+def test_skipping_a_job_that_starts_after_another_lasts_to_the_end_of_the_day():
+    w = World(job("build", start=at("08:45")), job("load", start=after("build")), start=local(8))
+    assert w.request("skip", "load") is None
+    (change,) = w.state.changes
+    assert (change.slot, change.expires_at) == (None, local(0, day=WED))
+
+
+def test_after_an_earlier_move_ran_a_skip_is_for_the_next_run_still_to_come():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.request("move", "build", to="08:15")
+    w.to(local(8, 15))
+    w.finish("build")
+    assert w.request("move", "build", to="10:00") == "it has no run left today"
+    assert w.request("skip", "build") is None
+    w.to(local(8, 45, day=WED))
+    assert (w.run("build").due_at, w.run("build").state) == (local(8, 45, day=WED), "skipped")
+
+
+@pytest.mark.parametrize(
+    "args, reason",
+    [
+        ({"to": "10:3"}, '"10:3" is not a time; use HH:MM'),
+        ({"to": "24:00"}, '"24:00" is not a time; use HH:MM'),
+        ({}, '"" is not a time; use HH:MM'),
+        ({"to": "10:30", "from": "noon"}, '"noon" is not a time; use HH:MM'),
+        ({"to": "10:30", "from": "09:00"}, "it has no run at 09:00 left today"),
+    ],
+)
+def test_a_move_with_a_time_that_does_not_fit(args, reason):
+    w = World(job("build", start=at("08:45", "12:00")), start=local(8))
+    assert w.request("move", "build", **args) == reason
+    assert w.state.changes == ()
+
+
+def test_midnight_is_not_left_today():
+    w = World(job("night", start=at("00:00")), start=local(8))
+    assert w.request("move", "night", to="10:30") == "it has no run left today"
+
+
+def test_move_from_picks_which_run():
+    w = World(job("build", start=at("08:45", "12:00")), start=local(8))
+    assert w.request("move", "build", to="13:00", **{"from": "12:00"}) is None
+    w.to(local(8, 45))
+    w.finish("build")
+    w.to(local(13))
+    assert [(r.slot, r.due_at) for r in w.runs("build")] == [
+        (local(8, 45), local(8, 45)),
+        (local(12), local(13)),
+    ]
+
+
+def test_a_second_move_of_the_same_run_replaces_the_first():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.request("move", "build", to="10:30")
+    w.request("move", "build", to="11:00")
+    (change,) = w.state.changes
+    assert (change.slot, change.new_due_at, change.expires_at) == (
+        local(8, 45),
+        local(11),
+        local(0, day=WED),
+    )
+    w.to(local(11))
+    assert [(r.due_at, r.state) for r in w.runs("build")] == [(local(11), "running")]
