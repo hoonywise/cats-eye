@@ -1,0 +1,179 @@
+import logging
+import sys
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from cats_eye import cli, db, keeper, paths, proc, store
+from cats_eye.clock import FakeClock, utc
+
+NOW = utc(2026, 12, 8, 16)
+
+
+class Started:
+    """A stand-in for spawn_detached. It records its calls in .calls, returns Spawned(4242, left),
+    and when beats is true writes a scheduler heartbeat at clk.now(), as a real scheduler would."""
+
+    def __init__(self, home: Path, clk: FakeClock, left: bool, beats: bool) -> None:
+        self.home, self.clk, self.left, self.beats = home, clk, left, beats
+        self.calls: list[tuple[list[str], Path]] = []
+
+    def __call__(self, args: list[str], log: Path) -> proc.Spawned:
+        self.calls.append((list(args), log))
+        if self.beats:
+            conn = db.connect(self.home)
+            store.beat(conn, "scheduler", 4242, self.clk.now())
+            conn.close()
+        return proc.Spawned(4242, self.left)
+
+
+def started(home: Path, clk: FakeClock, *, left: bool = True, beats: bool = True) -> Started:
+    return Started(home, clk, left, beats)
+
+
+def no_sleep(seconds: float) -> None:
+    pass
+
+
+def test_a_healthy_scheduler_is_left_alone(home: Path):
+    clk = FakeClock(NOW)
+    conn = db.connect(home)
+    store.beat(conn, "scheduler", 1, NOW)
+    spawn = started(home, clk)
+    assert keeper.run(home, clk, spawn=spawn) == 0
+    beat = store.heartbeat(conn, "keeper")
+    assert spawn.calls == [] and beat is not None and beat.beat_at == NOW
+
+
+def test_a_missing_scheduler_is_started(home: Path):
+    clk = FakeClock(NOW)
+    spawn = started(home, clk)
+    assert keeper.run(home, clk, spawn=spawn, sleep=no_sleep) == 0
+    assert spawn.calls == [
+        (
+            [sys.executable, "-m", "cats_eye", "--home", str(home), "scheduler"],
+            paths.logs_dir(home) / "scheduler.out",
+        )
+    ]
+    assert store.get_setting(db.connect(home), "keeper.mode") == "exits"
+
+
+def test_a_stale_heartbeat_counts_as_missing(home: Path):
+    clk = FakeClock(NOW)
+    store.beat(db.connect(home), "scheduler", 1, NOW - timedelta(seconds=60))
+    spawn = started(home, clk)
+    keeper.run(home, clk, spawn=spawn, sleep=no_sleep)
+    assert len(spawn.calls) == 1
+
+
+def test_a_heartbeat_just_inside_the_limit_is_healthy(home: Path):
+    clk = FakeClock(NOW)
+    store.beat(db.connect(home), "scheduler", 1, NOW - timedelta(seconds=59))
+    spawn = started(home, clk)
+    keeper.run(home, clk, spawn=spawn, sleep=no_sleep)
+    assert spawn.calls == []
+
+
+def test_it_stays_when_windows_would_not_let_the_scheduler_leave(home: Path):
+    clk = FakeClock(NOW)
+    conn = db.connect(home)
+    spawn = started(home, clk, left=False)
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:  # time passes, and the scheduler it started keeps beating
+        sleeps.append(seconds)
+        clk.advance(seconds=int(seconds))
+        store.beat(conn, "scheduler", 4242, clk.now())
+
+    keeper.run(home, clk, spawn=spawn, sleep=sleep, max_passes=3)
+    assert store.get_setting(conn, "keeper.mode") == "stays"
+    assert sleeps == [60, 60] and len(spawn.calls) == 1
+    beat = store.heartbeat(conn, "keeper")
+    assert beat is not None and beat.beat_at == clk.now()
+
+
+def test_a_scheduler_that_never_beats_is_a_problem_and_a_later_healthy_pass_clears_it(home: Path):
+    clk = FakeClock(NOW)
+    conn = db.connect(home)
+    keeper.run(
+        home,
+        clk,
+        spawn=started(home, clk, beats=False),
+        sleep=lambda s: clk.advance(seconds=int(s)),
+    )
+    assert store.get_setting(conn, "keeper.problem") == "the scheduler did not start"
+    store.beat(conn, "scheduler", 1, clk.now())
+    keeper.run(home, clk, spawn=started(home, clk))
+    assert store.get_setting(conn, "keeper.problem") is None
+
+
+def test_it_waits_up_to_thirty_seconds_for_the_first_beat(home: Path):
+    clk = FakeClock(NOW)
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clk.advance(seconds=int(seconds))
+
+    keeper.run(home, clk, spawn=started(home, clk, beats=False), sleep=sleep)
+    assert sleeps == [1] * keeper.START_WAIT_S
+
+
+def test_a_beat_from_before_the_spawn_does_not_count(home: Path):
+    clk = FakeClock(NOW)
+    store.beat(db.connect(home), "scheduler", 1, NOW - timedelta(seconds=90))
+    keeper.run(home, clk, spawn=started(home, clk, beats=False), sleep=no_sleep)
+    assert store.get_setting(db.connect(home), "keeper.problem") == "the scheduler did not start"
+
+
+def test_a_scheduler_that_holds_the_lock_but_does_not_beat_is_not_started_twice(home: Path):
+    clk = FakeClock(NOW)
+    held = proc.Lock.acquire(paths.lock_file(home))
+    assert held is not None
+    spawn = started(home, clk)
+    keeper.run(home, clk, spawn=spawn)
+    assert spawn.calls == []
+    problem = store.get_setting(db.connect(home), "keeper.problem")
+    assert problem == "the scheduler is running but not responding"
+    held.release()
+
+
+def test_a_failure_to_start_is_a_problem_not_an_error(home: Path):
+    def cannot(args: list[str], log: Path) -> proc.Spawned:
+        raise proc.CannotStart("no such program")
+
+    assert keeper.run(home, FakeClock(NOW), spawn=cannot, sleep=no_sleep) == 0
+    assert store.get_setting(db.connect(home), "keeper.problem") == "the scheduler did not start"
+
+
+def test_the_lock_is_free_again_after_a_pass(home: Path):
+    clk = FakeClock(NOW)
+    keeper.run(home, clk, spawn=started(home, clk), sleep=no_sleep)
+    again = proc.Lock.acquire(paths.lock_file(home))
+    assert again is not None
+    again.release()
+
+
+def test_the_outcome_of_a_pass_is_logged(home: Path):
+    clk = FakeClock(NOW)
+    keeper.run(home, clk, spawn=started(home, clk), sleep=no_sleep)
+    for handler in keeper.logs.setup(home, "keeper").handlers:
+        handler.flush()
+    assert "started the scheduler" in (paths.logs_dir(home) / "keeper.log").read_text()
+
+
+def test_the_keeper_command_runs_one_pass(home: Path):
+    clk = FakeClock(NOW)
+    conn = db.connect(home)
+    store.beat(conn, "scheduler", 1, NOW)
+    assert cli.main(["keeper"], clock=clk) == 0
+    assert store.heartbeat(conn, "keeper") is not None
+
+
+@pytest.fixture(autouse=True)
+def _close_logs():
+    yield
+    for handler in list(logging.getLogger("cats_eye.keeper").handlers):
+        handler.close()
+        logging.getLogger("cats_eye.keeper").removeHandler(handler)

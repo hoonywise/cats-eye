@@ -1,13 +1,26 @@
 import argparse
+import os
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from cats_eye import __version__, paths, scheduler
+from cats_eye import __version__, keeper, paths, scheduler, setup_cmd
 from cats_eye.clock import Clock, SystemClock
 
 
 def _scheduler(args: argparse.Namespace) -> int:
     return scheduler.run(paths.home(str(args.home) if args.home else None), args.clock)
+
+
+def _keeper(args: argparse.Namespace) -> int:
+    return keeper.run(paths.home(str(args.home) if args.home else None), args.clock)
+
+
+def _setup(args: argparse.Namespace) -> int:
+    home = paths.home(str(args.home) if args.home else None)
+    code, out = setup_cmd.command(sys.platform, os.environ, sys.executable, home)
+    print(out)
+    return code
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -19,6 +32,12 @@ def build_parser() -> argparse.ArgumentParser:
     # Every command is a subparser with set_defaults(func=...), where func(args) -> int.
     commands = parser.add_subparsers(dest="command", title="commands")
     commands.add_parser("scheduler", help="run the scheduler").set_defaults(func=_scheduler)
+    commands.add_parser("keeper", help="start the scheduler if it is not running").set_defaults(
+        func=_keeper
+    )
+    commands.add_parser("setup", help="print the keep-alive registration for Windows").set_defaults(
+        func=_setup
+    )
     return parser
 
 
