@@ -2,8 +2,12 @@ import argparse
 from collections.abc import Sequence
 from pathlib import Path
 
-from cats_eye import __version__
+from cats_eye import __version__, paths, scheduler
 from cats_eye.clock import Clock, SystemClock
+
+
+def _scheduler(args: argparse.Namespace) -> int:
+    return scheduler.run(paths.home(str(args.home) if args.home else None), SystemClock())
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -13,7 +17,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"cats-eye {__version__}")
     parser.add_argument("--home", type=Path, help="the data folder (overrides CATS_EYE_HOME)")
     # Every command is a subparser with set_defaults(func=...), where func(args) -> int.
-    parser.add_subparsers(dest="command", title="commands")
+    commands = parser.add_subparsers(dest="command", title="commands")
+    commands.add_parser("scheduler", help="run the scheduler").set_defaults(func=_scheduler)
     return parser
 
 
