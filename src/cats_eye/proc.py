@@ -257,20 +257,22 @@ class Child:
     def start(cls, command: str, *, cwd: str, env: Mapping[str, str], output: Path) -> Self:
         """Start command in the folder cwd, its output and errors added to the end of output.
         Any failure to start raises CannotStart."""
-        folder = Path(cwd)
-        if not folder.exists():
-            raise CannotStart(f"the folder does not exist: {cwd}")
         try:
+            if not Path(cwd).exists():  # raises PermissionError inside a folder we cannot enter
+                raise CannotStart(f"the folder does not exist: {cwd}")
             with open(output, "ab") as out:
                 popen, job = _start_in_group(command, cwd, dict(env), out)
         except OSError as err:
             why = err.strerror or str(err)
-            # A Mac names the folder in the error; Windows does not, so look at the folder again.
-            if err.filename == cwd or not folder.is_dir():
+            # A Mac names the folder in the error; Windows does not, so look at the folder again
+            # (os.path.isdir answers False rather than raising when the folder cannot be reached).
+            if err.filename == cwd or not os.path.isdir(cwd):
                 raise CannotStart(f"the folder cannot be used: {cwd} ({why})") from err
             if err.filename:
                 why = f"{why}: {err.filename}"
             raise CannotStart(f"it could not be started: {why}") from err
+        except ValueError as err:  # a NUL in the command or a path, "=" in an environment name
+            raise CannotStart(f"it could not be started: {err}") from err
         return cls(popen, job)
 
     @property

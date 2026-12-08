@@ -86,6 +86,30 @@ def test_an_output_file_that_cannot_be_opened_is_a_plain_reason(tmp_path: Path):
     assert isinstance(caught.value.__cause__, OSError)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="needs folder permissions that bind"
+)
+def test_a_folder_inside_one_that_cannot_be_entered_is_a_plain_reason(tmp_path: Path):
+    locked = tmp_path / "locked"
+    inner = locked / "inner"
+    inner.mkdir(parents=True)
+    locked.chmod(0)
+    try:
+        with pytest.raises(proc.CannotStart, match="the folder cannot be used") as caught:
+            proc.Child.start("anything", cwd=str(inner), env=os.environ, output=tmp_path / "o.log")
+    finally:
+        locked.chmod(0o700)
+    assert str(inner) in str(caught.value)
+    assert isinstance(caught.value.__cause__, PermissionError)
+
+
+def test_an_environment_name_with_an_equals_sign_is_a_plain_reason(tmp_path: Path):
+    env = {**os.environ, "REGION=WEST": "1"}
+    with pytest.raises(proc.CannotStart, match="it could not be started: ") as caught:
+        proc.Child.start("anything", cwd=str(tmp_path), env=env, output=tmp_path / "o.log")
+    assert isinstance(caught.value.__cause__, ValueError)
+
+
 def test_a_detached_process_outlives_the_one_that_started_it(tmp_path: Path):
     marker = tmp_path / "done"
     # a parent process calls spawn_detached([python, write_later.py, marker, "2"], log) and exits
