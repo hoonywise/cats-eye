@@ -1,0 +1,90 @@
+"""Open the database and create its tables."""
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+from cats_eye import paths
+
+SCHEMA_VERSION = 1
+
+_SCHEMA_V1 = """
+CREATE TABLE jobs (key TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL,
+  on_since TEXT NOT NULL, spec TEXT NOT NULL, removed_at TEXT);
+CREATE TABLE shared (key TEXT PRIMARY KEY, name TEXT);
+CREATE TABLE runs (
+  id INTEGER PRIMARY KEY, job_key TEXT NOT NULL, origin TEXT NOT NULL, slot TEXT,
+  due_at TEXT NOT NULL,
+  state TEXT NOT NULL, reason TEXT, parent_run_id INTEGER,
+  with_followers INTEGER NOT NULL DEFAULT 1, followers_done INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL, started_at TEXT, ended_at TEXT, tries_used INTEGER NOT NULL DEFAULT 0,
+  check_next_at TEXT, check_deadline TEXT, retry_at TEXT,
+  stop_requested INTEGER NOT NULL DEFAULT 0, late_alerted INTEGER NOT NULL DEFAULT 0,
+  rerun_after_interrupt INTEGER NOT NULL DEFAULT 0, beat_at TEXT);
+CREATE UNIQUE INDEX runs_slot ON runs(job_key, slot) WHERE slot IS NOT NULL;
+CREATE INDEX runs_state ON runs(state);
+CREATE INDEX runs_due ON runs(due_at);
+CREATE TABLE tries (id INTEGER PRIMARY KEY,
+  run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE, number INTEGER NOT NULL,
+  started_at TEXT NOT NULL, ended_at TEXT, exit_code INTEGER, result TEXT, output TEXT NOT NULL,
+  UNIQUE(run_id, number));
+CREATE TABLE changes (id INTEGER PRIMARY KEY, job_key TEXT NOT NULL, kind TEXT NOT NULL,
+  slot TEXT, new_due_at TEXT, expires_at TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE requests (id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, kind TEXT NOT NULL,
+  job_key TEXT, args TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL DEFAULT 'new',
+  reason TEXT, done_at TEXT);
+CREATE TABLE heartbeats (part TEXT PRIMARY KEY, pid INTEGER NOT NULL,
+  started_at TEXT NOT NULL, beat_at TEXT NOT NULL);
+CREATE TABLE alerts (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, run_id INTEGER, job_key TEXT,
+  created_at TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, sent_at TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, next_try_at TEXT);
+CREATE UNIQUE INDEX alerts_once ON alerts(kind, run_id) WHERE run_id IS NOT NULL;
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""
+
+
+class NewerDatabase(Exception):
+    """The database was made by a newer cats-eye than this one."""
+
+
+def _version(conn: sqlite3.Connection) -> int:
+    return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def connect(home: Path) -> sqlite3.Connection:
+    home.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(paths.db_file(home), timeout=30, isolation_level=None)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        if _version(conn) == 0:
+            # Two processes may start together: the loser sees version 1 once it holds the lock.
+            with transaction(conn):
+                if _version(conn) == 0:
+                    for statement in _SCHEMA_V1.split(";"):
+                        if statement.strip():
+                            conn.execute(statement)
+                    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        if _version(conn) > SCHEMA_VERSION:
+            raise NewerDatabase(
+                f"this database was made by a newer cats-eye (version {_version(conn)}); "
+                "update cats-eye to use it"
+            )
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")

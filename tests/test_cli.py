@@ -1,3 +1,4 @@
+import argparse
 import subprocess
 import sys
 import tomllib
@@ -5,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from cats_eye import cli
+from cats_eye import cli, clock
 
 
 def test_version(capsys: pytest.CaptureFixture[str]):
@@ -30,3 +31,19 @@ def test_no_command_shows_help(capsys: pytest.CaptureFixture[str]):
 def test_declares_no_launcher_scripts():
     project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
     assert "scripts" not in project and "gui-scripts" not in project
+
+
+def test_main_hands_commands_the_clock_it_is_given(monkeypatch: pytest.MonkeyPatch):
+    fake = clock.FakeClock(clock.utc(2026, 12, 8, 9))
+    seen: list[clock.Clock] = []
+
+    def build() -> argparse.ArgumentParser:
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="command")
+        sub.add_parser("probe").set_defaults(func=lambda args: seen.append(args.clock) or 0)
+        return parser
+
+    monkeypatch.setattr(cli, "build_parser", build)
+    assert cli.main(["probe"], clock=fake) == 0
+    assert cli.main(["probe"]) == 0
+    assert seen[0] is fake and isinstance(seen[1], clock.SystemClock)

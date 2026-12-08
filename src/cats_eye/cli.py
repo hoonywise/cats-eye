@@ -3,6 +3,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from cats_eye import __version__
+from cats_eye.clock import Clock, SystemClock
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -16,9 +17,11 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, clock: Clock | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    # Commands read the time from args.clock, so tests can pass a fake one.
+    args.clock = clock or SystemClock()
     func = getattr(args, "func", None)
     if func is None:
         parser.print_help()
