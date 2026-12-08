@@ -302,3 +302,56 @@ def test_control_characters_are_escaped_and_read_back():
     written = jobsfile.dump(f)
     assert "\n" not in written.split("name = ")[1].split("\n")[0]
     assert jobsfile.parse(written) == f
+
+
+def test_an_empty_after_is_named():
+    bad = EXAMPLE.replace('after = "vendor-download"', 'after = ""')
+    with pytest.raises(jobsfile.Problems) as found:
+        jobsfile.parse(bad)
+    assert found.value.problems == ["vendor-load: after must be the key of a job"]
+
+
+@pytest.mark.parametrize(
+    "change, problem",
+    [
+        (('name = "Warehouse build"', 'name = ""'), "warehouse-build: name cannot be empty"),
+        (
+            ('command = "python -m refresh"', 'command = ""'),
+            "dashboard-refresh: command cannot be empty",
+        ),
+        (
+            ("folder = 'C:\\work\\vendor'\nstart = { every", "folder = ''\nstart = { every"),
+            "vendor-download: folder cannot be empty",
+        ),
+        (
+            ('at = ["05:30"]', 'at = [""]'),
+            'warehouse-build: "" is not a time; use HH:MM from 00:00 to 23:59',
+        ),
+        (('every = "6h"', 'every = ""'), None),
+        (
+            ('command = "python check_server_build.py"', 'command = ""'),
+            "dashboard-refresh: waits_for needs a command",
+        ),
+        (("[shared.bi-token]", "[shared.bi-token]\nname = ''"), "bi-token: name must be text"),
+        (
+            ('shares = ["bi-token"]', 'shares = [""]'),
+            'dashboard-refresh: "" is not declared under [shared]',
+        ),
+    ],
+)
+def test_empty_values_are_named(change, problem):
+    with pytest.raises(jobsfile.Problems) as found:
+        jobsfile.parse(EXAMPLE.replace(*change))
+    if problem is None:
+        assert any(p.startswith("vendor-download: every") for p in found.value.problems)
+    else:
+        assert problem in found.value.problems
+
+
+@pytest.mark.parametrize(
+    "text, line", [("[jobs.a]\nname =", 2), ("[jobs.a]\nname = 'x'\nfolder = [", 3), ("x =", 1)]
+)
+def test_a_file_cut_off_mid_value_still_says_its_line(text, line):
+    with pytest.raises(jobsfile.Problems) as found:
+        jobsfile.parse(text)
+    assert found.value.problems[0].startswith(f"line {line}: ")

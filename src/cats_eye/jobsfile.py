@@ -58,15 +58,19 @@ def parse(text: str) -> JobsFile:
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as error:
-        raise Problems([_toml_problem(error)]) from None
+        raise Problems([_toml_problem(error, text)]) from None
     return from_dict(data)
 
 
-def _toml_problem(error: tomllib.TOMLDecodeError) -> str:
-    match = re.search(r"\s*\(at line (\d+), column \d+\)\s*$", str(error))
+def _toml_problem(error: tomllib.TOMLDecodeError, text: str) -> str:
+    message = str(error)
+    end = re.search(r"\s*\(at end of document\)\s*$", message)
+    if end is not None:
+        return f"line {max(len(text.splitlines()), 1)}: {message[: end.start()]}"
+    match = re.search(r"\s*\(at line (\d+), column \d+\)\s*$", message)
     if match is None:
-        return f"the file is not valid TOML: {error}"
-    return f"line {match.group(1)}: {str(error)[: match.start()]}"
+        return f"line 1: {message}"
+    return f"line {match.group(1)}: {message[: match.start()]}"
 
 
 def from_dict(data: Mapping[str, Any]) -> JobsFile:
@@ -368,11 +372,11 @@ class _Reader:
             until_success,
         )
 
-    def after(self, value: Mapping[str, Any]) -> After:
+    def after(self, value: Mapping[str, Any]) -> After | None:
         target = value["after"]
-        if not isinstance(target, str):
+        if not isinstance(target, str) or not target.strip():
             self.bad("after must be the key of a job")
-            target = ""
+            return None
         only_if = self.choice(value, "only_if", ("succeeded", "either_way"), "succeeded")
         return After(target, only_if == "either_way")
 
@@ -387,7 +391,7 @@ def _check_across_jobs(
         if isinstance(job.start, After):
             if job.start.job == key:
                 problems.append(f"{key}: it cannot start after itself")
-            elif job.start.job and job.start.job not in jobs:
+            elif job.start.job not in jobs:
                 problems.append(f'{key}: it starts after "{job.start.job}", which is not a job')
 
     by_name: dict[str, list[Job]] = {}
