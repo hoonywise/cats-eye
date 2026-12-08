@@ -4,6 +4,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import IO, Any
 
 import pytest
 
@@ -53,6 +54,36 @@ def test_a_missing_folder_is_a_plain_reason(tmp_path: Path):
         proc.Child.start(
             "anything", cwd=str(tmp_path / "nowhere"), env=os.environ, output=tmp_path / "o.log"
         )
+
+
+def test_a_file_where_the_folder_should_be_is_a_plain_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    not_a_folder = tmp_path / "notes.txt"
+    not_a_folder.write_text("not a folder")
+    opened: list[IO[bytes]] = []
+
+    def open_and_remember(*args: Any, **kwargs: Any) -> IO[bytes]:
+        file = open(*args, **kwargs)
+        opened.append(file)
+        return file
+
+    monkeypatch.setattr(proc, "open", open_and_remember, raising=False)
+    with pytest.raises(proc.CannotStart, match="the folder cannot be used") as caught:
+        proc.Child.start(
+            "anything", cwd=str(not_a_folder), env=os.environ, output=tmp_path / "o.log"
+        )
+    assert str(not_a_folder) in str(caught.value)
+    assert isinstance(caught.value.__cause__, OSError)
+    assert opened and all(file.closed for file in opened)  # the output file is not left open
+
+
+def test_an_output_file_that_cannot_be_opened_is_a_plain_reason(tmp_path: Path):
+    output = tmp_path / "missing" / "o.log"
+    with pytest.raises(proc.CannotStart, match="it could not be started") as caught:
+        proc.Child.start("anything", cwd=str(tmp_path), env=os.environ, output=output)
+    assert str(output) in str(caught.value)
+    assert isinstance(caught.value.__cause__, OSError)
 
 
 def test_a_detached_process_outlives_the_one_that_started_it(tmp_path: Path):
