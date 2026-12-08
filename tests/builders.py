@@ -1,11 +1,16 @@
 """Small builders for the jobs and start rules the tests need."""
 
 from dataclasses import replace
-from datetime import time
+from datetime import UTC, date, datetime, time, tzinfo
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from cats_eye import durations
 from cats_eye.model import ALL_DAYS, After, At, Every, Job
+
+LA = ZoneInfo("America/Los_Angeles")
+TUE = date(2026, 12, 8)
+WED = date(2026, 12, 9)
 
 _DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
@@ -29,3 +34,8 @@ def every(text: str, *, start: str = "00:00", until_success: bool = False) -> Ev
 
 def after(key: str, either_way: bool = False) -> After:
     return After(key, either_way)
+
+
+def local(h: int, m: int = 0, s: int = 0, *, day: date = TUE, tz: tzinfo = LA) -> datetime:
+    """That local clock time, as UTC (worked out by the standard library, not by cats-eye)."""
+    return datetime(day.year, day.month, day.day, h, m, s, tzinfo=tz).astimezone(UTC)
