@@ -538,7 +538,7 @@ def test_today_says_when_the_keep_alive_has_stopped_checking_in(home):
     conn.close()
 
 
-# ---------------------------------------------------------------- a clock that was ahead
+# ---------------------------------------------------------------- a clock behind what was planned
 
 CLOCK_PROBLEM = (
     "the PC's clock is behind what cats-eye has already planned: "
@@ -546,9 +546,11 @@ CLOCK_PROBLEM = (
 )
 
 
-def ahead_then_set_right(home: Path, clk: FakeClock) -> tuple[scheduler.Scheduler, datetime]:
-    """A scheduler for Warehouse build (7:00 every day) whose clock reads 30 days ahead for one
-    tick, Thursday January 7 at 5:00:05 AM, and is then set right; that wrong moment."""
+def ahead_then_set_right(
+    home: Path, clk: FakeClock, ahead: timedelta = timedelta(days=30)
+) -> tuple[scheduler.Scheduler, datetime]:
+    """A scheduler for Warehouse build (7:00 every day) whose clock reads `ahead` (30 days: Thursday
+    January 7 at 5:00:05 AM) ahead for one tick, and is then set right; that wrong moment."""
     s = scheduler_with(
         home,
         job("build", name="Warehouse build", command="x", start=at("07:00")),
@@ -559,12 +561,24 @@ def ahead_then_set_right(home: Path, clk: FakeClock) -> tuple[scheduler.Schedule
     clk.advance(seconds=5)
     s.tick()
     real = clk.now()
-    wrong = real + timedelta(days=30)
+    wrong = real + ahead
     clk.set(wrong)
     s.tick()
     clk.set(real + timedelta(seconds=10))
     s.tick()
     return s, wrong
+
+
+def clock_alert(now: str, until: str) -> tuple[str, str]:
+    """The subject and body of the clock alert, for the moments as the alert shows them."""
+    return (
+        "cats-eye: the PC's clock went back, so scheduled jobs will not start",
+        f"The PC's clock now reads {now}. cats-eye had already planned every job up to {until}, "
+        "so no scheduled job will start until the clock reaches it. Either the clock was ahead "
+        "before, or it is behind now.\n"
+        "A job can still be started by hand: python -m cats_eye run-now <job>\n"
+        "Run: python -m cats_eye doctor\n",
+    )
 
 
 def test_a_clock_that_was_ahead_is_told_until_it_passes_what_was_planned(home, fake_keyring):
@@ -573,16 +587,7 @@ def test_a_clock_that_was_ahead_is_told_until_it_passes_what_was_planned(home, f
     conn = db.connect(home)
     assert store.get_setting(conn, "clock.problem") == CLOCK_PROBLEM
     assert store.scheduled_through(conn) == wrong  # told, not repaired: that is the owner's call
-    assert alert_texts(home, "clock") == [
-        (
-            "cats-eye: the PC's clock went back, so scheduled jobs will not start",
-            "The PC's clock was ahead for a while: it reached Thu Jan 7, 5:00 AM, and cats-eye "
-            "planned every job up to then. The clock now reads Tue Dec 8, 5:00 AM, so no "
-            "scheduled job will start until Thu Jan 7, 5:00 AM.\n"
-            "A job can still be started by hand: python -m cats_eye run-now <job>\n"
-            "Run: python -m cats_eye doctor\n",
-        )
-    ]
+    assert alert_texts(home, "clock") == [clock_alert("Tue Dec 8, 5:00 AM", "Thu Jan 7, 5:00 AM")]
     _, said = run_cli(home, "today", clk=clk)
     assert f"\nThe scheduler reported a problem: {CLOCK_PROBLEM}.\n" in said
     _, said = run_cli(home, "doctor", clk=clk)
@@ -593,7 +598,7 @@ def test_a_clock_that_was_ahead_is_told_until_it_passes_what_was_planned(home, f
     s.tick()
     assert store.get_setting(conn, "clock.problem") == CLOCK_PROBLEM
     assert len(alert_texts(home, "clock")) == 1
-    clk.set(wrong - timedelta(hours=12))  # under a day behind, but still nothing starts
+    clk.set(wrong - timedelta(minutes=5))  # under ten minutes behind, but still nothing starts
     s.tick()
     assert store.get_setting(conn, "clock.problem") == CLOCK_PROBLEM
     assert len(alert_texts(home, "clock")) == 1
@@ -602,6 +607,41 @@ def test_a_clock_that_was_ahead_is_told_until_it_passes_what_was_planned(home, f
     assert store.get_setting(conn, "clock.problem") is None
     assert len(alert_texts(home, "clock")) == 1
     conn.close()
+
+
+def test_a_clock_set_back_23_hours_is_told_once(home):
+    clk = FakeClock(local(9))
+    s = scheduler_with(
+        home,
+        job("build", name="Warehouse build", command="x", start=at("07:00")),
+        clock=clk,
+        spawn=fake_spawn,
+    )
+    s.tick()
+    clk.set(local(9) - timedelta(hours=23))  # Monday 10:00 AM: Tuesday's 7:00 AM run waits
+    s.tick()
+    clk.advance(seconds=5)
+    s.tick()
+    conn = db.connect(home)
+    assert store.get_setting(conn, "clock.problem") == (
+        "the PC's clock is behind what cats-eye has already planned: "
+        "no scheduled job will start until Tue Dec 8, 9:00 AM"
+    )
+    conn.close()
+    assert alert_texts(home, "clock") == [clock_alert("Mon Dec 7, 10:00 AM", "Tue Dec 8, 9:00 AM")]
+
+
+@pytest.mark.parametrize("behind", [timedelta(minutes=5), timedelta(minutes=10)])
+def test_a_clock_up_to_ten_minutes_behind_what_was_planned_is_not_told(home, behind):
+    clk = FakeClock(local(9))
+    s = scheduler_with(home, clock=clk, spawn=fake_spawn)
+    s.tick()
+    clk.set(local(9) - behind)  # as a time sync sets a clock that ran fast
+    s.tick()
+    conn = db.connect(home)
+    assert store.get_setting(conn, "clock.problem") is None
+    conn.close()
+    assert alert_texts(home, "clock") == []
 
 
 def test_a_clock_that_goes_ahead_again_after_catching_up_is_told_again(home):
@@ -616,9 +656,10 @@ def test_a_clock_that_goes_ahead_again_after_catching_up_is_told_again(home):
     assert len(alert_texts(home, "clock")) == 2
 
 
-def test_a_job_can_still_be_started_by_hand_while_the_clock_is_behind(home):
+@pytest.mark.parametrize("ahead", [timedelta(days=30), timedelta(hours=23)])
+def test_a_job_can_still_be_started_by_hand_while_the_clock_is_behind(home, ahead):
     clk = FakeClock(local(5))
-    s, _ = ahead_then_set_right(home, clk)
+    s, _ = ahead_then_set_right(home, clk, ahead)
     conn = db.connect(home)
     asked = store.add_request(conn, Request("run_now", "build"), clk.now())  # what run-now asks
     s.tick()

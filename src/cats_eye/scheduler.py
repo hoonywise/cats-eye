@@ -49,8 +49,10 @@ RESTART_DOWN_AFTER_S = 900
 LATE_AFTER_S = 60  # a run made this long after its due time started late
 KEEPALIVE_QUIET_S = 1200  # the keep-alive is told about after this long without a heartbeat
 KEEPALIVE_PROBLEM = "keepalive.problem"  # set while the keep-alive has stopped checking in
-# Set while the clock is more than TIME_JUMP behind `scheduled_through`: no scheduled run starts.
+# Set once the clock is found more than CLOCK_BEHIND behind `scheduled_through`, until it reaches
+# that moment: no scheduled run starts before then. Further than a time sync's usual correction.
 CLOCK_PROBLEM = "clock.problem"
+CLOCK_BEHIND = timedelta(minutes=10)
 CLEANED_DAY = "cleanup.day"  # the local day of the last clean-up
 # Two of the scheduler's own moments further apart than TIME_JUMP may mean a wrong clock, which
 # would make every run look old: the clean-up then waits CLEANUP_WAIT, so a clock set right
@@ -621,18 +623,19 @@ class Scheduler:
     # ------------------------------------------------------------ watching the clock
 
     def _watch_clock(self, now: datetime) -> None:
-        """A clock that was ahead and is set right again leaves `scheduled_through` ahead of it,
-        and no scheduled run starts until the clock reaches that moment. Once the clock is found
-        more than TIME_JUMP behind it: the setting `clock.problem`, which names that moment, and
-        one alert, not again while the setting is set. The setting stays until the clock has
-        reached that moment, the last day included, since nothing scheduled starts before then.
-        `scheduled_through` itself is never moved back here."""
+        """A clock that reads earlier than `scheduled_through`, because it was ahead and is set
+        right again or because it is behind now, starts no scheduled run until it reaches that
+        moment. Once the clock is found more than CLOCK_BEHIND behind it: the setting
+        `clock.problem`, which names that moment, and one alert, not again while the setting is
+        set. The setting stays until the clock has reached that moment, the last minutes
+        included, since nothing scheduled starts before then. `scheduled_through` itself is never
+        moved back here."""
         through = store.scheduled_through(self.conn)
         noted = store.get_setting(self.conn, CLOCK_PROBLEM)
         if through is None:
             behind = False
         elif noted is None:
-            behind = through - now > TIME_JUMP  # found only when far behind
+            behind = through - now > CLOCK_BEHIND  # not for a time sync's small correction
         else:
             behind = through > now  # once told, until the clock reaches it
         if through is None or not behind:

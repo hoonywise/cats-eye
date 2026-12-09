@@ -141,14 +141,14 @@ def keepalive_quiet(last: datetime, tz: tzinfo) -> tuple[str, str]:
 
 
 def clock_behind(through: datetime, now: datetime, tz: tzinfo) -> tuple[str, str]:
-    """The subject and body of the one alert sent when the PC's clock is found far behind what
-    cats-eye has already planned: it was ahead for a while, then set right."""
-    until = show(through, tz)
+    """The subject and body of the one alert sent when the PC's clock is found behind what
+    cats-eye has already planned. It says what is known, not which of the two causes it is: the
+    clock was ahead before, or it is behind now."""
     return (
         "cats-eye: the PC's clock went back, so scheduled jobs will not start",
-        f"The PC's clock was ahead for a while: it reached {until}, and cats-eye planned every "
-        f"job up to then. The clock now reads {show(now, tz)}, so no scheduled job will start "
-        f"until {until}.\n"
+        f"The PC's clock now reads {show(now, tz)}. cats-eye had already planned every job up to "
+        f"{show(through, tz)}, so no scheduled job will start until the clock reaches it. Either "
+        "the clock was ahead before, or it is behind now.\n"
         "A job can still be started by hand: python -m cats_eye run-now <job>\n"
         "Run: python -m cats_eye doctor\n",
     )
