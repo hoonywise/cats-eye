@@ -34,6 +34,7 @@ from cats_eye.model import After, Change, JobsFile, Request
 ANSWER_WAIT_S = 10.0  # how long a command waits for a running scheduler to answer a request
 _ASK_EVERY_S = 0.2
 STOP_WAIT_S = 60.0  # how long `restart` waits to see a scheduler that accepted it stop
+SAY_WAITING_AFTER_S = 3.0  # `restart` says it is waiting once it has waited this long
 
 
 def _scheduler(args: argparse.Namespace) -> int:
@@ -436,13 +437,18 @@ def _still_running(conn: sqlite3.Connection, before: store.Heartbeat | None) -> 
     process beats again after it answered, since one that stops never beats after the tick that
     accepted, or when it has done neither within STOP_WAIT_S: a scheduler that is stopping may
     still be finishing that tick, whose mail alone can take 30 seconds a step. No lock is taken:
-    a new scheduler may be waiting for it."""
+    a new scheduler may be waiting for it. A wait longer than SAY_WAITING_AFTER_S is said, once,
+    so the command is not silent while it waits."""
     answered = store.heartbeat(conn, "scheduler")
     watched = before or answered
     if watched is None or answered is None or not _same_process(answered, watched):
         return None
-    deadline = time.monotonic() + STOP_WAIT_S
-    while time.monotonic() < deadline:
+    began = time.monotonic()
+    said = False
+    while time.monotonic() - began < STOP_WAIT_S:
+        if not said and time.monotonic() - began >= SAY_WAITING_AFTER_S:
+            print("Waiting for the scheduler to stop...", flush=True)
+            said = True
         time.sleep(_ASK_EVERY_S)
         beat = store.heartbeat(conn, "scheduler")
         if beat is None or not _same_process(beat, watched):

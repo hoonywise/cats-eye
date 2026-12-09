@@ -1635,6 +1635,84 @@ def test_restart_sees_the_scheduler_stop_even_when_another_starts_at_once(home, 
         assert run_cli(home, "restart", clk=FakeClock(local(9))) == (0, RESTARTING)
 
 
+WAITING = "Waiting for the scheduler to stop...\n"
+
+
+class PacedScheduler:
+    """A running scheduler that takes its time, and the `time` the command waits with: each of
+    the command's sleeps moves a pretend clock on, nothing really waits. The lock is held for
+    it and it beat as process 4242 at 9:00. At the first sleep after a shutdown request is made it
+    accepts it; `then_s` seconds later it does `then` once: "stops" (as `Scheduler.close` does),
+    "beats" (an older version ticking on), or "nothing"."""
+
+    def __init__(self, home: Path, then: str, then_s: float) -> None:
+        self.conn = db.connect(home)
+        store.beat(self.conn, "scheduler", 4242, local(9))
+        self.lock = proc.Lock.acquire(paths.lock_file(home))
+        assert self.lock is not None
+        self.then, self.then_s = then, then_s
+        self.seconds = 0.0
+        self.accepted_at: float | None = None
+
+    def monotonic(self) -> float:
+        return self.seconds
+
+    def sleep(self, seconds: float) -> None:
+        self.seconds += seconds
+        if self.accepted_at is None:
+            for request_id, req in store.pending_requests(self.conn):
+                if req.kind == "shutdown":
+                    store.finish_request(self.conn, request_id, None, local(9))
+                    self.accepted_at = self.seconds
+        if self.accepted_at is not None and self.seconds - self.accepted_at >= self.then_s:
+            if self.then == "stops":
+                with db.transaction(self.conn):
+                    store.clear_heartbeat(self.conn, "scheduler")
+                    store.set_setting(self.conn, "scheduler.stopped_at", to_text(local(9)))
+            elif self.then == "beats":
+                store.beat(self.conn, "scheduler", 4242, local(9, 0, 5))
+            self.then = "nothing"
+
+    def close(self) -> None:
+        assert self.lock is not None
+        self.lock.release()
+        self.conn.close()
+
+
+def restart_with(
+    home: Path, monkeypatch: pytest.MonkeyPatch, paced: PacedScheduler
+) -> tuple[int, str]:
+    """`restart`, waiting on the pretend clock of `paced`."""
+    monkeypatch.setattr(cli, "time", paced)
+    try:
+        return run_cli(home, "restart", clk=FakeClock(local(9)))
+    finally:
+        paced.close()
+
+
+@pytest.mark.parametrize(
+    "then, then_s, said",
+    [
+        ("stops", 5, (0, WAITING + RESTARTING)),
+        ("beats", 5, (1, WAITING + STILL_RUNNING)),
+        ("nothing", 0, (1, WAITING + STILL_RUNNING)),  # the 60-second bound runs out
+    ],
+)
+def test_restart_says_once_that_it_waits_for_a_scheduler_slow_to_answer(
+    home, monkeypatch, then, then_s, said
+):
+    keeper_checked_in(home, local(9))
+    paced = PacedScheduler(home, then, then_s)
+    assert restart_with(home, monkeypatch, paced) == said
+    assert paced.seconds > 3  # it did wait, on the pretend clock
+
+
+def test_restart_says_nothing_of_waiting_for_a_scheduler_that_stops_at_once(home, monkeypatch):
+    keeper_checked_in(home, local(9))
+    paced = PacedScheduler(home, "stops", 0)
+    assert restart_with(home, monkeypatch, paced) == (0, RESTARTING)
+
+
 def test_a_restart_answered_by_another_command_with_no_scheduler_running_is_refused(home):
     # Two commands at once, no scheduler: `restart` adds its request while another command
     # holds the lock to carry out its own, and that command answers every pending request.
