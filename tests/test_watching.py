@@ -536,6 +536,92 @@ def test_today_says_when_the_keep_alive_has_stopped_checking_in(home):
     conn.close()
 
 
+# ---------------------------------------------------------------- a clock that was ahead
+
+CLOCK_PROBLEM = (
+    "the PC's clock is behind what cats-eye has already planned: "
+    "no scheduled job will start until Thu Jan 7, 5:00 AM"
+)
+
+
+def ahead_then_set_right(home: Path, clk: FakeClock) -> tuple[scheduler.Scheduler, datetime]:
+    """A scheduler for Warehouse build (7:00 every day) whose clock reads 30 days ahead for one
+    tick, Thursday January 7 at 5:00:05 AM, and is then set right; that wrong moment."""
+    s = scheduler_with(
+        home,
+        job("build", name="Warehouse build", command="x", start=at("07:00")),
+        clock=clk,
+        spawn=fake_spawn,
+    )
+    s.tick()
+    clk.advance(seconds=5)
+    s.tick()
+    real = clk.now()
+    wrong = real + timedelta(days=30)
+    clk.set(wrong)
+    s.tick()
+    clk.set(real + timedelta(seconds=10))
+    s.tick()
+    return s, wrong
+
+
+def test_a_clock_that_was_ahead_is_told_until_it_passes_what_was_planned(home, fake_keyring):
+    clk = FakeClock(local(5))
+    s, wrong = ahead_then_set_right(home, clk)
+    conn = db.connect(home)
+    assert store.get_setting(conn, "clock.problem") == CLOCK_PROBLEM
+    assert store.scheduled_through(conn) == wrong  # told, not repaired: that is the owner's call
+    assert alert_texts(home, "clock") == [
+        (
+            "cats-eye: the PC's clock went back, so scheduled jobs will not start",
+            "The PC's clock was ahead for a while: it reached Thu Jan 7, 5:00 AM, and cats-eye "
+            "planned every job up to then. The clock now reads Tue Dec 8, 5:00 AM, so no "
+            "scheduled job will start until Thu Jan 7, 5:00 AM.\n"
+            "A job can still be started by hand: python -m cats_eye run-now <job>\n"
+            "Run: python -m cats_eye doctor\n",
+        )
+    ]
+    _, said = run_cli(home, "today", clk=clk)
+    assert f"\nThe scheduler reported a problem: {CLOCK_PROBLEM}.\n" in said
+    _, said = run_cli(home, "doctor", clk=clk)
+    assert f"\nFAIL  The scheduler reported: {CLOCK_PROBLEM}\n" in said
+    clk.advance(seconds=5)
+    s.tick()
+    clk.set(wrong - timedelta(days=2))  # still far behind: nothing new is said
+    s.tick()
+    assert store.get_setting(conn, "clock.problem") == CLOCK_PROBLEM
+    assert len(alert_texts(home, "clock")) == 1
+    clk.set(wrong + timedelta(seconds=5))  # past what was planned
+    s.tick()
+    assert store.get_setting(conn, "clock.problem") is None
+    assert len(alert_texts(home, "clock")) == 1
+    conn.close()
+
+
+def test_a_clock_that_goes_ahead_again_after_catching_up_is_told_again(home):
+    clk = FakeClock(local(5))
+    s, wrong = ahead_then_set_right(home, clk)
+    clk.set(wrong + timedelta(seconds=5))  # caught up: the first episode is over
+    s.tick()
+    clk.set(wrong + timedelta(days=30))  # ahead again, for one tick
+    s.tick()
+    clk.set(wrong + timedelta(seconds=15))  # and set right again
+    s.tick()
+    assert len(alert_texts(home, "clock")) == 2
+
+
+def test_a_job_can_still_be_started_by_hand_while_the_clock_is_behind(home):
+    clk = FakeClock(local(5))
+    s, _ = ahead_then_set_right(home, clk)
+    conn = db.connect(home)
+    asked = store.add_request(conn, Request("run_now", "build"), clk.now())  # what run-now asks
+    s.tick()
+    assert store.request_result(conn, asked) == ("done", None)
+    by_hand = [r for r in store.recent_runs(conn, "build", 100) if r.origin == "manual"]
+    assert [r.state for r in by_hand] == [RunState.RUNNING]
+    conn.close()
+
+
 # ---------------------------------------------------------------- the keeper's own email
 
 

@@ -140,6 +140,20 @@ def keepalive_quiet(last: datetime, tz: tzinfo) -> tuple[str, str]:
     )
 
 
+def clock_behind(through: datetime, now: datetime, tz: tzinfo) -> tuple[str, str]:
+    """The subject and body of the one alert sent when the PC's clock is found far behind what
+    cats-eye has already planned: it was ahead for a while, then set right."""
+    until = show(through, tz)
+    return (
+        "cats-eye: the PC's clock went back, so scheduled jobs will not start",
+        f"The PC's clock was ahead for a while: it reached {until}, and cats-eye planned every "
+        f"job up to then. The clock now reads {show(now, tz)}, so no scheduled job will start "
+        f"until {until}.\n"
+        "A job can still be started by hand: python -m cats_eye run-now <job>\n"
+        "Run: python -m cats_eye doctor\n",
+    )
+
+
 def record(
     conn: sqlite3.Connection,
     kind: str,

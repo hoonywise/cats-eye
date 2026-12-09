@@ -367,17 +367,24 @@ def _change(row: sqlite3.Row) -> Change:
     )
 
 
+def scheduled_through(conn: sqlite3.Connection) -> datetime | None:
+    """The moment up to which the rules have made every run that came due; None before the
+    first saved tick."""
+    text = get_setting(conn, "scheduled_through")
+    return None if text is None else from_text(text)
+
+
 def has_history(conn: sqlite3.Connection) -> bool:
     """True once the scheduler has decided anything: `scheduled_through` is saved or a run
     exists."""
-    if get_setting(conn, "scheduled_through") is not None:
+    if scheduled_through(conn) is not None:
         return True
     return conn.execute("SELECT 1 FROM runs LIMIT 1").fetchone() is not None
 
 
 def _scheduled_through(conn: sqlite3.Connection, default: datetime) -> datetime:
-    text = get_setting(conn, "scheduled_through")
-    return default if text is None else from_text(text)
+    through = scheduled_through(conn)
+    return default if through is None else through
 
 
 def load_state(conn: sqlite3.Connection, awake_since: datetime) -> State:

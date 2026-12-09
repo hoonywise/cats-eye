@@ -1,7 +1,7 @@
 """The scheduler: one process, one lock, and a loop whose tick carries out requests and runs the
 rules (saved together with its heartbeat), starts runners and checks, records and sends alerts,
-checks itself, watches the keep-alive and cleans up once a day. After it was down, it tells what
-it missed."""
+checks itself, watches the keep-alive and the clock, and cleans up once a day. After it was
+down, it tells what it missed."""
 
 import hashlib
 import logging
@@ -47,6 +47,8 @@ RESTART_DOWN_AFTER_S = 900
 LATE_AFTER_S = 60  # a run made this long after its due time started late
 KEEPALIVE_QUIET_S = 1200  # the keep-alive is told about after this long without a heartbeat
 KEEPALIVE_PROBLEM = "keepalive.problem"  # set while the keep-alive has stopped checking in
+# Set while the clock is more than TIME_JUMP behind `scheduled_through`: no scheduled run starts.
+CLOCK_PROBLEM = "clock.problem"
 CLEANED_DAY = "cleanup.day"  # the local day of the last clean-up
 # Two of the scheduler's own moments further apart than TIME_JUMP may mean a wrong clock, which
 # would make every run look old: the clean-up then waits CLEANUP_WAIT, so a clock set right
@@ -221,6 +223,8 @@ class Scheduler:
                 self._settle_check(run_id, now)
         with self._step("watch the keep-alive"):
             self._watch_keepalive(now)
+        with self._step("watch the clock"):
+            self._watch_clock(now)
         with self._step("send the alerts"):
             # Outside any transaction: a rollback would make an alert that was sent look unsent.
             alerts.send_pending(self.conn, now, clock=self.clock)
@@ -554,6 +558,39 @@ class Scheduler:
             subject, body = alerts.keepalive_quiet(beat.beat_at, self.tz)
             alerts.record(self.conn, "keepalive", None, None, subject, body, now)
         self.log.warning("the keep-alive has not checked in since %s", to_text(beat.beat_at))
+
+    # ------------------------------------------------------------ watching the clock
+
+    def _watch_clock(self, now: datetime) -> None:
+        """A clock that was ahead and is set right again leaves `scheduled_through` ahead of it,
+        and no scheduled run starts until the clock passes that moment. While the clock is more
+        than TIME_JUMP behind it: the setting `clock.problem`, which names that moment, and one
+        alert, not again while the setting is set. The setting is cleared once the clock is no
+        longer that far behind. `scheduled_through` itself is never moved back here."""
+        through = store.scheduled_through(self.conn)
+        noted = store.get_setting(self.conn, CLOCK_PROBLEM)
+        if through is None or through - now <= TIME_JUMP:
+            if noted is not None:
+                store.set_setting(self.conn, CLOCK_PROBLEM, None)
+                self.log.info("the clock has passed what was planned: scheduled jobs start again")
+            return
+        problem = (
+            "the PC's clock is behind what cats-eye has already planned: "
+            f"no scheduled job will start until {show(through, self.tz)}"
+        )
+        if noted == problem:
+            return
+        with db.transaction(self.conn):
+            store.set_setting(self.conn, CLOCK_PROBLEM, problem)
+            if noted is None:
+                subject, body = alerts.clock_behind(through, now, self.tz)
+                alerts.record(self.conn, "clock", None, None, subject, body, now)
+        self.log.warning(
+            "the clock reads %s, behind what was planned up to %s: no scheduled job starts "
+            "until then",
+            to_text(now),
+            to_text(through),
+        )
 
     # ------------------------------------------------------------ clean-up
 

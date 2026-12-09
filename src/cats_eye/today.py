@@ -8,7 +8,7 @@ from cats_eye import alerts, durations, forecast, store, times
 from cats_eye.clock import show, show_time
 from cats_eye.jobsfile import DAY_NAMES
 from cats_eye.model import ACTIVE, ALL_DAYS, WORDS, After, At, Every, Job, Run, RunState
-from cats_eye.scheduler import KEEPALIVE_PROBLEM, STALE_AFTER_S
+from cats_eye.scheduler import CLOCK_PROBLEM, KEEPALIVE_PROBLEM, STALE_AFTER_S
 from cats_eye.scheduler import PROBLEM as SCHEDULER_PROBLEM
 
 KEEPER_PROBLEM = "keeper.problem"
@@ -71,8 +71,9 @@ def header(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> list[str]:
     beat = store.heartbeat(conn, "scheduler")
     if beat is None or now - beat.beat_at >= timedelta(seconds=STALE_AFTER_S):
         lines.append("The scheduler is not running.")
-    if (problem := store.get_setting(conn, SCHEDULER_PROBLEM)) is not None:
-        lines.append(_sentence(f"The scheduler reported a problem: {problem}"))
+    for name in (SCHEDULER_PROBLEM, CLOCK_PROBLEM):
+        if (problem := store.get_setting(conn, name)) is not None:
+            lines.append(_sentence(f"The scheduler reported a problem: {problem}"))
     if (problem := store.get_setting(conn, KEEPER_PROBLEM)) is not None:
         lines.append(_sentence(f"The keep-alive reported a problem: {problem}"))
     if store.get_setting(conn, KEEPALIVE_PROBLEM) is not None:

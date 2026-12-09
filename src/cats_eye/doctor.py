@@ -320,6 +320,7 @@ def _problems(conn: sqlite3.Connection) -> list[Result]:
     for name, who in (
         (keeper.PROBLEM, "keep-alive"),
         (scheduler.PROBLEM, "scheduler"),
+        (scheduler.CLOCK_PROBLEM, "scheduler"),
         (scheduler.KEEPALIVE_PROBLEM, "scheduler"),
     ):
         problem = store.get_setting(conn, name)
