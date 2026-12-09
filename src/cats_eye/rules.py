@@ -568,6 +568,9 @@ def finish_try(
     Stopped wins, then timed out, then exit code 0 (succeeded), then a "not yet" code. Anything
     else is a failure, including a try that could not start at all (no exit code): it tries again
     while tries are left, and is failed after that. Either way the run lets go of what it held.
+
+    The job's tries are for failures (spec 6.1): a try that was interrupted and started again
+    does not use one up. `tries_used` still counts every start, since it numbers the tries.
     """
     if stopped:
         ending = RunState.STOPPED
@@ -577,12 +580,18 @@ def finish_try(
         ending = RunState.SUCCEEDED
     elif exit_code in job.not_yet:
         ending = RunState.NOT_YET
-    elif run.tries_used <= job.tries:
+    elif _failed_tries(run) <= job.tries:
         retry_at = now + timedelta(seconds=job.retry_wait_s)
         return replace(run, state=RunState.RETRYING, retry_at=retry_at, holds=())
     else:
         ending = RunState.FAILED
     return replace(run, state=ending, ended_at=now, holds=())
+
+
+def _failed_tries(run: Run) -> int:
+    """How many of the run's tries failed, its running try counted as failed: every try started
+    but the one an interruption put back in line (a run is put back once at most)."""
+    return run.tries_used - (1 if run.rerun_after_interrupt else 0)
 
 
 def check_result(state: State, run_id: int, passed: bool, now: datetime) -> State:
