@@ -300,7 +300,8 @@ def test_the_builders():
 def test_control_characters_are_escaped_and_read_back():
     f = JobsFile({"a": job("a", name="two\nlines\x01\x7f\ttab")}, {})
     written = jobsfile.dump(f)
-    assert "\n" not in written.split("name = ")[1].split("\n")[0]
+    (line,) = (line for line in written.splitlines() if line.startswith("name = "))
+    assert line == r'name = "two\nlines\u0001\u007F\ttab"'  # one line, every control escaped
     assert jobsfile.parse(written) == f
 
 

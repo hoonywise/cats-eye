@@ -171,7 +171,7 @@ def test_a_start_dropped_while_busy_leaves_the_skip_of_its_slot_to_expire():
         job("next", start=after("look", either_way=True)),
         start=local(8, 59),
     )
-    w.to(local(9))  # the 9:00 run is still running at 10:00
+    w.to(local(9))  # the 9:00 run starts, and it will still be running at 10:00
     assert w.request("skip", "look") is None  # for the 10:00 run
     w.to(local(10))
     assert [(r.state, r.reason, r.followers_done) for r in w.runs("look")] == [
