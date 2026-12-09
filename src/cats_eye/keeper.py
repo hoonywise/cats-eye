@@ -11,7 +11,7 @@ from pathlib import Path
 
 from cats_eye import db, logs, mail, paths, proc, secrets, store
 from cats_eye.clock import Clock, local_zone, show, to_text
-from cats_eye.scheduler import LOCK_TRY_EVERY_S, LOCK_WAIT_S, STALE_AFTER_S
+from cats_eye.scheduler import LOCK_TRY_EVERY_S, LOCK_WAIT_S, heartbeat_is_fresh
 
 START_WAIT_S = 30
 STAY_EVERY_S = 60
@@ -35,8 +35,9 @@ def run(
     tz: tzinfo | None = None,
 ) -> int:
     """One pass, then exit, unless the scheduler could not leave this process's group: then keep
-    passing every STAY_EVERY_S seconds (max_passes ends that, for tests). `tz` is the zone its
-    email shows the time in: the PC's when not given."""
+    passing every STAY_EVERY_S seconds (max_passes ends that, for tests). While it stays, a pass
+    that fails is logged and the next one follows: ending would end the scheduler with it. `tz`
+    is the zone its email shows the time in: the PC's when not given."""
     home.mkdir(parents=True, exist_ok=True)
     log = logs.setup(home, "keeper")
     conn = db.connect(home)
@@ -44,11 +45,16 @@ def run(
         passes = 0
         stays = False
         while True:
-            problem, stays_now = _pass(home, clock, conn, spawn, sleep, log)
-            _note(conn, problem, clock.now(), send, tz, log)
-            if stays_now:
-                stays = True
-                store.set_setting(conn, "keeper.mode", "stays")
+            try:
+                problem, stays_now = _pass(home, clock, conn, spawn, sleep, log)
+                if stays_now:  # first, so a failure in _note cannot end the keeper
+                    stays = True
+                    store.set_setting(conn, "keeper.mode", "stays")
+                _note(conn, problem, clock.now(), send, tz, log)
+            except Exception:
+                if not stays:
+                    raise
+                log.exception("a pass failed; the next one is in %d seconds", STAY_EVERY_S)
             passes += 1
             if not stays:
                 store.set_setting(conn, "keeper.mode", "exits")
@@ -72,7 +78,7 @@ def _pass(
     started a scheduler that Windows would not let leave the group."""
     store.beat(conn, "keeper", os.getpid(), clock.now())
     scheduler = store.heartbeat(conn, "scheduler")
-    if scheduler is not None and (clock.now() - scheduler.beat_at).total_seconds() < STALE_AFTER_S:
+    if scheduler is not None and heartbeat_is_fresh(scheduler.beat_at, clock.now()):
         log.info("the scheduler is running")
         return None, False
     # A command holds the lock for a moment when it carries out a request with no scheduler
@@ -91,7 +97,11 @@ def _pass(
         return DID_NOT_START, False
     for waited in range(START_WAIT_S + 1):
         beat = store.heartbeat(conn, "scheduler")
-        if beat is not None and beat.beat_at >= before:
+        if (
+            beat is not None
+            and beat.beat_at >= before
+            and heartbeat_is_fresh(beat.beat_at, clock.now())
+        ):
             log.info("started the scheduler (process %d)", spawned.pid)
             return None, not spawned.left_parent_group
         if waited < START_WAIT_S:

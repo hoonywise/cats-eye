@@ -1,7 +1,9 @@
 import logging
+import sqlite3
 import sys
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -75,6 +77,36 @@ def test_a_heartbeat_just_inside_the_limit_is_healthy(home: Path):
     assert spawn.calls == []
 
 
+def test_a_heartbeat_an_hour_ahead_is_not_a_running_scheduler(home: Path):
+    # The scheduler beat while the clock ran an hour fast, then died; the clock was set right.
+    clk = FakeClock(NOW)
+    store.beat(db.connect(home), "scheduler", 1, NOW + timedelta(hours=1))
+    spawn = started(home, clk)
+    keeper.run(home, clk, spawn=spawn, sleep=no_sleep)
+    assert len(spawn.calls) == 1
+    assert store.get_setting(db.connect(home), "keeper.problem") is None
+
+
+def test_a_heartbeat_an_hour_ahead_is_not_the_first_beat_of_the_one_it_started(home: Path):
+    clk = FakeClock(NOW)
+    store.beat(db.connect(home), "scheduler", 1, NOW + timedelta(hours=1))
+    keeper.run(
+        home,
+        clk,
+        spawn=started(home, clk, beats=False),
+        sleep=lambda s: clk.advance(seconds=int(s)),
+    )
+    assert store.get_setting(db.connect(home), "keeper.problem") == "the scheduler did not start"
+
+
+def test_a_heartbeat_a_few_seconds_ahead_is_still_a_running_scheduler(home: Path):
+    clk = FakeClock(NOW)  # a small correction set the clock back a few seconds
+    store.beat(db.connect(home), "scheduler", 1, NOW + timedelta(seconds=5))
+    spawn = started(home, clk)
+    keeper.run(home, clk, spawn=spawn, sleep=no_sleep)
+    assert spawn.calls == []
+
+
 def test_it_stays_when_windows_would_not_let_the_scheduler_leave(home: Path):
     clk = FakeClock(NOW)
     conn = db.connect(home)
@@ -91,6 +123,48 @@ def test_it_stays_when_windows_would_not_let_the_scheduler_leave(home: Path):
     assert sleeps == [60, 60] and len(spawn.calls) == 1
     beat = store.heartbeat(conn, "keeper")
     assert beat is not None and beat.beat_at == clk.now()
+
+
+def test_while_it_stays_a_pass_that_fails_is_logged_and_the_passes_go_on(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    clk = FakeClock(NOW)
+    conn = db.connect(home)
+    real_pass = keeper._pass
+    calls = 0
+
+    def locked_once(*args: Any) -> Any:  # the second pass meets a locked database
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise sqlite3.OperationalError("database is locked")
+        return real_pass(*args)
+
+    def sleep(seconds: float) -> None:
+        clk.advance(seconds=int(seconds))
+        store.beat(conn, "scheduler", 4242, clk.now())
+
+    monkeypatch.setattr(keeper, "_pass", locked_once)
+    spawn = started(home, clk, left=False)
+    assert keeper.run(home, clk, spawn=spawn, sleep=sleep, max_passes=4) == 0
+    assert calls == 4 and len(spawn.calls) == 1
+    beat = store.heartbeat(conn, "keeper")
+    assert beat is not None and beat.beat_at == clk.now()  # the passes after it ran
+    for handler in keeper.logs.setup(home, "keeper").handlers:
+        handler.flush()
+    log = (paths.logs_dir(home) / "keeper.log").read_text()
+    assert "a pass failed" in log and "OperationalError" in log
+
+
+def test_a_pass_that_fails_when_it_does_not_stay_is_raised(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    def locked(*args: Any) -> Any:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(keeper, "_pass", locked)
+    with pytest.raises(sqlite3.OperationalError):
+        keeper.run(home, FakeClock(NOW), spawn=started(home, FakeClock(NOW)), sleep=no_sleep)
 
 
 def test_a_scheduler_that_never_beats_is_a_problem_and_a_later_healthy_pass_clears_it(home: Path):

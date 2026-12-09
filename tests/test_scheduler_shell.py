@@ -2,6 +2,7 @@ import hashlib
 import os
 import signal
 import threading
+from datetime import timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -183,3 +184,13 @@ def test_a_clock_that_steps_back_does_not_stall_the_beat(home: Path):
     beat = store.heartbeat(db.connect(home), "scheduler")
     assert beat is not None and beat.beat_at == utc(2026, 12, 8, 15)
     sched.close()
+
+
+@pytest.mark.parametrize(
+    ("seconds", "fresh"),
+    [(0, True), (-59, True), (-60, False), (59, True), (60, False), (3600, False)],
+)
+def test_a_heartbeat_is_fresh_within_the_limit_on_either_side_of_now(seconds: int, fresh: bool):
+    # Negative: the heartbeat is in the past. Positive: it is ahead of now (the clock stepped back).
+    now = utc(2026, 12, 8, 16)
+    assert scheduler.heartbeat_is_fresh(now + timedelta(seconds=seconds), now) is fresh

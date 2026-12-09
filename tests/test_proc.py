@@ -118,6 +118,37 @@ def test_a_folder_inside_one_that_cannot_be_entered_is_a_plain_reason(tmp_path: 
     assert isinstance(caught.value.__cause__, PermissionError)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="needs folder permissions that bind"
+)
+def test_a_folder_that_cannot_be_entered_is_told_apart_without_path_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # From Python 3.14, Path.exists answers False inside a folder it cannot enter, as here.
+    locked = tmp_path / "locked"
+    inner = locked / "inner"
+    inner.mkdir(parents=True)
+    monkeypatch.setattr(Path, "exists", lambda self, *args, **kwargs: False)
+    locked.chmod(0)
+    try:
+        with pytest.raises(proc.CannotStart, match="the folder cannot be used") as caught:
+            proc.Child.start("anything", cwd=str(inner), env=os.environ, output=tmp_path / "o.log")
+    finally:
+        locked.chmod(0o700)
+    assert isinstance(caught.value.__cause__, PermissionError)
+
+
+def test_a_folder_inside_a_file_does_not_exist(tmp_path: Path):
+    (tmp_path / "notes.txt").write_text("not a folder")
+    with pytest.raises(proc.CannotStart, match="the folder does not exist"):
+        proc.Child.start(
+            "anything",
+            cwd=str(tmp_path / "notes.txt" / "inner"),
+            env=os.environ,
+            output=tmp_path / "o.log",
+        )
+
+
 def test_an_environment_name_with_an_equals_sign_is_a_plain_reason(tmp_path: Path):
     env = {**os.environ, "REGION=WEST": "1"}
     with pytest.raises(proc.CannotStart, match="it could not be started: ") as caught:

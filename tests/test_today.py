@@ -48,6 +48,14 @@ def test_a_scheduler_that_beat_a_moment_ago_is_running(home):
     assert "The scheduler is not running." in today.header(conn, local(9, 30), LA)
 
 
+def test_a_scheduler_heartbeat_ahead_of_the_clock_is_running_only_when_a_moment_ahead(home):
+    conn = morning_in_the_database(home)  # the clock was set back after these beats
+    store.beat(conn, "scheduler", 1, local(9, 30, 5))
+    assert "The scheduler is not running." not in today.header(conn, local(9, 30), LA)
+    store.beat(conn, "scheduler", 1, local(10, 30))
+    assert "The scheduler is not running." in today.header(conn, local(9, 30), LA)
+
+
 def test_the_header_names_the_problems_the_parts_reported(home):
     conn = morning_in_the_database(home)
     store.beat(conn, "scheduler", 1, local(9, 30))

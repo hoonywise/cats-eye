@@ -1,3 +1,4 @@
+import re
 import smtplib
 import sys
 from pathlib import Path
@@ -119,6 +120,22 @@ def test_a_scheduler_not_seen_for_a_while_is_not_running(home: Path, fake_keyrin
     (scheduler,) = [r for r in results if r.text.startswith("Scheduler:")]
     assert scheduler.level == "fail"
     assert "not running" in scheduler.text and "7:50 AM" in scheduler.text
+
+
+def test_a_heartbeat_an_hour_ahead_is_not_a_running_scheduler(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    conn = db.connect(home)  # it beat while the clock ran an hour fast; the clock was set right
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 17))
+    results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
+    (scheduler,) = [r for r in results if r.text.startswith("Scheduler:")]
+    assert scheduler.level == "fail" and "not running" in scheduler.text
+
+
+def test_a_heartbeat_a_few_seconds_ahead_is_a_running_scheduler(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    conn = db.connect(home)
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 16, 0, 5))
+    results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
+    (scheduler,) = [r for r in results if r.text.startswith("Scheduler:")]
+    assert scheduler.level == "ok" and "running since" in scheduler.text
 
 
 def test_a_keeper_silent_for_20_minutes_fails(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
@@ -293,6 +310,22 @@ def test_the_command_prints_a_line_per_result_and_fails_on_a_failure(  # type: i
     assert any(line.startswith("ok    Python:") for line in out)
     assert any(line.startswith("FAIL  Scheduler:") for line in out)
     assert any(line.startswith("WARN  ") for line in out)
+
+
+def test_a_data_folder_that_cannot_be_made_is_one_failed_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "notes.txt").write_text("a file, not a folder")
+    folder = tmp_path / "notes.txt" / "cats-eye"
+    code = cli.main(["--home", str(folder), "doctor"], clock=FakeClock(NOW))
+    captured = capsys.readouterr()
+    assert code == 1 and captured.err == ""
+    # The error's class differs by system (NotADirectoryError on a Mac); never its text.
+    assert re.fullmatch(
+        rf"FAIL  Data folder: {re.escape(str(folder))} cannot be made \(\w+Error\); "
+        r"choose another folder with --home\n",
+        captured.out,
+    )
 
 
 def test_the_command_returns_0_when_nothing_failed(  # type: ignore[no-untyped-def]

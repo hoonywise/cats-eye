@@ -258,8 +258,12 @@ class Child:
         """Start command in the folder cwd, its output and errors added to the end of output.
         Any failure to start raises CannotStart."""
         try:
-            if not Path(cwd).exists():  # raises PermissionError inside a folder we cannot enter
-                raise CannotStart(f"the folder does not exist: {cwd}")
+            # os.stat, not Path.exists: from Python 3.14 that answers False, rather than raising
+            # PermissionError, inside a folder we cannot enter. That error goes to the handler.
+            try:
+                os.stat(cwd)
+            except (FileNotFoundError, NotADirectoryError, ValueError):
+                raise CannotStart(f"the folder does not exist: {cwd}") from None
             with open(output, "ab") as out:
                 popen, job = _start_in_group(command, cwd, dict(env), out)
         except OSError as err:
