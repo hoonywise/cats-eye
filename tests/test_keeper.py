@@ -156,6 +156,34 @@ def test_while_it_stays_a_pass_that_fails_is_logged_and_the_passes_go_on(
     assert "a pass failed" in log and "OperationalError" in log
 
 
+def test_a_failure_noting_the_pass_that_made_it_stay_does_not_end_it(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    clk = FakeClock(NOW)
+    conn = db.connect(home)
+    real_note = keeper._note
+    calls = 0
+
+    def locked_once(*args: Any) -> None:  # noting the first pass meets a locked database
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise sqlite3.OperationalError("database is locked")
+        real_note(*args)
+
+    def sleep(seconds: float) -> None:
+        clk.advance(seconds=int(seconds))
+        store.beat(conn, "scheduler", 4242, clk.now())
+
+    monkeypatch.setattr(keeper, "_note", locked_once)
+    spawn = started(home, clk, left=False)
+    assert keeper.run(home, clk, spawn=spawn, sleep=sleep, max_passes=2) == 0
+    assert calls == 2
+    assert store.get_setting(conn, "keeper.mode") == "stays"
+    beat = store.heartbeat(conn, "keeper")
+    assert beat is not None and beat.beat_at == clk.now()  # the second pass ran
+
+
 def test_a_pass_that_fails_when_it_does_not_stay_is_raised(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ):
