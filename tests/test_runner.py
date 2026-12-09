@@ -355,3 +355,36 @@ def test_an_unexpected_error_is_logged_with_its_traceback(home, monkeypatch):
         runner.run(home, run_id, SystemClock(), poll_every=0.05)
     log = (home / "logs" / "runner.log").read_text()
     assert "the database went away" in log and "Traceback" in log
+
+
+def test_a_busy_database_during_a_heartbeat_does_not_end_the_job(home, monkeypatch):
+    run_id = save(home, job("a", command=script("sleep_then_exit.py", 1, 0)))
+    real = store.beat_run
+    calls = []
+
+    def busy_once(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 2:
+            raise sqlite3.OperationalError("database is locked")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "beat_run", busy_once)
+    code = runner.run(home, run_id, SystemClock(), poll_every=0.05, beat_every=0.1)
+    assert code == 0 and stored(home, run_id).state == "succeeded" and len(calls) > 2
+    assert "database is locked" in (home / "logs" / "runner.log").read_text()
+
+
+def test_a_busy_database_during_the_stop_request_check_does_not_end_the_job(home, monkeypatch):
+    run_id = save(home, job("a", command=script("sleep_then_exit.py", 0.5, 0)))
+    real = store.stop_requested
+    calls = []
+
+    def busy_once(*args, **kwargs):
+        calls.append(True)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "stop_requested", busy_once)
+    code = runner.run(home, run_id, SystemClock(), poll_every=0.05)
+    assert code == 0 and stored(home, run_id).state == "succeeded" and len(calls) > 1

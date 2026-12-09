@@ -80,9 +80,18 @@ def _run(
         return 0
     try:
         outcome = _watch(
-            conn, child, run_id, number, job.too_long_s, started, clock, poll_every, beat_every,
+            conn,
+            child,
+            run_id,
+            number,
+            job.too_long_s,
+            started,
+            clock,
+            poll_every,
+            beat_every,
             sleep,
-        )  # fmt: skip
+            log,
+        )
         if outcome is None:
             child.kill_tree()  # two copies of one job must never run at once
             _finish(conn, run_id, number, try_id, clock, sleep, log, None)
@@ -101,6 +110,18 @@ class Outcome(NamedTuple):
     stopped: bool  # the runner ended it because of a stop request
 
 
+def _beat(
+    conn: sqlite3.Connection, run_id: int, number: int, now: datetime, log: logging.Logger
+) -> bool | None:
+    """True when the beat was written, False when the run has moved on, None when the database
+    was busy: a running job is worth more than one heartbeat, so the next poll tries again."""
+    try:
+        return store.beat_run(conn, run_id, now, only_if_try=number)
+    except sqlite3.OperationalError as busy:
+        log.warning("run %s try %s: the database is busy (%s); no heartbeat", run_id, number, busy)
+        return None
+
+
 def _watch(
     conn: sqlite3.Connection,
     child: proc.Child,
@@ -112,26 +133,37 @@ def _watch(
     poll_every: float,
     beat_every: float,
     sleep: Callable[[float], None],
+    log: logging.Logger,
 ) -> Outcome | None:
     """Wait for the command. None when the run has moved on (a heartbeat was refused)."""
-    if not store.beat_run(conn, run_id, clock.now(), only_if_try=number):
+    last_beat = None  # None: the next poll beats
+    first = _beat(conn, run_id, number, clock.now(), log)
+    if first is False:
         return None
-    last_beat = clock.now()
+    if first:
+        last_beat = clock.now()
     while True:
         code = child.poll()
         if code is not None:
             return Outcome(code, False, False)
-        if store.stop_requested(conn, run_id):
+        try:
+            asked = store.stop_requested(conn, run_id)
+        except sqlite3.OperationalError as busy:
+            log.warning("run %s try %s: the database is busy (%s); not asked", run_id, number, busy)
+            asked = False
+        if asked:
             child.kill_tree()
             return Outcome(child.poll(), False, True)
         now = clock.now()
         if too_long_s is not None and (now - started).total_seconds() >= too_long_s:
             child.kill_tree()
             return Outcome(child.poll(), True, False)
-        if (now - last_beat).total_seconds() >= beat_every:
-            if not store.beat_run(conn, run_id, now, only_if_try=number):
+        if last_beat is None or (now - last_beat).total_seconds() >= beat_every:
+            beat = _beat(conn, run_id, number, now, log)
+            if beat is False:
                 return None
-            last_beat = now
+            if beat:
+                last_beat = now
         sleep(poll_every)
 
 
