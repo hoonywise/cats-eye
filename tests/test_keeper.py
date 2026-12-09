@@ -85,6 +85,18 @@ def test_a_heartbeat_an_hour_ahead_is_not_a_running_scheduler(home: Path):
     assert store.get_setting(db.connect(home), "keeper.problem") is None
 
 
+def test_a_heartbeat_an_hour_ahead_is_not_the_first_beat_of_the_one_it_started(home: Path):
+    clk = FakeClock(NOW)
+    store.beat(db.connect(home), "scheduler", 1, NOW + timedelta(hours=1))
+    keeper.run(
+        home,
+        clk,
+        spawn=started(home, clk, beats=False),
+        sleep=lambda s: clk.advance(seconds=int(s)),
+    )
+    assert store.get_setting(db.connect(home), "keeper.problem") == "the scheduler did not start"
+
+
 def test_a_heartbeat_a_few_seconds_ahead_is_still_a_running_scheduler(home: Path):
     clk = FakeClock(NOW)  # a small correction set the clock back a few seconds
     store.beat(db.connect(home), "scheduler", 1, NOW + timedelta(seconds=5))

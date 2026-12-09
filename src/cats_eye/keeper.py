@@ -80,7 +80,11 @@ def _pass(
         return False
     for waited in range(START_WAIT_S + 1):
         beat = store.heartbeat(conn, "scheduler")
-        if beat is not None and beat.beat_at >= before:
+        if (
+            beat is not None
+            and beat.beat_at >= before
+            and heartbeat_is_fresh(beat.beat_at, clock.now())
+        ):
             store.set_setting(conn, "keeper.problem", None)
             log.info("started the scheduler (process %d)", spawned.pid)
             break
