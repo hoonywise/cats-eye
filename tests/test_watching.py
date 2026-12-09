@@ -6,7 +6,9 @@ import os
 import signal
 import sqlite3
 import sys
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -32,7 +34,7 @@ from cats_eye.model import Job, Request, Run, RunState, State
 from tests.builders import LA, WED, at, every, job, local
 from tests.cli_helpers import a_scheduler, run_cli
 from tests.conftest import FakeKeyring
-from tests.helpers import fake_spawn, load, scheduler_again, scheduler_with
+from tests.helpers import fake_spawn, load, scheduler_again, scheduler_with, wait_until
 from tests.test_keeper import started
 
 RESTARTING = "The scheduler is stopping. The keep-alive starts it again within 5 minutes.\n"
@@ -1410,6 +1412,126 @@ def test_restart_with_no_scheduler_running_leaves_no_shutdown_behind(home):
     sleeps: list[float] = []  # the next scheduler is not stopped by it
     assert scheduler.run(home, FakeClock(local(8)), sleep=sleeps.append, max_ticks=3) == 0
     assert sleeps == [1, 1]
+
+
+STILL_RUNNING = (
+    "Not done: the scheduler (process 4242) accepted the restart but is still running. It may be "
+    "an older version of cats-eye that cannot restart itself. End that process, or restart the "
+    "PC; the keep-alive then starts the current version.\n"
+)
+
+
+@contextmanager
+def standing_in(home: Path, after: Callable[[sqlite3.Connection, int], None]) -> Iterator[None]:
+    """A running scheduler, stood in for by a thread while the test runs a command: the lock is
+    held for it and it beat as process 4242 at 9:00. Every 20 ms it accepts any shutdown request,
+    as a scheduler does; once it has, `after(conn, step)` (step 1, 2, ...) does at each pass what
+    that scheduler does next."""
+    held = proc.Lock.acquire(paths.lock_file(home))
+    assert held is not None
+    conn = db.connect(home)
+    store.beat(conn, "scheduler", 4242, local(9))
+    conn.close()
+    finished = threading.Event()
+
+    def answering() -> None:
+        conn = db.connect(home)
+        try:
+            step = 0
+            while not finished.wait(0.02):
+                if step:
+                    step += 1
+                    after(conn, step)
+                    continue
+                for request_id, req in store.pending_requests(conn):
+                    if req.kind == "shutdown":
+                        store.finish_request(conn, request_id, None, local(9))
+                        step = 1
+                        after(conn, step)
+        finally:
+            conn.close()
+
+    thread = threading.Thread(target=answering)
+    thread.start()
+    try:
+        yield
+    finally:
+        finished.set()
+        thread.join()
+        held.release()
+
+
+def keeps_beating(conn: sqlite3.Connection, step: int) -> None:
+    """An older version, which accepts a shutdown request but has no way to stop: it ticks on."""
+    store.beat(conn, "scheduler", 4242, local(9) + timedelta(seconds=step))
+
+
+def neither_stops_nor_beats(conn: sqlite3.Connection, step: int) -> None:
+    pass
+
+
+def stops(conn: sqlite3.Connection, step: int) -> None:
+    """As `Scheduler.close` does after the tick that accepted."""
+    if step == 1:
+        with db.transaction(conn):
+            store.clear_heartbeat(conn, "scheduler")
+            store.set_setting(conn, "scheduler.stopped_at", to_text(local(9)))
+
+
+def stops_and_the_keep_alive_starts_another_at_once(conn: sqlite3.Connection, step: int) -> None:
+    stops(conn, step)
+    store.beat(conn, "scheduler", 5555, local(9) + timedelta(seconds=step))
+
+
+@pytest.mark.parametrize("after", [keeps_beating, neither_stops_nor_beats])
+def test_restart_names_a_scheduler_that_accepts_but_does_not_stop(home, monkeypatch, after):
+    monkeypatch.setattr(cli, "STOP_WAIT_S", 1.0)
+    keeper_checked_in(home, local(9))
+    with standing_in(home, after):
+        assert run_cli(home, "restart", clk=FakeClock(local(9))) == (1, STILL_RUNNING)
+
+
+def test_restart_force_names_a_scheduler_that_accepts_but_does_not_stop(home):
+    with standing_in(home, keeps_beating):
+        assert run_cli(home, "restart", "--force", clk=FakeClock(local(9))) == (
+            1,
+            "Not done: the scheduler (process 4242) accepted the restart but is still running. "
+            "It may be an older version of cats-eye that cannot restart itself. End that "
+            "process, or restart the PC; nothing will start the scheduler again until you start "
+            "it or fix the keep-alive.\n",
+        )
+
+
+@pytest.mark.parametrize("after", [stops, stops_and_the_keep_alive_starts_another_at_once])
+def test_restart_sees_the_scheduler_stop_even_when_another_starts_at_once(home, after):
+    keeper_checked_in(home, local(9))
+    with standing_in(home, after):
+        assert run_cli(home, "restart", clk=FakeClock(local(9))) == (0, RESTARTING)
+
+
+def test_a_restart_answered_by_another_command_with_no_scheduler_running_is_refused(home):
+    # Two commands at once, no scheduler: `restart` adds its request while another command
+    # holds the lock to carry out its own, and that command answers every pending request.
+    keeper_checked_in(home, local(9))
+    held = proc.Lock.acquire(paths.lock_file(home))
+    assert held is not None
+
+    def other_command() -> None:
+        conn = db.connect(home)
+        try:
+            wait_until(lambda: store.pending_requests(conn))
+            scheduler.handle_requests(conn, local(9), LA, live=False)
+        finally:
+            conn.close()
+            held.release()
+
+    thread = threading.Thread(target=other_command)
+    thread.start()
+    try:
+        said = run_cli(home, "restart", clk=FakeClock(local(9)))
+    finally:
+        thread.join()
+    assert said == (1, "Not done: the scheduler is not running.\n")
 
 
 def test_restart_that_no_scheduler_answers_is_cancelled(home, monkeypatch):

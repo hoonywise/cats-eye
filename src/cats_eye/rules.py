@@ -51,6 +51,7 @@ STILL_BUSY = "its earlier run had not finished"
 CHECK_RAN_OUT = "its check did not pass in time"
 TURNED_OFF = "the job was turned off"
 REMOVED = "the job was removed"
+NOT_LIVE = "the scheduler is not running"  # a request only a running scheduler can carry out
 
 # Spec 6.9: a job skipped because of the run before it says, after that job's name, how it ended.
 _HOW_IT_ENDED = {
@@ -746,7 +747,7 @@ def _run_now(
     if job is None:
         return state, _no_such_job(req)
     if not live:
-        return state, "the scheduler is not running"
+        return state, NOT_LIVE
     with_followers = req.args.get("with_followers", False)
     if not isinstance(with_followers, bool):
         return state, "with_followers must be true or false"
@@ -827,7 +828,11 @@ def _load_jobs(
 def _shutdown(
     state: State, req: Request, now: datetime, tz: tzinfo, live: bool
 ) -> tuple[State, str | None]:
-    """Accepted with no change to the state: the scheduler itself acts on it."""
+    """Accepted with no change to the state: the scheduler itself acts on it. Refused when no
+    scheduler is running: a command carrying out the requests itself would otherwise mark
+    another command's restart done, and that command would say the scheduler is stopping."""
+    if not live:
+        return state, NOT_LIVE
     return state, None
 
 

@@ -33,6 +33,7 @@ from cats_eye.model import After, Change, JobsFile, Request
 
 ANSWER_WAIT_S = 10.0  # how long a command waits for a running scheduler to answer a request
 _ASK_EVERY_S = 0.2
+STOP_WAIT_S = 60.0  # how long `restart` waits to see a scheduler that accepted it stop
 
 
 def _scheduler(args: argparse.Namespace) -> int:
@@ -369,6 +370,11 @@ def _carry_out(
         for line in said():
             print(line)
         return 0
+    return _not_done(request, outcome, reason)
+
+
+def _not_done(request: Request, outcome: str, reason: str | None) -> int:
+    """Say why a request `_send` gave back is not done; the command's exit code."""
     if outcome == "refused" and reason is not None:
         print(f"Not done: {reason if reason.endswith('.') else reason + '.'}")
         return 1
@@ -414,9 +420,44 @@ def _keep_alive_works(conn: sqlite3.Connection, now: datetime) -> bool:
     )
 
 
+def _same_process(a: store.Heartbeat, b: store.Heartbeat) -> bool:
+    return (a.pid, a.started_at) == (b.pid, b.started_at)
+
+
+def _still_running(conn: sqlite3.Connection, before: store.Heartbeat | None) -> int | None:
+    """After a scheduler accepted a shutdown request: None once it is seen to stop, else the
+    process id of the scheduler still running.
+
+    The scheduler is known by its heartbeat's process and start moment: the heartbeat that was
+    there when the request was made (`before`), else the one there once it was answered. It has
+    stopped when that heartbeat is gone (a scheduler that stops removes it) or another process's
+    stands in its place (the keep-alive started a new scheduler once it let go of its lock), so
+    a new scheduler starting at once cannot hide the stop. It is still running when the same
+    process beats again after it answered, since one that stops never beats after the tick that
+    accepted, or when it has done neither within STOP_WAIT_S: a scheduler that is stopping may
+    still be finishing that tick, whose mail alone can take 30 seconds a step. No lock is taken:
+    a new scheduler may be waiting for it."""
+    answered = store.heartbeat(conn, "scheduler")
+    watched = before or answered
+    if watched is None or answered is None or not _same_process(answered, watched):
+        return None
+    deadline = time.monotonic() + STOP_WAIT_S
+    while time.monotonic() < deadline:
+        time.sleep(_ASK_EVERY_S)
+        beat = store.heartbeat(conn, "scheduler")
+        if beat is None or not _same_process(beat, watched):
+            return None
+        if beat.beat_at != answered.beat_at:
+            break
+    return watched.pid
+
+
 def _restart(args: argparse.Namespace) -> int:
     """Stop the scheduler for the keep-alive to start again. Refused, sending nothing, when
-    nothing would start it again, unless forced (also the way to stop it with no keep-alive)."""
+    nothing would start it again, unless forced (also the way to stop it with no keep-alive).
+
+    Done only once the scheduler is seen to stop (`_still_running`): a scheduler running an older
+    version accepts the request but has no way to stop, so it is named, with what to do."""
     with _database(args) as conn:
         works = _keep_alive_works(conn, args.clock.now())
         if not works and not args.force:
@@ -425,13 +466,33 @@ def _restart(args: argparse.Namespace) -> int:
                 "scheduler again. Run: python -m cats_eye doctor"
             )
             return 1
-        said = (
-            "The scheduler is stopping. The keep-alive starts it again within 5 minutes."
-            if works
-            else "The scheduler is stopping. Nothing will start it again until you start it or "
-            "fix the keep-alive."
-        )
-        return _carry_out(args, conn, Request("shutdown"), lambda: [said])
+        request = Request("shutdown")
+        before = store.heartbeat(conn, "scheduler")
+        outcome, reason = _send(args, conn, request)
+        if outcome != "done":
+            return _not_done(request, outcome, reason)
+        pid = _still_running(conn, before)
+        if pid is not None:
+            then = (
+                "the keep-alive then starts the current version"
+                if works
+                else "nothing will start the scheduler again until you start it or fix the "
+                "keep-alive"
+            )
+            print(
+                f"Not done: the scheduler (process {pid}) accepted the restart but is still "
+                "running. It may be an older version of cats-eye that cannot restart itself. "
+                f"End that process, or restart the PC; {then}."
+            )
+            return 1
+        if works:
+            print("The scheduler is stopping. The keep-alive starts it again within 5 minutes.")
+        else:
+            print(
+                "The scheduler is stopping. Nothing will start it again until you start it or "
+                "fix the keep-alive."
+            )
+        return 0
 
 
 def _changes(args: argparse.Namespace, conn: sqlite3.Connection, kind: str) -> dict[int, Change]:
