@@ -2,10 +2,12 @@ name: tests
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 jobs:
   tests:
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -21,6 +23,7 @@ jobs:
       - run: python -m pytest -q
 
   checks:
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -32,3 +35,5 @@ jobs:
       - run: .venv/bin/ruff check .
       - run: .venv/bin/ruff format --check .
       - run: .venv/bin/pyright
+      # Without this, pyright skips every `if sys.platform == "win32":` block as unreachable.
+      - run: .venv/bin/pyright --pythonplatform Windows

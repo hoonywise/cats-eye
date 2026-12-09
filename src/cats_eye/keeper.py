@@ -10,7 +10,7 @@ from pathlib import Path
 
 from cats_eye import db, logs, paths, proc, store
 from cats_eye.clock import Clock
-from cats_eye.scheduler import STALE_AFTER_S
+from cats_eye.scheduler import heartbeat_is_fresh
 
 START_WAIT_S = 30
 STAY_EVERY_S = 60
@@ -27,7 +27,8 @@ def run(
     max_passes: int | None = None,
 ) -> int:
     """One pass, then exit, unless the scheduler could not leave this process's group: then keep
-    passing every STAY_EVERY_S seconds (max_passes ends that, for tests)."""
+    passing every STAY_EVERY_S seconds (max_passes ends that, for tests). While it stays, a pass
+    that fails is logged and the next one follows: ending would end the scheduler with it."""
     home.mkdir(parents=True, exist_ok=True)
     log = logs.setup(home, "keeper")
     conn = db.connect(home)
@@ -35,9 +36,14 @@ def run(
         passes = 0
         stays = False
         while True:
-            if _pass(home, clock, conn, spawn, sleep, log):
-                stays = True
-                store.set_setting(conn, "keeper.mode", "stays")
+            try:
+                if _pass(home, clock, conn, spawn, sleep, log):
+                    stays = True
+                    store.set_setting(conn, "keeper.mode", "stays")
+            except Exception:
+                if not stays:
+                    raise
+                log.exception("a pass failed; the next one is in %d seconds", STAY_EVERY_S)
             passes += 1
             if not stays:
                 store.set_setting(conn, "keeper.mode", "exits")
@@ -60,7 +66,7 @@ def _pass(
     """Do one pass. True when it started a scheduler that Windows would not let leave the group."""
     store.beat(conn, "keeper", os.getpid(), clock.now())
     scheduler = store.heartbeat(conn, "scheduler")
-    if scheduler is not None and (clock.now() - scheduler.beat_at).total_seconds() < STALE_AFTER_S:
+    if scheduler is not None and heartbeat_is_fresh(scheduler.beat_at, clock.now()):
         store.set_setting(conn, "keeper.problem", None)
         log.info("the scheduler is running")
         return False
@@ -80,7 +86,11 @@ def _pass(
         return False
     for waited in range(START_WAIT_S + 1):
         beat = store.heartbeat(conn, "scheduler")
-        if beat is not None and beat.beat_at >= before:
+        if (
+            beat is not None
+            and beat.beat_at >= before
+            and heartbeat_is_fresh(beat.beat_at, clock.now())
+        ):
             store.set_setting(conn, "keeper.problem", None)
             log.info("started the scheduler (process %d)", spawned.pid)
             break
