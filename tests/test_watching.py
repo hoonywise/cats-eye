@@ -766,7 +766,6 @@ def test_after_a_restart_the_downtime_email_still_comes(home):
     s.tick()
     s.close()
     assert store.heartbeat(conn, "scheduler") is None
-    conn.close()
     clk.set(local(7))  # the keep-alive did not bring it back for two hours
     scheduler_again(home, clock=clk, spawn=fake_spawn).tick()
     assert alert_texts(home, "was_down") == [
@@ -776,6 +775,28 @@ def test_after_a_restart_the_downtime_email_still_comes(home):
             "Missed: Warehouse build (due 5:30 AM)\n",
         )
     ]
+    assert store.get_setting(conn, "scheduler.stopped_at") is None  # used, so cleared
+    conn.close()
+
+
+def test_a_restart_the_keeper_brings_back_within_five_minutes_sends_nothing(home):
+    clk = FakeClock(local(5))
+    s = scheduler_with(home, job("a", command="x", start=at("08:45")), clock=clk, spawn=fake_spawn)
+    conn = db.connect(home)
+    store.add_request(conn, Request("shutdown"), clk.now())
+    s.tick()
+    s.close()
+    clk.set(local(5, 4, 30))  # the keep-alive's next pass
+
+    def brings_it_back(args: list[str], log: Path) -> proc.Spawned:
+        scheduler_again(home, clock=clk, spawn=fake_spawn).tick()  # the scheduler it starts
+        return proc.Spawned(4242, True)
+
+    keeper.run(home, clk, spawn=brings_it_back, sleep=advance(clk), send=lambda *a: None)
+    assert store.get_setting(conn, "keeper.problem") is None
+    assert alert_texts(home, "was_down") == []
+    assert store.get_setting(conn, "scheduler.stopped_at") is None
+    conn.close()
 
 
 def test_the_scheduler_ends_after_the_tick_that_accepts_a_shutdown(home):

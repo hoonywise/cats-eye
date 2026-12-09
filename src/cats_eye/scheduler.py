@@ -148,7 +148,7 @@ class Scheduler:
         # When the scheduler before this one was last alive, read before this one beats: its
         # last heartbeat or, when it stopped for a restart and removed it, the moment it stopped;
         # None the first time cats-eye ever runs. Looked at once, by the first tick whose
-        # decisions are saved (`_record_downtime`).
+        # decisions are saved (`_record_downtime`), which also clears `scheduler.stopped_at`.
         beat = store.heartbeat(self.conn, "scheduler")
         stopped = store.get_setting(self.conn, STOPPED_AT)
         alive = [beat.beat_at] if beat is not None else []
@@ -233,6 +233,7 @@ class Scheduler:
                     self._record_alert(effect, now)
             if not self._downtime_looked:
                 self._record_downtime(state, ids, now)
+                store.set_setting(self.conn, STOPPED_AT, None)  # used: a later start reads anew
         self._downtime_looked = True
         if shutdown:
             self.shutdown_asked = True
