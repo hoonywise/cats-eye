@@ -188,9 +188,21 @@ def save_run(conn: sqlite3.Connection, run: Run, *, only_if_try: int | None = No
     return done.rowcount == 1
 
 
-def beat_run(conn: sqlite3.Connection, run_id: int, now: datetime) -> None:
+def beat_run(
+    conn: sqlite3.Connection, run_id: int, now: datetime, *, only_if_try: int | None = None
+) -> bool:
+    """Stamp the run's heartbeat; False when nothing was written.
+
+    With `only_if_try`, write only while the stored run is still running that try, so a runner
+    whose run has moved on cannot keep it looking alive."""
+    where = "id = ?"
+    values: list[object] = [to_text(now), run_id]
+    if only_if_try is not None:
+        where += " AND state = 'running' AND tries_used = ?"
+        values.append(only_if_try)
     with db.transaction(conn):
-        conn.execute("UPDATE runs SET beat_at = ? WHERE id = ?", (to_text(now), run_id))
+        done = conn.execute(f"UPDATE runs SET beat_at = ? WHERE {where}", values)
+    return done.rowcount == 1
 
 
 def stop_requested(conn: sqlite3.Connection, run_id: int) -> bool:

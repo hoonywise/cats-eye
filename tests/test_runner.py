@@ -264,3 +264,94 @@ def test_a_failed_final_write_is_rolled_back_whole_and_the_error_is_not_swallowe
     run = store.get_run(conn, run_id)
     conn.close()
     assert run is not None and run.state == "running"
+
+
+def stored(home: Path, run_id: int) -> Run:
+    conn = db.connect(home)
+    try:
+        run = store.get_run(conn, run_id)
+    finally:
+        conn.close()
+    assert run is not None
+    return run
+
+
+def test_a_runner_whose_run_was_called_interrupted_ends_its_command_and_steps_aside(home, tmp_path):
+    pidfile = tmp_path / "grandchild.pid"
+    run = ran(
+        home,
+        job("a", command=script("grandchild.py", pidfile)),
+        interrupt_after=1.0,
+        beat_every=0.1,
+    )
+    (one,) = tries_of(home, run.id)
+    assert run.state == "interrupted"  # the run row is as the scheduler left it
+    assert one.result == "interrupted" and one.exit_code is None and one.ended_at is not None
+    wait_until(pidfile.exists)
+    assert not is_alive(int(pidfile.read_text()))
+
+
+def test_a_runner_whose_run_was_started_again_ends_its_command_and_leaves_the_new_try(
+    home, tmp_path
+):
+    pidfile = tmp_path / "grandchild.pid"
+    run_id = save(home, job("a", command=script("grandchild.py", pidfile)))
+
+    def start_again(conn: sqlite3.Connection) -> None:
+        conn.execute("UPDATE runs SET tries_used = 2 WHERE id = ?", (run_id,))
+
+    thread = later(home, 1.0, start_again)
+    code = runner.run(home, run_id, SystemClock(), poll_every=0.05, beat_every=0.1)
+    thread.join()
+    run = stored(home, run_id)
+    (one,) = tries_of(home, run_id)
+    assert code == 0 and run.state == "running" and run.tries_used == 2
+    assert one.number == 1 and one.result == "interrupted" and one.exit_code is None
+    wait_until(pidfile.exists)
+    assert not is_alive(int(pidfile.read_text()))
+
+
+def test_a_busy_database_is_waited_out_when_the_result_is_written(home, monkeypatch):
+    run_id = save(home, job("a", command=script("exit_with.py", 0)))
+    real = store.end_try
+    refused = []
+
+    def busy_twice(*args, **kwargs):
+        if len(refused) < 2:
+            refused.append(True)
+            raise sqlite3.OperationalError("database is locked")
+        return real(*args, **kwargs)
+
+    waits: list[float] = []
+    monkeypatch.setattr(store, "end_try", busy_twice)
+    code = runner.run(home, run_id, SystemClock(), poll_every=0.05, sleep=waits.append)
+    run = stored(home, run_id)
+    (one,) = tries_of(home, run_id)
+    assert code == 0 and run.state == "succeeded" and one.result == "succeeded"
+    assert waits.count(runner.RETRY_EVERY_S) == 2
+
+
+def test_a_database_that_stays_busy_is_given_up_on_after_a_while(home, monkeypatch):
+    run_id = save(home, job("a", command=script("exit_with.py", 0)))
+
+    def busy(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "end_try", busy)
+    waits: list[float] = []
+    with pytest.raises(sqlite3.OperationalError):
+        runner.run(home, run_id, SystemClock(), poll_every=0.05, sleep=waits.append)
+    assert sum(w for w in waits if w == runner.RETRY_EVERY_S) >= runner.GIVE_UP_AFTER_S
+
+
+def test_an_unexpected_error_is_logged_with_its_traceback(home, monkeypatch):
+    run_id = save(home, job("a", command=script("sleep_then_exit.py", 5, 0)))
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("the database went away")
+
+    monkeypatch.setattr(store, "stop_requested", broken)
+    with pytest.raises(RuntimeError):
+        runner.run(home, run_id, SystemClock(), poll_every=0.05)
+    log = (home / "logs" / "runner.log").read_text()
+    assert "the database went away" in log and "Traceback" in log

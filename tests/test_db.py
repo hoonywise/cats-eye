@@ -1,3 +1,4 @@
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -123,3 +124,16 @@ def test_an_error_after_an_inner_block_rolls_back_both(home):
             raise RuntimeError("boom")
     assert conn.execute("SELECT count(*) FROM settings").fetchone()[0] == 0
     assert not conn.in_transaction
+
+
+def test_a_failed_commit_leaves_the_connection_usable(home):
+    conn, other = db.connect(home), db.connect(home)
+    with pytest.raises(sqlite3.IntegrityError), db.transaction(conn):
+        conn.execute("PRAGMA defer_foreign_keys = ON")  # the broken link is found at COMMIT
+        conn.execute(
+            "INSERT INTO tries (run_id, number, started_at, output) VALUES (99, 1, 'x', 'y')"
+        )
+    assert not conn.in_transaction
+    with db.transaction(conn):
+        conn.execute("INSERT INTO settings VALUES ('a', '1')")
+    assert other.execute("SELECT count(*) FROM settings").fetchone()[0] == 1

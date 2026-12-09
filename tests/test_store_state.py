@@ -436,3 +436,22 @@ def test_save_run_can_still_turn_a_flag_on(home):
     assert store.save_run(conn, a_run(id=rid, stop_requested=True, late_alerted=True))
     stored = store.get_run(conn, rid)
     assert stored is not None and stored.stop_requested and stored.late_alerted
+
+
+def beat_of(conn, rid):
+    run = store.get_run(conn, rid)
+    assert run is not None
+    return run.beat_at
+
+
+def test_a_beat_for_a_try_the_run_has_moved_on_from_writes_nothing(home):
+    conn = db.connect(home)
+    rid = save_one(conn, a_run(state=RunState.RUNNING, tries_used=2, beat_at=local(9, 0)))
+    assert store.beat_run(conn, rid, local(9, 1), only_if_try=1) is False  # the run is on try 2
+    assert beat_of(conn, rid) == local(9, 0)
+    assert store.beat_run(conn, rid, local(9, 2), only_if_try=2) is True
+    assert beat_of(conn, rid) == local(9, 2)
+    with db.transaction(conn):
+        conn.execute("UPDATE runs SET state = 'interrupted' WHERE id = ?", (rid,))
+    assert store.beat_run(conn, rid, local(9, 3), only_if_try=2) is False
+    assert beat_of(conn, rid) == local(9, 2)

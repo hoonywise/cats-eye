@@ -8,10 +8,14 @@ import time
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from cats_eye import db, logs, paths, proc, rules, store
 from cats_eye.clock import Clock
 from cats_eye.model import RunState
+
+RETRY_EVERY_S = 3.0
+GIVE_UP_AFTER_S = 300.0
 
 
 def run(
@@ -72,46 +76,61 @@ def _run(
         with open(output, "ab") as out:
             out.write(f"{problem}\n".encode())
         log.warning("run %s try %s could not start: %s", run_id, number, problem)
-        _finish(conn, run_id, number, try_id, clock, None, False, False, log)
+        _finish(conn, run_id, number, try_id, clock, sleep, log, Outcome(None, False, False))
         return 0
     try:
-        exit_code, timed_out, stopped = _watch(
-            conn, child, run_id, job.too_long_s, started, clock, poll_every, beat_every, sleep
-        )
-        _finish(conn, run_id, number, try_id, clock, exit_code, timed_out, stopped, log)
+        outcome = _watch(
+            conn, child, run_id, number, job.too_long_s, started, clock, poll_every, beat_every,
+            sleep,
+        )  # fmt: skip
+        if outcome is None:
+            child.kill_tree()  # two copies of one job must never run at once
+            _finish(conn, run_id, number, try_id, clock, sleep, log, None)
+        else:
+            _finish(conn, run_id, number, try_id, clock, sleep, log, outcome)
     except BaseException:
         child.kill_tree()  # no job may keep running once its run can no longer be recorded
+        log.exception("run %s try %s: unexpected error", run_id, number)
         raise
     return 0
+
+
+class Outcome(NamedTuple):
+    exit_code: int | None
+    timed_out: bool  # the runner ended it for being too long
+    stopped: bool  # the runner ended it because of a stop request
 
 
 def _watch(
     conn: sqlite3.Connection,
     child: proc.Child,
     run_id: int,
+    number: int,
     too_long_s: int | None,
     started: datetime,
     clock: Clock,
     poll_every: float,
     beat_every: float,
     sleep: Callable[[float], None],
-) -> tuple[int | None, bool, bool]:
-    """Wait for the command: (exit code, ended for being too long, ended by a stop request)."""
-    store.beat_run(conn, run_id, clock.now())
+) -> Outcome | None:
+    """Wait for the command. None when the run has moved on (a heartbeat was refused)."""
+    if not store.beat_run(conn, run_id, clock.now(), only_if_try=number):
+        return None
     last_beat = clock.now()
     while True:
         code = child.poll()
         if code is not None:
-            return code, False, False
+            return Outcome(code, False, False)
         if store.stop_requested(conn, run_id):
             child.kill_tree()
-            return child.poll(), False, True
+            return Outcome(child.poll(), False, True)
         now = clock.now()
         if too_long_s is not None and (now - started).total_seconds() >= too_long_s:
             child.kill_tree()
-            return child.poll(), True, False
+            return Outcome(child.poll(), True, False)
         if (now - last_beat).total_seconds() >= beat_every:
-            store.beat_run(conn, run_id, now)
+            if not store.beat_run(conn, run_id, now, only_if_try=number):
+                return None
             last_beat = now
         sleep(poll_every)
 
@@ -122,28 +141,50 @@ def _finish(
     number: int,
     try_id: int,
     clock: Clock,
-    exit_code: int | None,
-    timed_out: bool,
-    stopped: bool,
+    sleep: Callable[[float], None],
     log: logging.Logger,
+    outcome: Outcome | None,
 ) -> None:
     """Record the try, then the run as it is now (a stop request made meanwhile must be kept).
 
-    The run is written only while it is still running this try: if the scheduler judged it
-    interrupted, or it has been started again, the try is recorded and the run left as it is."""
+    With no outcome the run had moved on: the command was ended, the try is recorded as
+    interrupted and the run is left alone. Otherwise the run is written only while it is still
+    running this try: if the scheduler judged it interrupted, or it has been started again, the
+    try is recorded and the run left as it is. A busy database is waited out."""
     now = clock.now()
-    with db.transaction(conn):
-        fresh = store.get_run(conn, run_id)
-        assert fresh is not None  # runs are never deleted
-        job = store.get_job(conn, fresh.job_key)
-        assert job is not None  # a removed job keeps its row
-        ended = rules.finish_try(
-            fresh, job, now, exit_code=exit_code, timed_out=timed_out, stopped=stopped
-        )
-        result = RunState.FAILED if ended.state is RunState.RETRYING else ended.state
-        store.end_try(conn, try_id, now, exit_code, result.value)
-        written = store.save_run(conn, ended, only_if_try=number)
-    if written:
-        log.info("run %s try %s ended: %s", run_id, number, ended.state.value)
-    else:
-        log.info("run %s try %s ended (%s), but the run had moved on", run_id, number, result)
+
+    def write() -> str:
+        with db.transaction(conn):
+            if outcome is None:
+                store.end_try(conn, try_id, now, None, RunState.INTERRUPTED.value)
+                return "the run had moved on, so the try was ended as interrupted"
+            fresh = store.get_run(conn, run_id)
+            assert fresh is not None  # runs are never deleted
+            job = store.get_job(conn, fresh.job_key)
+            assert job is not None  # a removed job keeps its row
+            ended = rules.finish_try(
+                fresh,
+                job,
+                now,
+                exit_code=outcome.exit_code,
+                timed_out=outcome.timed_out,
+                stopped=outcome.stopped,
+            )
+            result = RunState.FAILED if ended.state is RunState.RETRYING else ended.state
+            store.end_try(conn, try_id, now, outcome.exit_code, result.value)
+            if store.save_run(conn, ended, only_if_try=number):
+                return f"ended: {ended.state.value}"
+            return f"ended ({result.value}), but the run had moved on"
+
+    waited = 0.0
+    while True:
+        try:
+            said = write()
+            break
+        except sqlite3.OperationalError as busy:
+            if waited >= GIVE_UP_AFTER_S:
+                raise
+            log.warning("run %s try %s: the database is busy (%s); waiting", run_id, number, busy)
+            sleep(RETRY_EVERY_S)
+            waited += RETRY_EVERY_S
+    log.info("run %s try %s %s", run_id, number, said)

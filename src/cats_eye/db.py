@@ -94,4 +94,9 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         if conn.in_transaction:  # the body may have ended it; its own error must come out
             conn.execute("ROLLBACK")
         raise
-    conn.execute("COMMIT")
+    try:
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:  # a failed commit leaves the transaction open: end it, or the
+            conn.execute("ROLLBACK")  # next block would join it and never commit
+        raise
