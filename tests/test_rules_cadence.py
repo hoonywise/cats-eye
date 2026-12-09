@@ -3,8 +3,15 @@
 Each random scenario is played twice: once ticking only at the moments `rules.next_time` gives,
 and once with an extra tick every 13 minutes as well (except while cats-eye is down). Both plays
 must end in the same state, with the same effects and the same answers to requests. Every tick of
-both plays is also checked: no job has two runs for one slot, and `scheduled_through` never moves
-back.
+both plays is also checked: no job has two runs for one slot, `scheduled_through` never moves
+back, a job that is off gets no run by itself and starts none, and the owner's skip is used only
+by a run due before the skip expires.
+
+While cats-eye is down, the runners carry on: a try that ends then is recorded at its own moment
+and seen when cats-eye is back, in the same tick as whatever came due meanwhile. Some downtimes
+are placed so that a Run now ends just before one of its job's times and cats-eye is back just
+after it, or ends just after midnight. Both plays see those ticks alike, so the per-tick checks
+are what catch a mistake there.
 """
 
 import random
@@ -12,7 +19,8 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from cats_eye.model import At, Check, Effect, Job, RunState, StartTry, State
+from cats_eye import rules, times
+from cats_eye.model import After, At, Check, Effect, Every, Job, Run, RunState, StartTry, State
 from tests.builders import LA, TUE, World, after, at, every, job, local
 
 SEED = 20261208
@@ -45,7 +53,7 @@ class Played(World):
     A try's length and ending come from its own seeded random, so both plays of a scenario give
     the same try the same plan, whatever order things happen in. Every moment in a scenario is a
     whole minute, and while a run runs both plays tick every minute (its heartbeat), so a try
-    ends at the same moment in both.
+    ends at the same moment in both. While cats-eye is down, its runner records that moment.
     """
 
     def __init__(self, *jobs: Job, start: datetime, seed: str) -> None:
@@ -55,39 +63,85 @@ class Played(World):
         self.ending = False
 
     def _tick(self, when: datetime) -> None:
-        through, made = self.state.scheduled_through, len(self.effects)
+        before, made = self.state, len(self.effects)
         super()._tick(when)
-        assert self.state.scheduled_through >= through, "scheduled_through moved back"
+        assert self.state.scheduled_through >= before.scheduled_through, (
+            "scheduled_through moved back"
+        )
         slots = [(r.job_key, r.slot) for r in self.state.runs if r.slot is not None]
         assert len(slots) == len(set(slots)), "a job has two runs for one slot"
-        self.began.update((e.run_id, when) for e in self.effects[made:] if isinstance(e, StartTry))
+        started = [e.run_id for e in self.effects[made:] if isinstance(e, StartTry)]
+        self._check_off_jobs(before, started)
+        self._check_skips_used(before)
+        self.began.update((run_id, when) for run_id in started)
         if not self.ending:  # finish() ticks too
             self.ending = True
             while (ends := self._a_try_that_ends()) is not None:
                 self.finish(ends[0], **ends[1])
             self.ending = False
 
+    def down_until(self, when: datetime) -> None:
+        """cats-eye is down, but each live runner whose try ends before `when` records that end
+        at its own moment."""
+        for run in self.state.runs:
+            if run.state is RunState.RUNNING and run.id not in self._dead:
+                ends_at, ending = self._ending(run)
+                if ends_at <= when:
+                    job = self._known_jobs[run.job_key]
+                    self._put(rules.finish_try(run, job, ends_at, **ending))
+        super().down_until(when)
+
+    def _check_off_jobs(self, before: State, started: list[int]) -> None:
+        """A job that is off (or removed) gets no run by itself and starts none: only a Run now
+        does. A run that was going when its job was turned off may still try again."""
+        known = {r.id for r in before.runs}
+        for run in self.state.runs:
+            job = self.state.jobs.get(run.job_key)
+            if run.origin == "manual" or (job is not None and job.on):
+                continue
+            assert run.id in known, f'"{run.job_key}" is off and got a run by itself'
+            assert run.id not in started or run.tries_used > 1, (
+                f'"{run.job_key}" is off and started a run by itself'
+            )
+
+    def _check_skips_used(self, before: State) -> None:
+        """A run skipped by the owner had a skip for it that had not expired at its due time."""
+        known = {r.id for r in before.runs}
+        skips = [c for c in before.changes if c.kind == "skip" and not c.used]
+        for run in self.state.runs:
+            if run.id in known or run.reason != rules.SKIPPED_BY_OWNER:
+                continue
+            assert any(
+                c.job_key == run.job_key and c.slot == run.slot and c.expires_at > run.due_at
+                for c in skips
+            ), f'"{run.job_key}" used a skip that had expired'
+
     def _a_try_that_ends(self) -> tuple[str, dict[str, Any]] | None:
         for run in self.state.runs:
             if run.state is not RunState.RUNNING or run.id in self._dead:
                 continue
-            if run.stop_requested:
-                return run.job_key, {"exit_code": None, "stopped": True}
-            plan = random.Random(f"{self.seed}/{run.id}/{run.tries_used}")
-            minutes = plan.choice((1, 1, 2, 3, 5, 8, 20))
-            ending = plan.choice(
-                (
-                    {"exit_code": 0},
-                    {"exit_code": 0},
-                    {"exit_code": 1},
-                    {"exit_code": 75},
-                    {"exit_code": None},
-                    {"exit_code": None, "timed_out": True},
-                )
-            )
-            if self.now - self.began[run.id] >= timedelta(minutes=minutes):
+            ends_at, ending = self._ending(run)
+            if ends_at <= self.now:
                 return run.job_key, ending
         return None
+
+    def _ending(self, run: Run) -> tuple[datetime, dict[str, Any]]:
+        """When the run's current try ends, and how: at once when the owner asked to stop it."""
+        if run.stop_requested:
+            return self.now, {"exit_code": None, "stopped": True}
+        plan = random.Random(f"{self.seed}/{run.id}/{run.tries_used}")
+        minutes = plan.choice((1, 1, 2, 3, 5, 8, 20))
+        ending = plan.choice(
+            (
+                {"exit_code": 0},
+                {"exit_code": 0},
+                {"exit_code": 1},
+                {"exit_code": 75},
+                {"exit_code": None},
+                {"exit_code": None, "timed_out": True},
+            )
+        )
+        return self.began[run.id] + timedelta(minutes=minutes), ending
 
 
 def _hhmm(minutes: int) -> str:
@@ -160,7 +214,41 @@ def _events(rng: random.Random, jobs: list[Job], start: datetime) -> list[Event]
         if kind == "reload":
             args["shares"] = rng.choice(((), ("token",), ("token", "printer")))
         events.append((moment, kind, key, args))
+    events += _downtimes_that_matter(rng, jobs, start)
     return sorted(events, key=lambda e: e[0])
+
+
+def _downtimes_that_matter(rng: random.Random, jobs: list[Job], start: datetime) -> list[Event]:
+    """A Run now, with the jobs after it, then cats-eye down at once while it runs.
+
+    Either it ends before one of its job's own times (a try is at most 20 minutes), and cats-eye
+    is back just after that time: a watcher that succeeds must not run again, so a watcher is
+    picked when there is one. Or it may end just after midnight, where the owner's skip of the job
+    after it, made the day before, has expired.
+    """
+    events: list[Event] = []
+    timed = [j for j in jobs if isinstance(j.start, At | Every)]
+    watchers = [j for j in timed if isinstance(j.start, Every) and j.start.until_success]
+    end = start + timedelta(hours=26)
+    for _ in range(rng.choice((0, 1, 2)) if timed else 0):
+        j = rng.choice(watchers or timed)
+        found = times.slots(j, start + timedelta(minutes=30), end, LA)
+        if found:
+            due, before, back = rng.choice(found), rng.randrange(21, 40), rng.randrange(0, 4)
+            moment = due - timedelta(minutes=before)
+            events.append((moment, "run_now", j.key, {"with_followers": True}))
+            events.append((moment, "down", j.key, {"minutes": before + back}))
+    if timed and rng.random() < 0.6:
+        midnight = local(0, day=start.astimezone(LA).date() + timedelta(days=1))
+        before, back = rng.randrange(1, 6), rng.randrange(1, 30)
+        moment = midnight - timedelta(minutes=before)
+        rules_of_d = [j.start for j in jobs if isinstance(j.start, After)]
+        key = rules_of_d[0].job if rules_of_d else rng.choice(timed).key
+        if rules_of_d:
+            events.append((moment - timedelta(minutes=rng.randrange(1, 60)), "skip", "d", {}))
+        events.append((moment, "run_now", key, {"with_followers": True}))
+        events.append((moment, "down", key, {"minutes": before + back}))
+    return events
 
 
 def _do(w: Played, kind: str, key: str, args: dict[str, Any]) -> str | None:

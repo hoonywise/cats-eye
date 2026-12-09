@@ -148,7 +148,7 @@ def _stops(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]
 
 def _end_removed(state: State, now: datetime) -> State:
     """A run of a removed job never waits. Trying again, it is failed: a try failed and no other
-    will come. Waiting for its check or its turn, it is skipped. Phase 4 then marks it handled,
+    will come. Waiting for its check or its turn, it is skipped. Phase 3 then marks it handled,
     with no alert and no followers. This also catches a removed job's run whose try fails with
     tries left after the reload."""
     ended = {
@@ -198,7 +198,136 @@ def _interrupted(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
     return _with(state, changed), effects
 
 
-# ---------------------------------------------------------------- phase 3: due runs
+# ---------------------------------------------------------------- phase 3: the jobs after it
+
+
+def _after_ended(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]]:
+    """Each ended run not yet handled, in the order the runs were made.
+
+    A run whose job was removed gets nothing more. Otherwise: the failure alert; then, unless the
+    run is a Run now without the jobs after it or ended "not yet", a run for each job that is on
+    and starts after it (spec 6.9), and the watcher's switch-off. A run made here is handled in
+    the next pass, so a skip travels down the chain within one tick.
+
+    This phase comes before due runs, so a watcher is off, and its waiting runs skipped as `off`
+    skips them, before its next time can make a run in the same tick.
+    """
+    todo = _unhandled(state.runs)
+    if not todo:
+        return state, []
+    runs = {r.id: r for r in state.runs}
+    ids = itertools.count(_next_id(state.runs), -1)
+    used: set[int] = set()
+    switched_off: list[str] = []
+    effects: list[Effect] = []
+    for run in todo:
+        runs[run.id] = replace(run, followers_done=True)
+        job = state.jobs.get(run.job_key)
+        if job is None:
+            continue
+        if run.state in _FAILED:
+            count = _not_run(state.jobs, run, run.state)
+            effects += _alert("failed", run, job, count=count)
+        if not run.with_followers or run.state is RunState.NOT_YET:
+            continue
+        if (
+            run.state is RunState.SUCCEEDED
+            and isinstance(job.start, Every)
+            and job.start.until_success
+        ):
+            switched_off.append(job.key)  # a watcher whose wait is over (spec 6.5)
+        due_at = run.ended_at or now
+        for follower, rule in _followers(state.jobs, job.key):
+            busy = _busy(runs.values(), follower.key)
+            if _starts(run.state, rule):
+                # The owner's skip covers a start due on the day it was made: it expires then.
+                skips = _unused(state.changes, follower.key, "skip")
+                skip = [
+                    c.id
+                    for c in skips
+                    if c.slot is None and c.expires_at > due_at and c.id not in used
+                ][:1]
+                fields, skip_used = _following(follower, due_at, now, busy, bool(skip))
+                if skip_used:
+                    used.update(skip)
+            else:
+                # A job still busy passes nothing on: the jobs after it follow its earlier run.
+                reason = f"{job.name} {_HOW_IT_ENDED[run.state]}"
+                fields = _ended(RunState.SKIPPED, reason, now, followers_done=busy)
+            made = Run(
+                next(ids),
+                follower.key,
+                "after",
+                due_at,
+                created_at=now,
+                parent_run_id=run.id,
+                **fields,
+            )
+            runs[made.id] = made
+    changes = tuple(replace(c, used=True) if c.id in used else c for c in state.changes)
+    state = replace(state, runs=tuple(runs.values()), changes=changes)
+    for key in switched_off:
+        state = _turn_off(state, key, now)
+    return state, effects
+
+
+def _following(
+    job: Job, due_at: datetime, now: datetime, busy: bool, skip_waiting: bool
+) -> tuple[dict[str, Any], bool]:
+    """The fields of a new run of a job that starts after another, and whether it used the
+    owner's skip. In this order, as for the run the catch-up rule considers: dropped while its
+    earlier run is still going, reaching no one; missed once its catch-up time has passed;
+    skipped by the owner; else it waits for its check or its turn. A start that is dropped or
+    missed leaves the skip for the job's next real start."""
+    if busy:
+        return _ended(RunState.SKIPPED, STILL_BUSY, now, followers_done=True), False
+    if now - due_at > timedelta(seconds=job.if_missed_s):
+        return _ended(RunState.MISSED, NOT_RUNNING, now), False
+    if skip_waiting:
+        return _ended(RunState.SKIPPED, SKIPPED_BY_OWNER, now), True
+    return _waiting(job, now), False
+
+
+def not_run_after(jobs: Mapping[str, Job], job_key: str, ended_as: RunState) -> int:
+    """How many jobs down the chain will be skipped when a run of this job ends that way.
+
+    Each job that is on and is skipped by spec 6.9 counts, with those after it by the "skipped"
+    row. A job that starts ends the count on its branch: how its own run ends is not known yet.
+    """
+    return sum(
+        1 + not_run_after(jobs, follower.key, RunState.SKIPPED)
+        for follower, rule in _followers(jobs, job_key)
+        if _starts(ended_as, rule) is False
+    )
+
+
+def _followers(jobs: Mapping[str, Job], job_key: str) -> list[tuple[Job, After]]:
+    """The jobs that are on and start after that job, by key, each with its rule."""
+    found: list[tuple[Job, After]] = []
+    for key in sorted(jobs):
+        job = jobs[key]
+        if job.on and isinstance(job.start, After) and job.start.job == job_key:
+            found.append((job, job.start))
+    return found
+
+
+def _not_run(jobs: Mapping[str, Job], run: Run, ended_as: RunState) -> int:
+    """The count for an alert about a run that ended that way; 0 for a Run now that does not reach
+    the jobs after it."""
+    return not_run_after(jobs, run.job_key, ended_as) if run.with_followers else 0
+
+
+def _starts(ended_as: RunState, rule: After) -> bool | None:
+    """Spec 6.9: whether a job set to start after the run's job starts (True), is skipped (False)
+    or keeps waiting (None), for the way that run ended."""
+    if ended_as is RunState.NOT_YET:
+        return None
+    if ended_as is RunState.SUCCEEDED:
+        return True
+    return rule.either_way and ended_as not in _ENDS_EVERY_CHAIN
+
+
+# ---------------------------------------------------------------- phase 4: due runs
 
 
 def _due_runs(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]]:
@@ -224,7 +353,7 @@ def _due_for(
     moves = {c.slot: c for c in _unused(state.changes, job.key, "move")}
     # While the job still has a run going, every start is dropped, so none uses up a skip: the
     # skip stays on its slot and expires.
-    busy = any(r.job_key == job.key and r.state in ACTIVE for r in state.runs)
+    busy = _busy(state.runs, job.key)
     skips = {} if busy else {c.slot: c for c in _unused(state.changes, job.key, "skip")}
 
     # (slot, due_at, the move that set due_at)
@@ -288,121 +417,6 @@ def _waiting(job: Job, now: datetime) -> dict[str, Any]:
     return {"state": RunState.WAITING_CHECK, "check_next_at": now, "check_deadline": deadline}
 
 
-# ---------------------------------------------------------------- phase 4: the jobs after it
-
-
-def _after_ended(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]]:
-    """Each ended run not yet handled, in the order the runs were made.
-
-    A run whose job was removed gets nothing more. Otherwise: the failure alert; then, unless the
-    run is a Run now without the jobs after it or ended "not yet", the watcher's switch-off and a
-    run for each job that is on and starts after it (spec 6.9). A run made here is handled in the
-    next pass, so a skip travels down the chain within one tick.
-    """
-    todo = [r for r in state.runs if r.state not in ACTIVE and not r.followers_done]
-    if not todo:
-        return state, []
-    jobs = dict(state.jobs)
-    runs = {r.id: r for r in state.runs}
-    ids = itertools.count(_next_id(state.runs), -1)
-    used: set[int] = set()
-    effects: list[Effect] = []
-    for run in todo:
-        runs[run.id] = replace(run, followers_done=True)
-        job = jobs.get(run.job_key)
-        if job is None:
-            continue
-        if run.state in _FAILED:
-            count = _not_run(jobs, run, run.state)
-            effects += _alert("failed", run, job, count=count)
-        if not run.with_followers or run.state is RunState.NOT_YET:
-            continue
-        if (
-            run.state is RunState.SUCCEEDED
-            and isinstance(job.start, Every)
-            and job.start.until_success
-        ):
-            jobs[job.key] = replace(job, on=False)  # a watcher whose wait is over (spec 6.5)
-        due_at = run.ended_at or now
-        for follower, rule in _followers(jobs, job.key):
-            if _starts(run.state, rule):
-                skips = _unused(state.changes, follower.key, "skip")
-                skip = [c.id for c in skips if c.slot is None and c.id not in used][:1]
-                fields, skip_used = _following(follower, due_at, now, runs.values(), bool(skip))
-                if skip_used:
-                    used.update(skip)
-            else:
-                fields = _ended(RunState.SKIPPED, f"{job.name} {_HOW_IT_ENDED[run.state]}", now)
-            made = Run(
-                next(ids),
-                follower.key,
-                "after",
-                due_at,
-                created_at=now,
-                parent_run_id=run.id,
-                **fields,
-            )
-            runs[made.id] = made
-    changes = tuple(replace(c, used=True) if c.id in used else c for c in state.changes)
-    return replace(state, jobs=jobs, runs=tuple(runs.values()), changes=changes), effects
-
-
-def _following(
-    job: Job, due_at: datetime, now: datetime, runs: Iterable[Run], skip_waiting: bool
-) -> tuple[dict[str, Any], bool]:
-    """The fields of a new run of a job that starts after another, and whether it used the
-    owner's skip. In this order, as for the run the catch-up rule considers: dropped while its
-    earlier run is still going, reaching no one; missed once its catch-up time has passed;
-    skipped by the owner; else it waits for its check or its turn. A start that is dropped or
-    missed leaves the skip for the job's next real start."""
-    if any(r.job_key == job.key and r.state in ACTIVE for r in runs):
-        return _ended(RunState.SKIPPED, STILL_BUSY, now, followers_done=True), False
-    if now - due_at > timedelta(seconds=job.if_missed_s):
-        return _ended(RunState.MISSED, NOT_RUNNING, now), False
-    if skip_waiting:
-        return _ended(RunState.SKIPPED, SKIPPED_BY_OWNER, now), True
-    return _waiting(job, now), False
-
-
-def not_run_after(jobs: Mapping[str, Job], job_key: str, ended_as: RunState) -> int:
-    """How many jobs down the chain will be skipped when a run of this job ends that way.
-
-    Each job that is on and is skipped by spec 6.9 counts, with those after it by the "skipped"
-    row. A job that starts ends the count on its branch: how its own run ends is not known yet.
-    """
-    return sum(
-        1 + not_run_after(jobs, follower.key, RunState.SKIPPED)
-        for follower, rule in _followers(jobs, job_key)
-        if _starts(ended_as, rule) is False
-    )
-
-
-def _followers(jobs: Mapping[str, Job], job_key: str) -> list[tuple[Job, After]]:
-    """The jobs that are on and start after that job, by key, each with its rule."""
-    found: list[tuple[Job, After]] = []
-    for key in sorted(jobs):
-        job = jobs[key]
-        if job.on and isinstance(job.start, After) and job.start.job == job_key:
-            found.append((job, job.start))
-    return found
-
-
-def _not_run(jobs: Mapping[str, Job], run: Run, ended_as: RunState) -> int:
-    """The count for an alert about a run that ended that way; 0 for a Run now that does not reach
-    the jobs after it."""
-    return not_run_after(jobs, run.job_key, ended_as) if run.with_followers else 0
-
-
-def _starts(ended_as: RunState, rule: After) -> bool | None:
-    """Spec 6.9: whether a job set to start after the run's job starts (True), is skipped (False)
-    or keeps waiting (None), for the way that run ended."""
-    if ended_as is RunState.NOT_YET:
-        return None
-    if ended_as is RunState.SUCCEEDED:
-        return True
-    return rule.either_way and ended_as not in _ENDS_EVERY_CHAIN
-
-
 # ---------------------------------------------------------------- phase 5: checks
 
 
@@ -455,7 +469,13 @@ def _turns(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]
 
     In use is what running runs hold: what their job shared when the try started. A reload that
     changes or removes the job cannot let another job take the thing early.
+
+    No turn is given while an ended run waits to be handled (phases 4 and 5 can end runs after
+    phase 3). The next pass handles it first, so every run the tick makes for the jobs after it
+    is here in time, and spec 6.3 holds within a tick: by due time, ties by job name.
     """
+    if _unhandled(state.runs):
+        return state, []
     in_use = {thing for run in state.runs if run.state is RunState.RUNNING for thing in run.holds}
     claimed: set[str] = set()
     started: dict[int, Run] = {}
@@ -488,7 +508,13 @@ def _start(run: Run, job: Job, now: datetime) -> Run:
 
 
 def _late_starts(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]]:
-    """One alert per run still not started when its late-start time passes. It keeps waiting."""
+    """One alert per run still not started when its late-start time passes. It keeps waiting.
+
+    Like turns, it waits while an ended run waits to be handled: a run that takes its turn later
+    in the tick has started, so it is not late.
+    """
+    if _unhandled(state.runs):
+        return state, []
     changed: dict[int, Run] = {}
     effects: list[Effect] = []
     for run, job in _runs_with_jobs(state):
@@ -516,8 +542,8 @@ def _may_be_late(run: Run) -> bool:
 _PHASES: tuple[Phase, ...] = (
     _stops,
     _interrupted,
-    _due_runs,
     _after_ended,
+    _due_runs,
     _checks,
     _retries,
     _turns,
@@ -694,7 +720,7 @@ def _run_now(
     with_followers = req.args.get("with_followers", False)
     if not isinstance(with_followers, bool):
         return state, "with_followers must be true or false"
-    if any(r.job_key == job.key and r.state in ACTIVE for r in state.runs):
+    if _busy(state.runs, job.key):
         return state, "it is already running or waiting"
     run = Run(
         _next_id(state.runs),
@@ -723,14 +749,11 @@ def _on(
 def _off(
     state: State, req: Request, now: datetime, tz: tzinfo, live: bool
 ) -> tuple[State, str | None]:
-    """The job is off, and its waiting runs are skipped. A running run goes on to its end."""
+    """The job is off, its waiting runs are skipped and a running run goes on (`_turn_off`)."""
     job = state.jobs.get(req.job_key or "")
     if job is None:
         return state, _no_such_job(req)
-    if not job.on:
-        return state, None
-    state = replace(state, jobs={**state.jobs, job.key: replace(job, on=False)})
-    return _skip_waiting(state, {job.key}, TURNED_OFF, now), None
+    return _turn_off(state, job.key, now), None
 
 
 def _load_jobs(
@@ -738,10 +761,12 @@ def _load_jobs(
 ) -> tuple[State, str | None]:
     """The jobs file replaces every job, or a mistake in it refuses the request.
 
-    A job's times count from now when it is new, its start rule changed or the file turns it on.
+    A job is on or off as the file says; a job already there whose entry does not say stays as it
+    was, so a reload does not turn back on a job the owner or a watcher's success turned off. A
+    job's times count from now when it is new, its start rule changed or it goes from off to on.
     Unused changes made for a rule that is gone are dropped. The waiting runs of a removed job
-    end as phase 1 ends them; those of a job the file turns off are skipped as `off` skips them.
-    Running runs go on to their end.
+    end as phase 1 ends them; those of a job that goes from on to off are skipped as `off` skips
+    them. Running runs go on to their end.
     """
     file = req.args.get("file")
     if not isinstance(file, Mapping):
@@ -750,9 +775,12 @@ def _load_jobs(
         loaded = jobsfile.from_dict(file)
     except jobsfile.Problems as error:
         return state, "; ".join(error.problems)
+    entries: Mapping[str, Mapping[str, Any]] = file.get("jobs", {})  # from_dict checked them
     jobs: dict[str, Job] = {}
     for key, new in loaded.jobs.items():
         old = state.jobs.get(key)
+        if old is not None and "on" not in entries[key]:
+            new = replace(new, on=old.on)
         if old is None or old.start != new.start or (new.on and not old.on):
             jobs[key] = replace(new, on_since=now)
         else:
@@ -785,6 +813,17 @@ _REQUESTS: dict[str, Handler] = {
 }
 
 
+def _turn_off(state: State, key: str, now: datetime) -> State:
+    """The job is off, and its waiting runs are skipped (`_skip_waiting`). A running run goes on
+    to its end. A job already off is left as it is. The `off` request and a watcher's success
+    both turn a job off this way."""
+    job = state.jobs[key]
+    if not job.on:
+        return state
+    state = replace(state, jobs={**state.jobs, key: replace(job, on=False)})
+    return _skip_waiting(state, {key}, TURNED_OFF, now)
+
+
 def _skip_waiting(state: State, keys: set[str], reason: str, now: datetime) -> State:
     """The runs of those jobs that wait for a check, a turn or a retry are skipped. They reach no
     one: a job that follows a job that is off does not start by itself (spec 6.9)."""
@@ -804,6 +843,17 @@ def _next_id(items: Iterable[Run] | Iterable[Change]) -> int:
     return min(min((item.id for item in items), default=0), 0) - 1
 
 
+def _unhandled(runs: Iterable[Run]) -> list[Run]:
+    """The ended runs whose jobs after them phase 3 has not handled yet."""
+    return [r for r in runs if r.state not in ACTIVE and not r.followers_done]
+
+
+def _busy(runs: Iterable[Run], job_key: str) -> bool:
+    """Whether the job still has a run waiting, running or trying again. One run at a time (spec
+    6.2): while it has, a new start is dropped and Run now is refused."""
+    return any(r.job_key == job_key and r.state in ACTIVE for r in runs)
+
+
 def _counts(job: Job, moment: datetime) -> bool:
     """A time counts only when it is later than the moment the job was turned on."""
     return job.on_since is None or moment > job.on_since
@@ -813,7 +863,7 @@ def _runs_with_jobs(state: State) -> Iterator[tuple[Run, Job]]:
     """Each run whose job still exists, with its job. A removed job's run never waits (phase 1
     ends it), so what the other phases leave out is a running or an ended run: it sends no
     alerts, while its vanished runner (phase 2), what it holds (phase 7) and being marked handled
-    (phase 4) still apply to it."""
+    (phase 3) still apply to it."""
     for run in state.runs:
         job = state.jobs.get(run.job_key)
         if job is not None:

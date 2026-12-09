@@ -6,7 +6,7 @@ import pytest
 
 from cats_eye import jobsfile, rules
 from cats_eye.model import Alert, Check, JobsFile, Request, RunState
-from tests.builders import LA, WED, World, after, at, every, job, local
+from tests.builders import LA, TUE, WED, World, after, at, every, job, local
 
 READY = Check("ready")  # every 5 minutes, for 45 minutes, then run anyway
 
@@ -373,6 +373,55 @@ def test_run_now_with_the_jobs_after_it_switches_a_watcher_off():
     assert w.state.jobs["download"].on is False and w.run("load").state == "running"
 
 
+@pytest.mark.parametrize("seen", ["when_it_ends", "with_its_next_time"])
+def test_a_watcher_that_succeeds_just_before_its_next_time_runs_no_more(seen):  # spec 6.5
+    w = World(
+        job("download", start=every("6h", until_success=True)),
+        job("load", start=after("download")),
+        start=local(5),
+    )
+    w.to(local(6))
+    if seen == "when_it_ends":
+        w.to(local(11, 58))
+        w.finish("download")
+        w.to(local(12, 1))
+    else:  # its runner records the end at 11:58; cats-eye is down until after the 12:00 time
+        done = rules.finish_try(
+            w.run("download"), w.state.jobs["download"], local(11, 58), exit_code=0
+        )
+        w._put(done)
+        w.down_until(local(12, 1))
+    assert w.state.jobs["download"].on is False
+    assert [r.due_at for r in w.runs("download")] == [local(6)]  # no 12:00 run at all
+    assert [(r.state, r.parent_run_id) for r in w.runs("load")] == [
+        ("running", w.run("download").id)
+    ]
+    w.finish("load")
+    w.to(local(18, 1))
+    assert len(w.runs("download")) == 1 and len(w.runs("load")) == 1
+
+
+def test_a_watcher_that_switches_itself_off_skips_its_waiting_run_as_off_does():
+    w = World(
+        job("download", start=every("6h", until_success=True)),
+        job("load", start=after("download")),
+        start=local(5),
+    )
+    w.to(local(6, 30))
+    done = rules.finish_try(w.run("download"), w.state.jobs["download"], w.now, exit_code=0)
+    w._put(done)  # its runner records the success, and a Run now comes before the next tick
+    assert w.request("run_now", "download", with_followers=False) is None
+    manual = w.run("download")
+    assert (manual.origin, manual.state, manual.reason, manual.followers_done) == (
+        "manual",
+        "skipped",
+        "the job was turned off",
+        True,
+    )
+    assert w.state.jobs["download"].on is False
+    assert [r.parent_run_id for r in w.runs("load")] == [done.id]
+
+
 def test_a_skip_is_used_only_by_a_run_that_would_start():
     w = World(job("a", start=every("1h")), job("b", start=after("a")), start=local(7, 59))
     assert w.request("skip", "b") is None
@@ -445,6 +494,34 @@ def test_a_missed_start_does_not_use_up_the_skip():
     assert [c.used for c in w.state.changes] == [False]
 
 
+@pytest.mark.parametrize(
+    "ended, seen, skipped",
+    [
+        (local(0, 10, day=WED), "when_it_ends", False),
+        (local(0, 10, day=WED), "after_downtime", False),  # Tuesday's skip has expired by then
+        (local(0, 0, day=WED), "after_downtime", False),  # due as Wednesday begins
+        (local(23, 45, day=TUE), "after_downtime", True),  # due on Tuesday, seen on Wednesday
+    ],
+)
+def test_the_skip_of_a_job_that_starts_after_another_covers_starts_due_that_day(
+    ended, seen, skipped
+):
+    w = World(job("a", start=at("23:00")), job("b", start=after("a")), start=local(22))
+    assert w.request("skip", "b") is None  # it lasts until Tuesday ends
+    w.to(local(23))
+    if seen == "when_it_ends":
+        w.to(ended)
+        w.finish("a")
+    else:  # its runner records the end; cats-eye is down until 00:30 Wednesday
+        w._put(rules.finish_try(w.run("a"), w.state.jobs["a"], ended, exit_code=0))
+        w.down_until(local(0, 30, day=WED))
+    r = w.run("b")
+    assert r.due_at == ended
+    assert (r.state, r.reason) == (
+        ("skipped", "skipped by the owner") if skipped else ("running", None)
+    )
+
+
 def test_a_following_job_that_is_still_busy_passes_nothing_on():
     w = World(
         job("a", start=every("1h")),
@@ -457,6 +534,118 @@ def test_a_following_job_that_is_still_busy_passes_nothing_on():
     w.to(local(9))
     w.finish("a")
     assert w.run("slow").reason == "its earlier run had not finished" and w.runs("last") == []
+
+
+@pytest.mark.parametrize(
+    "f_ends, easy, strict",
+    [
+        ("succeeded", "starts", "starts"),
+        ("failed", "starts", "F failed"),
+        ("stopped", "F was stopped", "F was stopped"),
+    ],
+)
+def test_a_job_still_busy_and_skipped_by_the_run_before_passes_nothing_on(f_ends, easy, strict):
+    w = World(
+        job("a", start=every("1h")),
+        job("f", start=after("a")),
+        job("easy", start=after("f", either_way=True)),
+        job("strict", start=after("f")),
+        start=local(7, 59),
+    )
+    w.to(local(8))
+    w.finish("a")  # f runs from 8:00
+    w.to(local(9))
+    w.finish("a", exit_code=1)  # f is skipped by the "skipped" row while its 8:00 run goes on
+    assert [(r.state, r.reason, r.followers_done) for r in w.runs("f")] == [
+        ("running", None, False),
+        ("skipped", "A failed", True),
+    ]
+    assert w.runs("easy") == [] and w.runs("strict") == []
+    w.finish("f", **ENDINGS[f_ends])  # the jobs after f follow its 8:00 run, by spec 6.9
+    eight = w.runs("f")[0]
+    for key, expected in (("easy", easy), ("strict", strict)):
+        (r,) = w.runs(key)
+        assert (r.parent_run_id, r.due_at) == (eight.id, eight.ended_at)
+        assert (r.state, r.reason) == (
+            ("running", None) if expected == "starts" else ("skipped", expected)
+        )
+
+
+def test_a_run_made_earlier_in_the_same_pass_counts_as_still_busy():
+    w = World(
+        job("a", start=at("08:00")),
+        job("b", start=after("a")),
+        job("c", start=after("b", either_way=True)),
+        start=local(7),
+    )
+    w.to(local(8, 30))
+    # a's runner records its success. Before the next tick a Run now of a is accepted (a has no
+    # run going) and then stopped, so that tick handles both of a's ended runs in one pass.
+    w._put(rules.finish_try(w.run("a"), w.state.jobs["a"], w.now, exit_code=0))
+    for req in (Request("run_now", "a", {"with_followers": True}), Request("stop", "a")):
+        w.state, refused = rules.request(w.state, req, w.now, LA, live=True)
+        assert refused is None
+    w.to(w.now)
+    assert [(r.state, r.reason, r.followers_done) for r in w.runs("b")] == [
+        ("running", None, False),  # after a's 8:00 run
+        ("skipped", "A was stopped", True),  # b has a run going already, so it passes nothing on
+    ]
+    assert w.runs("c") == []
+
+
+# ---------------------------------------------------------------- turns within one tick
+
+
+def test_a_run_for_the_job_after_a_skipped_run_takes_its_turn_by_name():  # spec 6.3
+    w = World(
+        job("x", start=at("08:00")),
+        job("y", start=after("x", either_way=True), shares=("t",)),
+        job("z", start=at("08:00"), shares=("t",)),
+        start=local(7),
+    )
+    assert w.request("skip", "x") is None
+    w.to(local(8))  # y and z are both due at 8:00, and y comes first by name
+    assert w.states() == {"x": "skipped", "y": "running", "z": "waiting_turn"}
+
+
+def test_a_run_for_the_job_after_a_check_that_ran_out_takes_its_turn_by_name():  # spec 6.3
+    w = World(
+        job("x", start=at("08:00"), waits_for=Check("ready", then="skip")),
+        job("y", start=after("x", either_way=True), shares=("t",)),
+        job("z", start=at("08:45"), shares=("t",)),
+        start=local(7),
+    )
+    w.to(local(8, 45))  # x's check runs out as z comes due: y and z are both due at 8:45
+    assert w.states() == {"x": "skipped", "y": "running", "z": "waiting_turn"}
+
+
+def test_a_run_two_jobs_down_the_chain_takes_its_turn_by_name():  # spec 6.3
+    w = World(
+        job("x", start=at("08:00")),
+        job("y", start=after("x")),
+        job("w", start=after("y", either_way=True), shares=("t",)),
+        job("z", start=at("08:00"), shares=("t",)),
+        start=local(7),
+    )
+    assert w.request("skip", "x") is None
+    w.to(local(8))  # y is skipped because x was; w and z are both due at 8:00
+    assert (w.run("y").reason, w.run("w").due_at) == ("X was skipped", local(8))
+    assert w.states() == {"x": "skipped", "y": "skipped", "w": "running", "z": "waiting_turn"}
+
+
+def test_a_run_that_starts_in_the_tick_its_late_start_comes_is_not_late():
+    w = World(
+        job("holder", start=at("07:00"), shares=("t",)),
+        job("r", start=at("07:00"), shares=("t",)),  # it waits its turn; late from 8:00
+        job("x", start=at("08:00")),
+        start=local(6, 59),
+    )
+    assert w.request("skip", "x") is None  # so the 8:00 tick also has an ended run to handle
+    w.to(local(7, 59))
+    holder = w.run("holder")
+    w._put(rules.finish_try(holder, w.state.jobs["holder"], local(8), exit_code=0))
+    w.to(local(8))  # the holder's end, r's late start and x's skipped run, in one tick
+    assert w.run("r").state == "running" and alerts(w) == []
 
 
 # ---------------------------------------------------------------- not_run_after
@@ -545,6 +734,31 @@ def test_with_followers_is_false_unless_given_and_must_be_true_or_false():
     assert w.runs("a") == []
     assert w.request("run_now", "a") is None
     assert w.run("a").with_followers is False
+
+
+@pytest.mark.parametrize("waiting", ["waiting_turn", "waiting_check", "retrying"])
+def test_a_run_that_waits_or_tries_again_is_still_the_jobs_run_going(waiting):  # spec 6.2
+    w = World(
+        job("holder", start=at("07:59"), shares=("t",)),  # it runs all morning
+        job(
+            "a",
+            start=every("1h"),
+            shares=("t",) if waiting == "waiting_turn" else (),
+            waits_for=Check("ready", up_to_s=7200) if waiting == "waiting_check" else None,
+            tries=1,
+            retry_wait_s=7200,
+        ),
+        start=local(7, 58),
+    )
+    w.to(local(8))
+    if waiting == "retrying":
+        w.finish("a", exit_code=1)
+    assert w.run("a").state == waiting
+    assert w.request("run_now", "a", with_followers=False) == "it is already running or waiting"
+    w.to(local(9))
+    assert [(r.state, r.reason) for r in w.runs("a")][1:] == [
+        ("skipped", "its earlier run had not finished")
+    ]
 
 
 # ---------------------------------------------------------------- on and off, beyond the brief
@@ -652,6 +866,7 @@ def test_a_reload_sets_on_since_only_for_a_job_that_is_new_changed_or_turned_on(
             job("woken", start=at("08:00")),
             job("slept", start=at("08:00"), on=False),
             job("new", start=at("08:00")),
+            says_on=("woken",),
         )
         is None
     )
@@ -662,6 +877,43 @@ def test_a_reload_sets_on_since_only_for_a_job_that_is_new_changed_or_turned_on(
         "slept": (False, a_day_before),
         "new": (True, local(7, 30)),
     }
+
+
+@pytest.mark.parametrize("was_on", [True, False])
+@pytest.mark.parametrize("file_says", [None, True, False])  # None: the entry has no `on`
+def test_a_reload_takes_on_or_off_from_the_file_only_when_the_file_says(was_on, file_says):
+    w = World(job("a", start=at("08:00"), on=was_on), start=local(7))
+    w.to(local(7, 30))
+    given = job("a", start=at("08:00"), on=file_says is not False)
+    assert w.load(given, says_on=("a",) if file_says else ()) is None
+    is_on = was_on if file_says is None else file_says
+    since = local(7, 30) if is_on and not was_on else local(7) - timedelta(days=1)
+    assert (w.state.jobs["a"].on, w.state.jobs["a"].on_since) == (is_on, since)
+    w.to(local(8))
+    assert len(w.runs("a")) == (1 if is_on else 0)
+
+
+@pytest.mark.parametrize("file_says_on", [False, True])
+def test_a_reload_leaves_a_watcher_that_switched_itself_off_off_unless_the_file_says_on(
+    file_says_on,
+):
+    jobs = (
+        job("download", start=every("6h", until_success=True)),
+        job("load", start=after("download")),
+    )
+    w = World(*jobs, start=local(5))
+    w.to(local(6))
+    w.finish("download")
+    w.finish("load")
+    assert w.state.jobs["download"].on is False
+    w.to(local(7))
+    assert w.load(*jobs, says_on=("download",) if file_says_on else ()) is None
+    download = w.state.jobs["download"]
+    assert (download.on, download.on_since) == (
+        (True, local(7)) if file_says_on else (False, local(5) - timedelta(days=1))
+    )
+    w.to(local(12, 1))
+    assert len(w.runs("download")) == (2 if file_says_on else 1)
 
 
 def test_a_reload_drops_the_unused_changes_of_removed_and_changed_jobs():
