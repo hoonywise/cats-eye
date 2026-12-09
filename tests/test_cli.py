@@ -29,7 +29,8 @@ def test_no_command_shows_help(capsys: pytest.CaptureFixture[str]):
 
 
 def test_declares_no_launcher_scripts():
-    project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
+    pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    project = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]
     assert "scripts" not in project and "gui-scripts" not in project
 
 

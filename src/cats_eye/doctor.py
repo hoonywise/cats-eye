@@ -10,13 +10,13 @@ import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, timedelta, tzinfo
+from datetime import UTC, tzinfo
 from pathlib import Path
 from typing import Literal
 
 from cats_eye import db, durations, paths, secrets, store
 from cats_eye.clock import Clock, local_zone, show
-from cats_eye.scheduler import STALE_AFTER_S
+from cats_eye.scheduler import heartbeat_is_fresh
 from cats_eye.setup_cmd import TASK_NAME
 
 MINIMUM_PYTHON = (3, 12)
@@ -187,6 +187,15 @@ def _data_folder(home: Path, env: Mapping[str, str]) -> list[Result]:
     return results
 
 
+def folder_cannot_be_made(folder: Path, error: OSError) -> Result:
+    """The one result when the data folder cannot be made, so nothing else can be checked. It
+    names the error's class only."""
+    return _fail(
+        f"Data folder: {folder} cannot be made ({type(error).__name__}); "
+        "choose another folder with --home"
+    )
+
+
 def _time_zone(tz: tzinfo | None) -> tuple[tzinfo, list[Result]]:
     """The zone to show times in, and the result. UTC stands in when the PC's zone is unreadable."""
     try:
@@ -205,8 +214,7 @@ def _scheduler(conn: sqlite3.Connection, clock: Clock, tz: tzinfo) -> list[Resul
     beat = store.heartbeat(conn, "scheduler")
     if beat is None:
         return [_fail("Scheduler: not running, and it has never run")]
-    now = clock.now()
-    if (now - beat.beat_at) < timedelta(seconds=STALE_AFTER_S):
+    if heartbeat_is_fresh(beat.beat_at, clock.now()):
         return [_ok(f"Scheduler: running since {show(beat.started_at, tz)}")]
     return [_fail(f"Scheduler: not running; it was last seen {show(beat.beat_at, tz)}")]
 

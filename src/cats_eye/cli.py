@@ -55,8 +55,13 @@ def _setup(args: argparse.Namespace) -> int:
 
 
 def _doctor(args: argparse.Namespace) -> int:
-    home = paths.home(str(args.home) if args.home else None)
-    results = doctor.checks(home, args.clock)
+    override = str(args.home) if args.home else None
+    try:
+        home = paths.home(override)
+    except OSError as error:
+        results = [doctor.folder_cannot_be_made(paths.chosen_home(override), error)]
+    else:
+        results = doctor.checks(home, args.clock)
     labels = {"ok": "ok", "warn": "WARN", "fail": "FAIL"}
     for result in results:
         print(f"{labels[result.level]:<4}  {result.text}")
