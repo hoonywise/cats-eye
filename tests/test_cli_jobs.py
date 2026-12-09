@@ -1,0 +1,265 @@
+import json
+from dataclasses import replace
+from datetime import date
+from pathlib import Path
+
+import pytest
+
+from cats_eye import cli, db, jobsfile, paths, proc, store
+from cats_eye.clock import FakeClock
+from cats_eye.model import Run, RunState
+from tests.builders import local
+from tests.cli_helpers import (
+    a_scheduler,
+    file_with_folder,
+    loaded,
+    morning_in_the_database,
+    run_cli,
+)
+from tests.helpers import state_of, wait_until
+from tests.test_jobsfile import EXAMPLE
+
+
+def test_load_then_save_gives_the_same_jobs(home: Path, tmp_path: Path):
+    source = loaded(home, tmp_path)
+    code, out = run_cli(home, "jobs", "save", str(tmp_path / "out.toml"))
+    assert (code, out) == (0, f"4 jobs saved to {tmp_path / 'out.toml'}.\n")
+    saved = jobsfile.parse((tmp_path / "out.toml").read_text())
+    assert saved == jobsfile.parse(source.read_text())
+
+
+def test_a_file_with_mistakes_loads_nothing(home: Path, tmp_path: Path):
+    bad = tmp_path / "jobs.toml"
+    bad.write_text(EXAMPLE.replace("shares", "shars"))
+    code, out = run_cli(home, "jobs", "load", str(bad))
+    assert code == 2 and 'dashboard-refresh: "shars" is not a setting' in out
+    assert store.jobs(db.connect(home)) == {}
+
+
+def test_a_file_that_cannot_be_read_says_so(home: Path, tmp_path: Path):
+    code, out = run_cli(home, "jobs", "load", str(tmp_path / "missing.toml"))
+    assert code == 2 and out.startswith(f"The file {tmp_path / 'missing.toml'} could not be read")
+    binary = tmp_path / "binary.toml"
+    binary.write_bytes(b"\xff\xfe\x00")
+    code, out = run_cli(home, "jobs", "load", str(binary))
+    assert code == 2 and "could not be read" in out
+
+
+def test_a_missing_folder_is_a_warning_when_loading(home: Path, tmp_path: Path):
+    code, out = run_cli(home, "jobs", "load", str(file_with_folder(tmp_path, "/nowhere/at/all")))
+    assert code == 0
+    assert "Warning: the folder of Warehouse build does not exist: /nowhere/at/all" in out
+    assert out.count("Warning:") == 4 and out.endswith("4 jobs loaded.\n")
+
+
+def test_with_no_scheduler_running_changes_still_take_effect(home: Path, tmp_path: Path):
+    loaded(home, tmp_path)
+    assert run_cli(home, "off", "dashboard-refresh") == (0, "Dashboard refresh is off.\n")
+    assert store.jobs(db.connect(home))["dashboard-refresh"].on is False
+    assert run_cli(home, "run-now", "dashboard-refresh") == (
+        1,
+        "Not done: the scheduler is not running.\n",
+    )
+    assert run_cli(home, "on", "dashboard-refresh") == (0, "Dashboard refresh is on.\n")
+    assert store.jobs(db.connect(home))["dashboard-refresh"].on is True
+
+
+def test_with_a_scheduler_running_it_waits_for_the_answer(home: Path, tmp_path: Path):
+    loaded(home, tmp_path)
+    with a_scheduler(home):  # a real scheduler in a child process
+        code, out = run_cli(home, "run-now", "vendor-load")
+        # Let the run it made end, so nothing it started is still going when the test ends.
+        wait_until(lambda: state_of(home, "vendor-load") in ("failed", "succeeded"))
+    assert (code, out) == (0, "Vendor load is starting.\n")
+
+
+def test_an_unknown_job(home: Path, tmp_path: Path):
+    loaded(home, tmp_path)
+    assert run_cli(home, "skip", "nobody") == (1, 'Not done: there is no job called "nobody".\n')
+
+
+def test_skip_and_move_say_what_will_happen(home: Path, tmp_path: Path):
+    loaded(home, tmp_path)
+    clk = FakeClock(local(8))
+    assert (
+        run_cli(home, "skip", "warehouse-build", clk=clk)[1]
+        == "The next run of Warehouse build will be skipped.\n"
+    )
+    assert (
+        run_cli(home, "move", "dashboard-refresh", "--to", "10:30", clk=clk)[1]
+        == "Today's run of Dashboard refresh moves to 10:30 AM.\n"
+    )
+
+
+def test_a_move_that_is_refused_says_why(home: Path, tmp_path: Path):
+    loaded(home, tmp_path)
+    code, out = run_cli(home, "move", "dashboard-refresh", "--to", "07:00", clk=FakeClock(local(8)))
+    assert (code, out) == (1, "Not done: that time has already passed.\n")
+
+
+def test_stopping_a_run_that_is_waiting(home: Path, tmp_path: Path):
+    loaded(home, tmp_path)
+    conn = db.connect(home)
+    run = Run(-1, "vendor-load", "manual", local(8), RunState.WAITING_TURN, local(8))
+    before = store.load_state(conn, local(8))
+    with db.transaction(conn):
+        store.save_state(conn, before, replace(before, runs=(run,)), local(8))
+    assert run_cli(home, "stop", "vendor-load") == (0, "Vendor load is being stopped.\n")
+    assert run_cli(home, "stop", "warehouse-build") == (
+        1,
+        "Not done: it is not running or waiting.\n",
+    )
+
+
+def test_turning_off_a_job_that_others_follow_warns(home: Path, tmp_path: Path):
+    loaded(home, tmp_path)
+    assert run_cli(home, "off", "vendor-download")[1] == (
+        "Vendor download is off.\n"
+        "Warning: Vendor load starts after it and will not start by itself until it is on again.\n"
+    )
+    run_cli(home, "off", "vendor-load")
+    assert run_cli(home, "off", "vendor-download")[1] == "Vendor download is off.\n"
+
+
+def test_jobs_list_shows_every_job_even_one_that_is_off(home: Path, tmp_path: Path):
+    loaded(home, tmp_path)
+    run_cli(home, "off", "vendor-load")
+    out = run_cli(home, "jobs", "list")[1].splitlines()
+    assert len(out) == 4  # in order of name
+    assert (
+        out[2]
+        == "Vendor load (vendor-load)   off   after Vendor download   no estimate yet   never ran"
+    )
+    assert out[3] == (
+        "Warehouse build (warehouse-build)   on   at 5:30 AM on mon tue wed thu fri"
+        "   no estimate yet   never ran"
+    )
+    assert out[0].startswith("Dashboard refresh (dashboard-refresh)   on   at 8:45 AM   ")
+    assert "every 6h from 12:00 AM, until it succeeds" in out[1]
+
+
+def test_jobs_list_shows_the_usual_length_and_the_last_result(home: Path):
+    morning_in_the_database(home).close()
+    out = run_cli(home, "jobs", "list")[1].splitlines()
+    build = next(line for line in out if line.startswith("Build (build)"))
+    assert build.endswith("   42m   succeeded Tue Dec 8, 6:12 AM")
+
+
+def test_a_reload_that_says_on_turns_a_job_back_on_and_one_that_does_not_leaves_it_off(
+    home: Path, tmp_path: Path
+):
+    source = loaded(home, tmp_path)
+    run_cli(home, "off", "warehouse-build")
+    assert run_cli(home, "jobs", "load", str(source))[0] == 0  # the file does not say `on`
+    assert store.jobs(db.connect(home))["warehouse-build"].on is False
+    says_on = source.read_text().replace(
+        'name = "Warehouse build"', 'name = "Warehouse build"\non = true'
+    )
+    source.write_text(says_on)
+    assert run_cli(home, "jobs", "load", str(source))[0] == 0
+    assert store.jobs(db.connect(home))["warehouse-build"].on is True
+
+
+def test_saving_does_not_overwrite_a_file_without_force(home: Path, tmp_path: Path):
+    loaded(home, tmp_path)
+    target = tmp_path / "out.toml"
+    target.write_text("keep me")
+    code, out = run_cli(home, "jobs", "save", str(target))
+    assert code == 1 and out == f"Not saved: {target} already exists. Use --force to replace it.\n"
+    assert target.read_text() == "keep me"
+    assert run_cli(home, "jobs", "save", str(target), "--force") == (
+        0,
+        f"4 jobs saved to {target}.\n",
+    )
+    assert target.read_text().startswith("[shared.bi-token]")
+
+
+def test_a_scheduler_that_holds_the_lock_but_does_not_answer(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    loaded(home, tmp_path)
+    monkeypatch.setattr(cli, "ANSWER_WAIT_S", 0.3)
+    held = proc.Lock.acquire(paths.lock_file(home))
+    assert held is not None
+    try:
+        assert run_cli(home, "run-now", "vendor-load", "--and-after") == (
+            1,
+            "Not done: the scheduler did not answer.\n",
+        )
+        saved = "Saved. The scheduler has not picked it up yet.\n"
+        assert run_cli(home, "stop", "vendor-load") == (0, saved)
+        assert run_cli(home, "skip", "vendor-load") == (0, saved)
+        assert run_cli(home, "off", "vendor-load") == (0, saved)
+        assert run_cli(home, "on", "vendor-load") == (0, saved)
+        assert run_cli(home, "move", "warehouse-build", "--to", "10:30") == (0, saved)
+    finally:
+        held.release()
+    conn = db.connect(home)
+    rows = conn.execute("SELECT kind, state, args FROM requests ORDER BY id").fetchall()
+    assert [(r["kind"], r["state"]) for r in rows][1:] == [  # the first is the jobs file
+        ("run_now", "cancelled"),
+        ("stop", "new"),
+        ("skip", "new"),
+        ("off", "new"),
+        ("on", "new"),
+        ("move", "new"),
+    ]
+    assert json.loads(rows[1]["args"]) == {"with_followers": True}
+
+
+def test_today_prints_the_header_then_the_rows_in_columns(home: Path):
+    morning_in_the_database(home).close()
+    code, out = run_cli(home, "today", clk=FakeClock(local(9, 30)))
+    lines = out.splitlines()
+    assert code == 0
+    assert lines[:3] == [
+        "Tuesday, December 8. 1 running, 1 waiting.",
+        "The scheduler is not running.",
+        "",
+    ]
+    assert lines[3] == "5:30 AM to 6:12 AM  Build     succeeded (42m)"
+    assert lines[-1] == "                    Load      after Download"
+    assert len(lines) == 3 + 8
+
+
+def test_runs_lists_the_history(home: Path):
+    conn = morning_in_the_database(home)
+    run_id = store.recent_runs(conn, "build", 1)[0].id
+    code, out = run_cli(home, "runs", "build", clk=FakeClock(local(9, 30)))
+    assert (code, out) == (
+        0,
+        f"succeeded   due 5:30 AM   started 5:30 AM   42m   output/{run_id}/try-1.log\n",
+    )
+
+
+def test_runs_without_a_job_names_the_job_and_lists_the_newest_first(home: Path):
+    morning_in_the_database(home).close()
+    code, out = run_cli(home, "runs", clk=FakeClock(local(9, 30)))
+    assert code == 0
+    assert [line.split("   ")[:3] for line in out.splitlines()] == [
+        ["Publish", "waiting its turn", "due 9:00 AM"],
+        ["Refresh", "running", "due 8:45 AM"],
+        ["Download", "not yet", "due 6:00 AM"],
+        ["Build", "succeeded", "due 5:30 AM"],
+    ]
+
+
+def test_runs_reaches_back_the_days_asked_for(home: Path):
+    conn = morning_in_the_database(home)
+    last_week = local(5, 30, day=date(2026, 12, 3))
+    old = Run(-1, "build", "schedule", last_week, RunState.FAILED, last_week)
+    before = store.load_state(conn, local(9, 30))
+    with db.transaction(conn):
+        store.save_state(conn, before, replace(before, runs=(*before.runs, old)), local(9, 30))
+    clk = FakeClock(local(9, 30))
+    assert len(run_cli(home, "runs", "build", clk=clk)[1].splitlines()) == 1  # Dec 4 to Dec 8
+    longer = run_cli(home, "runs", "build", "--days", "6", clk=clk)[1].splitlines()
+    assert len(longer) == 2
+    assert longer[1] == "failed   due Thu Dec 3, 5:30 AM   never started   -   -"
+    with pytest.raises(SystemExit):  # the command line's own refusal of a number below 1
+        run_cli(home, "runs", "--days", "0", clk=clk)
+
+
+def test_runs_of_an_unknown_job(home: Path):
+    morning_in_the_database(home).close()
+    assert run_cli(home, "runs", "nobody") == (1, 'There is no job called "nobody".\n')

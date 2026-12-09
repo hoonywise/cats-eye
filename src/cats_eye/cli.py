@@ -2,23 +2,37 @@ import argparse
 import getpass
 import os
 import re
+import sqlite3
 import sys
-from collections.abc import Sequence
+import time
+import tomllib
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from datetime import tzinfo
 from pathlib import Path
 
 from cats_eye import (
     __version__,
     db,
     doctor,
+    jobsfile,
     keeper,
+    logs,
     mail,
     paths,
+    proc,
     runner,
     scheduler,
     secrets,
     setup_cmd,
+    store,
+    today,
 )
-from cats_eye.clock import Clock, SystemClock
+from cats_eye.clock import Clock, SystemClock, local_zone, show_time
+from cats_eye.model import After, Change, JobsFile, Request
+
+ANSWER_WAIT_S = 10.0  # how long a command waits for a running scheduler to answer a request
+_ASK_EVERY_S = 0.2
 
 
 def _scheduler(args: argparse.Namespace) -> int:
@@ -136,6 +150,248 @@ def _mail_test(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- jobs, today, runs, controls
+
+
+class _Stop(Exception):
+    """A command cannot go on; `main` prints the sentence and returns the code."""
+
+    def __init__(self, message: str, code: int) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+def _home(args: argparse.Namespace) -> Path:
+    return paths.home(str(args.home) if args.home else None)
+
+
+def _zone(args: argparse.Namespace) -> tzinfo:
+    """The zone to show and read times in: the one `main` was given, else the PC's."""
+    if args.tz is None:
+        try:
+            args.tz = local_zone()
+        except Exception:  # tzlocal raises several kinds of error
+            raise _Stop(scheduler.NO_ZONE, 4) from None
+    return args.tz
+
+
+@contextmanager
+def _database(args: argparse.Namespace) -> Iterator[sqlite3.Connection]:
+    conn = db.connect(_home(args))
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
+
+
+def _name(conn: sqlite3.Connection, key: str) -> str:
+    job = store.get_job(conn, key)
+    return key if job is None else job.name
+
+
+def _read_jobs_file(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raise _Stop(f"The file {path} could not be read: it is not text in UTF-8.", 2) from None
+    except OSError as error:
+        why = error.strerror or type(error).__name__
+        raise _Stop(f"The file {path} could not be read: {why}.", 2) from None
+
+
+def _jobs_load(args: argparse.Namespace) -> int:
+    text = _read_jobs_file(args.file)
+    try:
+        parsed = jobsfile.parse(text)
+    except jobsfile.Problems as error:
+        print("\n".join(error.problems))
+        return 2
+    for job in parsed.jobs.values():
+        if not Path(job.folder).is_dir():
+            print(f"Warning: the folder of {job.name} does not exist: {job.folder}")
+    # The file as it was read, not `jobsfile.to_dict(parsed)`: that drops defaults, and a reload
+    # turns a job back on only when the file says `on = true`.
+    request = Request("load_jobs", None, {"file": tomllib.loads(text)})
+    with _database(args) as conn:
+        return _carry_out(
+            args, conn, request, lambda: [f"{_count(len(parsed.jobs), 'job')} loaded."]
+        )
+
+
+def _jobs_save(args: argparse.Namespace) -> int:
+    if args.file.exists() and not args.force:
+        print(f"Not saved: {args.file} already exists. Use --force to replace it.")
+        return 1
+    with _database(args) as conn:
+        jobs = store.jobs(conn)
+        text = jobsfile.dump(JobsFile(jobs, store.shared(conn)))
+    try:
+        args.file.write_text(text, encoding="utf-8")
+    except OSError as error:
+        why = error.strerror or type(error).__name__
+        print(f"Not saved: {args.file} could not be written: {why}.")
+        return 1
+    print(f"{_count(len(jobs), 'job')} saved to {args.file}.")
+    return 0
+
+
+def _jobs_list(args: argparse.Namespace) -> int:
+    with _database(args) as conn:
+        for line in today.job_lines(conn, _zone(args)):
+            print(line)
+    return 0
+
+
+def _today(args: argparse.Namespace) -> int:
+    with _database(args) as conn:
+        now, tz = args.clock.now(), _zone(args)
+        for line in today.header(conn, now, tz):
+            print(line)
+        rows = today.rows(conn, now, tz)
+    if rows:
+        print()
+    width_time = max((len(row.time) for row in rows), default=0)
+    width_job = max((len(row.job) for row in rows), default=0)
+    for row in rows:
+        print(f"{row.time:<{width_time}}  {row.job:<{width_job}}  {row.what}".rstrip())
+    return 0
+
+
+def _runs(args: argparse.Namespace) -> int:
+    with _database(args) as conn:
+        if args.job is not None and store.get_job(conn, args.job) is None:
+            print(f'There is no job called "{args.job}".')
+            return 1
+        for line in today.run_lines(conn, args.clock.now(), _zone(args), args.job, args.days):
+            print(line)
+    return 0
+
+
+def _positive(text: str) -> int:
+    try:
+        number = int(text)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise argparse.ArgumentTypeError("give a number of days from 1 up")
+    return number
+
+
+def _send(
+    args: argparse.Namespace, conn: sqlite3.Connection, request: Request
+) -> tuple[str, str | None]:
+    """Add the request and get it answered. With no scheduler running (its lock is free) this
+    process answers it; otherwise it waits for the scheduler. The outcome is "done", "refused"
+    (with the reason), "cancelled" (a run-now nobody answered) or "new" (still waiting)."""
+    home, tz = _home(args), _zone(args)
+    request_id = store.add_request(conn, request, args.clock.now())
+    lock = proc.Lock.acquire(paths.lock_file(home))
+    if lock is not None:
+        try:
+            logs.setup(home, "scheduler")  # a refusal can point the person at this log
+            scheduler.handle_requests(conn, args.clock.now(), tz, live=False)
+        finally:
+            lock.release()
+    else:
+        deadline = time.monotonic() + ANSWER_WAIT_S
+        while store.request_result(conn, request_id)[0] == "new" and time.monotonic() < deadline:
+            time.sleep(_ASK_EVERY_S)
+        if request.kind == "run_now":
+            # A run nobody answered must not start later, when the person has forgotten it.
+            store.cancel_request(conn, request_id)
+    return store.request_result(conn, request_id)
+
+
+def _carry_out(
+    args: argparse.Namespace,
+    conn: sqlite3.Connection,
+    request: Request,
+    said: Callable[[], list[str]],
+) -> int:
+    """Send the request; print `said()` when it is done, and the reason when it is not."""
+    outcome, reason = _send(args, conn, request)
+    if outcome == "done":
+        for line in said():
+            print(line)
+        return 0
+    if outcome == "refused" and reason is not None:
+        print(f"Not done: {reason if reason.endswith('.') else reason + '.'}")
+        return 1
+    if request.kind == "run_now":
+        print("Not done: the scheduler did not answer.")
+        return 1
+    print("Saved. The scheduler has not picked it up yet.")
+    return 0
+
+
+def _control(
+    args: argparse.Namespace, kind: str, said: Callable[[str], str], **request_args: object
+) -> int:
+    """A control on one job: `said` gives the sentence for the job's name."""
+    with _database(args) as conn:
+        request = Request(kind, args.job, request_args)
+        return _carry_out(args, conn, request, lambda: [said(_name(conn, args.job))])
+
+
+def _run_now(args: argparse.Namespace) -> int:
+    followers = {"with_followers": True} if args.and_after else {}
+    return _control(args, "run_now", lambda name: f"{name} is starting.", **followers)
+
+
+def _stop(args: argparse.Namespace) -> int:
+    return _control(args, "stop", lambda name: f"{name} is being stopped.")
+
+
+def _skip(args: argparse.Namespace) -> int:
+    return _control(args, "skip", lambda name: f"The next run of {name} will be skipped.")
+
+
+def _moves(args: argparse.Namespace, conn: sqlite3.Connection) -> dict[int, Change]:
+    state = store.load_state(conn, args.clock.now())
+    return {c.id: c for c in state.changes if c.job_key == args.job and c.kind == "move"}
+
+
+def _move(args: argparse.Namespace) -> int:
+    request_args = {"to": args.to, **({"from": args.from_} if args.from_ else {})}
+    tz = _zone(args)
+    with _database(args) as conn:
+        before = _moves(args, conn)
+
+        def said() -> list[str]:
+            # The change the request made: the one that is new, or that now says something new.
+            made = [c for c in _moves(args, conn).values() if before.get(c.id) != c]
+            due = max(made, key=lambda c: c.id).new_due_at if made else None
+            when = args.to if due is None else show_time(due, tz)
+            return [f"Today's run of {_name(conn, args.job)} moves to {when}."]
+
+        return _carry_out(args, conn, Request("move", args.job, request_args), said)
+
+
+def _on(args: argparse.Namespace) -> int:
+    return _control(args, "on", lambda name: f"{name} is on.")
+
+
+def _off(args: argparse.Namespace) -> int:
+    with _database(args) as conn:
+
+        def said() -> list[str]:
+            lines = [f"{_name(conn, args.job)} is off."]
+            for job in store.jobs(conn).values():
+                if job.on and isinstance(job.start, After) and job.start.job == args.job:
+                    lines.append(
+                        f"Warning: {job.name} starts after it and will not start by itself "
+                        "until it is on again."
+                    )
+            return lines
+
+        return _carry_out(args, conn, Request("off", args.job), said)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m cats_eye", description="A small job scheduler."
@@ -175,16 +431,62 @@ def build_parser() -> argparse.ArgumentParser:
         func=_mail_show
     )
     mail_commands.add_parser("test", help="send one test email").set_defaults(func=_mail_test)
+    jobs_parser = commands.add_parser("jobs", help="load, save and list the jobs")
+    jobs_commands = jobs_parser.add_subparsers(
+        dest="jobs_command", title="jobs commands", required=True
+    )
+    load = jobs_commands.add_parser("load", help="read a jobs file and make its jobs the jobs")
+    load.add_argument("file", type=Path)
+    load.set_defaults(func=_jobs_load)
+    save = jobs_commands.add_parser("save", help="write the jobs to a jobs file")
+    save.add_argument("file", type=Path)
+    save.add_argument("--force", action="store_true", help="replace the file if it exists")
+    save.set_defaults(func=_jobs_save)
+    jobs_commands.add_parser("list", help="every job and how it starts").set_defaults(
+        func=_jobs_list
+    )
+    commands.add_parser(
+        "today", help="what is running, what is next, and what went wrong"
+    ).set_defaults(func=_today)
+    runs = commands.add_parser("runs", help="the history of runs, newest first")
+    runs.add_argument("job", nargs="?", help="only this job")
+    runs.add_argument("--days", type=_positive, default=5, help="how many days back (default 5)")
+    runs.set_defaults(func=_runs)
+    run_now = commands.add_parser("run-now", help="run a job now")
+    run_now.add_argument("job")
+    run_now.add_argument("--and-after", action="store_true", help="start the jobs after it too")
+    run_now.set_defaults(func=_run_now)
+    for name, helptext, func in (
+        ("stop", "stop a job that is running or waiting", _stop),
+        ("skip", "skip the next run of a job", _skip),
+        ("on", "turn a job on", _on),
+        ("off", "turn a job off", _off),
+    ):
+        control = commands.add_parser(name, help=helptext)
+        control.add_argument("job")
+        control.set_defaults(func=func)
+    move = commands.add_parser("move", help="move today's next run of a job to another time")
+    move.add_argument("job")
+    move.add_argument("--to", required=True, metavar="HH:MM")
+    move.add_argument("--from", dest="from_", metavar="HH:MM", help="which of today's runs")
+    move.set_defaults(func=_move)
     return parser
 
 
-def main(argv: Sequence[str] | None = None, *, clock: Clock | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None, *, clock: Clock | None = None, tz: tzinfo | None = None
+) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    # Commands read the time from args.clock, so tests can pass a fake one.
+    # Commands read the time from args.clock and the zone from args.tz, so tests can pass their own.
     args.clock = clock or SystemClock()
+    args.tz = tz
     func = getattr(args, "func", None)
     if func is None:
         parser.print_help()
         return 2
-    return func(args)
+    try:
+        return func(args)
+    except _Stop as stop:
+        print(stop.message)
+        return stop.code
