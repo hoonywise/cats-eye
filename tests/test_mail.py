@@ -1,11 +1,14 @@
+import base64
 import io
 import smtplib
 import sqlite3
+import ssl
 from pathlib import Path
 
 import pytest
 
-from cats_eye import cli, db, mail, secrets, store
+from cats_eye import alerts, cli, db, mail, secrets, store
+from tests.builders import local
 from tests.conftest import FakeKeyring
 from tests.helpers import FakeSMTP
 
@@ -57,30 +60,102 @@ def test_every_recipient_is_addressed():
     assert server.sent["To"] == "a@example.com, b@example.com"
 
 
-def test_a_failed_sign_in_never_says_the_password():
-    server = FakeSMTP(smtplib.SMTPAuthenticationError(535, b"rejected app-password for you"))
+PASSWORDS = ["plain-pw-1", "q\"uo'te\\back-2", "p\u00e4ssw\u00f6rd-\u65e5\u672c"]
+
+
+def _leaks(password: str, text: str) -> list[str]:
+    forms = [password, base64.b64encode(password.encode()).decode()]
+    forms += [c for c in password if ord(c) > 127]
+    return [form for form in forms if form in text]
+
+
+def _failing_server(password: str, how: str) -> FakeSMTP:
+    echo = f"{password} {base64.b64encode(password.encode()).decode()} {password!r}"
+    server = FakeSMTP()
+    if how == "refused":
+        server.login_error = smtplib.SMTPAuthenticationError(535, echo.encode())
+    elif how == "unicode":
+        server.login_error = UnicodeEncodeError("ascii", password, 1, 2, echo)
+    elif how == "other-login":
+        server.login_error = OSError(echo)
+    elif how == "tls":
+        server.starttls_error = smtplib.SMTPException(echo)
+    else:
+        server.send_error = smtplib.SMTPDataError(554, echo.encode())
+    return server
+
+
+HOWS = ["refused", "unicode", "other-login", "tls", "send"]
+
+
+@pytest.mark.parametrize("password", PASSWORDS)
+@pytest.mark.parametrize("how", HOWS)
+def test_no_error_text_can_hold_the_password(password: str, how: str):
+    server = _failing_server(password, how)
     with pytest.raises(mail.SendFailed) as failure:
-        mail.send(GMAIL, "app-password", "s", "b", smtp=server.factory)
-    assert "app-password" not in str(failure.value) and "535" in str(failure.value)
+        mail.send(GMAIL, password, "s", "b", smtp=server.factory)
+    assert _leaks(password, str(failure.value)) == []
     assert failure.value.__cause__ is None and failure.value.__suppress_context__
-    assert "send_message" not in server.calls and server.calls[-1] == "quit"
+    assert server.calls[-1] == "quit"
 
 
-def test_the_password_in_its_encoded_form_is_not_said_either():
-    import base64
+@pytest.mark.parametrize("password", PASSWORDS)
+@pytest.mark.parametrize("how", HOWS)
+def test_the_stored_error_and_the_printed_reason_never_hold_the_password(
+    home: Path,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    password: str,
+    how: str,
+):
+    conn = db.connect(home)
+    mail.save(conn, GMAIL)
+    secrets.put("mail", password)
+    server = _failing_server(password, how)
+    alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 2))
+    alerts.send_pending(
+        conn, local(10, 2), send=lambda c, s, b: mail.send_now(c, s, b, smtp=server.factory)
+    )
+    stored = "\n".join(conn.iterdump())
+    assert _leaks(password, stored) == []
+    monkeypatch.setattr("smtplib.SMTP", server.factory)
+    assert cli.main(["--home", str(home), "mail", "test"]) == 1
+    out = capsys.readouterr()
+    assert out.out.startswith("Not sent: ") and _leaks(password, out.out + out.err) == []
 
-    encoded = base64.b64encode(b"\0reports@example.com\0app-password").decode()
-    server = FakeSMTP(smtplib.SMTPException(f"echoed {encoded}"))
-    with pytest.raises(mail.SendFailed) as failure:
-        mail.send(GMAIL, "app-password", "s", "b", smtp=server.factory)
-    assert encoded not in str(failure.value)
+
+def test_the_sentences_say_what_failed():
+    def failure(server: FakeSMTP) -> str:
+        with pytest.raises(mail.SendFailed) as caught:
+            mail.send(GMAIL, "pw", "s", "b", smtp=server.factory)
+        return str(caught.value)
+
+    assert (
+        failure(_failing_server("pw", "refused"))
+        == "the mail server refused the sign-in (code 535)"
+    )
+    assert "cannot accept" in failure(_failing_server("p\u00e4", "unicode"))
+    assert (
+        failure(_failing_server("pw", "send"))
+        == "the email could not be sent (SMTPDataError) (code 554)"
+    )
+
+
+def test_the_connection_is_protected_and_checked():
+    server = FakeSMTP()
+    mail.send(GMAIL, "pw", "s", "b", smtp=server.factory)
+    assert server.context is not None
+    assert server.context.verify_mode == ssl.CERT_REQUIRED and server.context.check_hostname
 
 
 def test_an_unreachable_server_is_a_plain_reason():
     def refuse(server: str, port: int, timeout: float | None = None) -> FakeSMTP:
         raise OSError("no route to the mail server")
 
-    with pytest.raises(mail.SendFailed, match="no route to the mail server"):
+    with pytest.raises(
+        mail.SendFailed, match=r"^could not connect to the mail server \(OSError\)$"
+    ):
         mail.send(GMAIL, "pw", "s", "b", smtp=refuse)
 
 
@@ -262,3 +337,91 @@ def test_mail_test_with_nothing_set_up(
 ):
     assert cli.main(["--home", str(home), "mail", "test"]) == 1
     assert capsys.readouterr().out.strip() == "Not sent: mail is not set up."
+
+
+@pytest.mark.parametrize(
+    "sender, to",
+    [
+        ("no-at-sign", "pat@example.com"),
+        ("", "pat@example.com"),
+        ("me@example.com", "pat at example.com"),
+        ("me@example.com", "pat@example.com,bad"),
+        ("me@example.com", "pat@exa mple.com"),
+        ("me@example.com", "pat@example.com\nBcc: x@example.com"),
+        ("me@exam\nple.com", "pat@example.com"),
+        ("me@example.com", ""),
+        ("me@example.com", " , "),
+    ],
+)
+def test_mail_set_refuses_a_bad_address_and_saves_nothing(
+    home: Path,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    sender: str,
+    to: str,
+):
+    monkeypatch.setattr("sys.stdin", io.StringIO("pw\n"))
+    args = ["mail", "set", "--server", "s.example.com", "--from", sender, "--to", to]
+    assert cli.main(["--home", str(home), *args, "--password-stdin"]) == 2
+    assert capsys.readouterr().err != ""
+    assert mail.load(db.connect(home)) is None and secrets.get("mail") is None
+
+
+def test_the_message_names_the_bad_address(
+    home: Path, fake_keyring: FakeKeyring, capsys: pytest.CaptureFixture[str]
+):
+    args = [
+        "mail",
+        "set",
+        "--server",
+        "s",
+        "--from",
+        "me@example.com",
+        "--to",
+        "pat@example.com,oops",
+    ]
+    cli.main(["--home", str(home), *args, "--password-stdin"])
+    assert "oops" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("port", ["0", "65536", "-1", "abc"])
+def test_mail_set_refuses_a_bad_port(
+    home: Path, fake_keyring: FakeKeyring, port: str, capsys: pytest.CaptureFixture[str]
+):
+    args = [
+        "mail",
+        "set",
+        "--server",
+        "s",
+        "--port",
+        port,
+        "--from",
+        "me@example.com",
+        "--to",
+        "p@example.com",
+    ]
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["--home", str(home), *args, "--password-stdin"])
+    assert stop.value.code == 2 and "port" in capsys.readouterr().err
+    assert mail.load(db.connect(home)) is None
+
+
+@pytest.mark.parametrize("port", ["1", "65535"])
+def test_mail_set_accepts_the_edges_of_the_port_range(
+    home: Path, fake_keyring: FakeKeyring, monkeypatch: pytest.MonkeyPatch, port: str
+):
+    monkeypatch.setattr("sys.stdin", io.StringIO("pw\n"))
+    args = [
+        "mail",
+        "set",
+        "--server",
+        "s",
+        "--port",
+        port,
+        "--from",
+        "me@example.com",
+        "--to",
+        "p@example.com",
+    ]
+    assert cli.main(["--home", str(home), *args, "--password-stdin"]) == 0

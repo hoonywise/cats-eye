@@ -1,7 +1,6 @@
 """Mail settings and sending. The password lives only in the password store, under the name
 `mail`: it is never in the database, a log line, an error text or anything printed."""
 
-import base64
 import smtplib
 import sqlite3
 import ssl
@@ -63,15 +62,27 @@ def save(conn: sqlite3.Connection, settings: Settings) -> None:
         store.set_setting(conn, "mail.to", ",".join(settings.to))
 
 
-def _scrub(text: str, user: str, password: str) -> str:
-    """The text with the password, and the encoded sign-in that holds it, taken out."""
-    hidden = [password]
-    for raw in (f"\0{user}\0{password}", f"{user}\0{user}\0{password}"):
-        hidden.append(base64.b64encode(raw.encode()).decode())
-    for secret in hidden:
-        if secret:
-            text = text.replace(secret, "***")
-    return " ".join(text.split())
+def _code(error: BaseException) -> str:
+    """` (code 535)` for an SMTP reply that carries a number, else nothing."""
+    code = getattr(error, "smtp_code", None)
+    return f" (code {code})" if isinstance(code, int) else ""
+
+
+def _failure(step: str, error: BaseException) -> SendFailed:
+    """A sentence about a failed step, built only from the step, the exception's class and an
+    SMTP reply's number. The exception's own text is never used: it can echo the password."""
+    kind = type(error).__name__
+    if step == "connect":
+        return SendFailed(f"could not connect to the mail server ({kind})")
+    if step == "starttls":
+        return SendFailed(f"the mail server did not accept a protected connection ({kind})")
+    if step == "login":
+        if isinstance(error, UnicodeError):
+            return SendFailed("the password has a character the mail server cannot accept")
+        if isinstance(error, smtplib.SMTPException):
+            return SendFailed(f"the mail server refused the sign-in{_code(error)}")
+        return SendFailed(f"the sign-in could not be completed ({kind})")
+    return SendFailed(f"the email could not be sent ({kind}){_code(error)}")
 
 
 def send(
@@ -82,22 +93,25 @@ def send(
     *,
     smtp: Callable[..., Any] | None = None,
 ) -> None:
-    """Send one plain-text email: protect the connection, then sign in, then send."""
+    """Send one plain-text email: protect the connection, then sign in, then send. Any failure
+    is a SendFailed whose text is safe to store and print."""
     message = EmailMessage()
     message["From"] = settings.sender
     message["To"] = ", ".join(settings.to)
     message["Subject"] = subject
     message.set_content(body, charset="utf-8")
     connection = None
+    step = "connect"
     try:
         connection = (smtp or smtplib.SMTP)(settings.server, settings.port, timeout=30)
+        step = "starttls"
         connection.starttls(context=ssl.create_default_context())
+        step = "login"
         connection.login(settings.user, password)
+        step = "send"
         connection.send_message(message)
     except Exception as error:
-        # An error from the mail server can echo what was sent, so say it without the password.
-        reason = _scrub(str(error), settings.user, password) or type(error).__name__
-        raise SendFailed(reason) from None
+        raise _failure(step, error) from None
     finally:
         if connection is not None:
             try:

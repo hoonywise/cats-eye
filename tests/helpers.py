@@ -1,6 +1,7 @@
 """Helpers for the tests that start real processes."""
 
 import os
+import ssl
 import subprocess
 import sys
 import time
@@ -55,6 +56,9 @@ class FakeSMTP:
         self.timeout: float | None = None
         self.sent: EmailMessage | None = None
         self.login_error = login_error
+        self.starttls_error: Exception | None = None
+        self.send_error: Exception | None = None
+        self.context: ssl.SSLContext | None = None
 
     def factory(self, server: str, port: int, timeout: float | None = None) -> "FakeSMTP":
         self.address = (server, port)
@@ -63,6 +67,9 @@ class FakeSMTP:
 
     def starttls(self, *, context: object = None) -> None:
         self.calls.append("starttls")
+        self.context = context  # type: ignore[assignment]
+        if self.starttls_error is not None:
+            raise self.starttls_error
 
     def login(self, user: str, password: str) -> None:
         self.calls.append(f"login {user}")
@@ -71,6 +78,8 @@ class FakeSMTP:
 
     def send_message(self, message: EmailMessage) -> None:
         self.calls.append("send_message")
+        if self.send_error is not None:
+            raise self.send_error
         self.sent = message
 
     def quit(self) -> None:

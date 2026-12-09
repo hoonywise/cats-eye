@@ -1,6 +1,7 @@
 import argparse
 import getpass
 import os
+import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -48,6 +49,9 @@ def _doctor(args: argparse.Namespace) -> int:
     return 1 if any(result.level == "fail" for result in results) else 0
 
 
+_ADDRESS = re.compile(r"[^@\s]+@[^@\s]+")
+
+
 def _port(text: str) -> int:
     try:
         number = int(text)
@@ -63,7 +67,11 @@ def _mail_set(args: argparse.Namespace) -> int:
     recipients = tuple(part.strip() for part in args.to.split(",") if part.strip())
     if not recipients:
         print("Give at least one address after --to.", file=sys.stderr)
-        return 1
+        return 2
+    for address in (args.sender, *recipients):
+        if not _ADDRESS.fullmatch(address):
+            print(f"{address!r} is not an email address, so nothing was changed.", file=sys.stderr)
+            return 2
     if args.password_stdin:
         password = sys.stdin.readline().rstrip("\r\n")
     else:
@@ -118,7 +126,8 @@ def _mail_test(args: argparse.Namespace) -> int:
         settings = mail.load(conn)
         mail.send_now(conn, "cats-eye: test", "This is a test from cats-eye.")
     except Exception as error:
-        print(f"Not sent: {error}.")
+        safe = (mail.SendFailed, mail.NotSetUp, secrets.Unavailable)
+        print(f"Not sent: {error if isinstance(error, safe) else type(error).__name__}.")
         return 1
     finally:
         conn.close()
