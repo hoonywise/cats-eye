@@ -3,11 +3,13 @@ import sys
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import keyring
 import pytest
 
-from cats_eye import alerts, cli, db, doctor, mail, secrets, store
+from cats_eye import alerts, cli, db, doctor, mail, scheduler, secrets, store
 from cats_eye.clock import FakeClock, utc
 from tests.builders import after, job, local
+from tests.conftest import FakeKeyring, RaisingKeyring
 from tests.helpers import FakeSMTP
 from tests.test_mail import GMAIL
 
@@ -155,6 +157,23 @@ def test_a_password_store_that_cannot_be_used_is_a_plain_failure(
     (store_result,) = [r for r in results if r.text.startswith("Password store:")]
     assert store_result.level == "fail"
     assert "Traceback" not in store_result.text and "KeyringError" in store_result.text
+
+
+def test_a_scheduler_that_could_not_read_the_password_store_is_not_reported_as_ok(
+    home: Path, raising_keyring: RaisingKeyring
+) -> None:
+    conn = db.connect(home)
+    store.set_setting(conn, "probe.sha256", "0" * 64)
+    store.set_setting(conn, "selfcheck.password_store", "ok")  # from an earlier start by hand
+    conn.close()
+    sched = scheduler.Scheduler(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
+    sched.tick()  # under Task Scheduler, where the store refuses it
+    sched.close()
+    keyring.set_keyring(FakeKeyring())  # the owner runs doctor, where it can be read
+    results = doctor.checks(home, FakeClock(NOW))
+    (store_result,) = [r for r in results if r.text.startswith("Password store:")]
+    assert store_result.level == "fail"
+    assert store_result.text.endswith("read by the scheduler: unavailable")
 
 
 def test_the_password_store_names_its_backend_and_waits_for_the_scheduler(  # type: ignore[no-untyped-def]

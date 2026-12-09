@@ -226,8 +226,8 @@ class Scheduler:
             alerts.send_pending(self.conn, now, clock=self.clock)
         with self._step("check itself"):
             if _due(now, self._last_selfcheck, SELFCHECK_EVERY):
+                self._last_selfcheck = now  # first: a check that fails waits its hour like the rest
                 self._selfcheck(now)
-                self._last_selfcheck = now
         with self._step("clean up old runs and output"):
             self._clean_up(now)
 
@@ -614,12 +614,16 @@ class Scheduler:
     # ------------------------------------------------------------ the self-check
 
     def _selfcheck(self, now: datetime) -> None:
+        """What `doctor` shows as seen by the scheduler: when it last looked, its time zone, and
+        whether it can read the probe `doctor` left in the password store."""
         store.set_setting(self.conn, "selfcheck.at", to_text(now))
-        store.set_setting(self.conn, "selfcheck.password_store", self._password_store_state())
         key = getattr(self.tz, "key", None) or str(self.tz)
         store.set_setting(self.conn, "selfcheck.time_zone", key)
+        store.set_setting(self.conn, "selfcheck.password_store", self._password_store_state())
 
     def _password_store_state(self) -> str:
+        """ok, no probe yet, cannot read the probe, or unavailable (any failure of the store:
+        `secrets.Unavailable`), so a store that fails never leaves an earlier "ok" standing."""
         expected = store.get_setting(self.conn, "probe.sha256")
         if expected is None:
             return "no probe yet"

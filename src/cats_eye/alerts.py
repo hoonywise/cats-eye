@@ -5,7 +5,7 @@ import sqlite3
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, tzinfo
 
-from cats_eye import db, durations, mail
+from cats_eye import db, durations, mail, secrets
 from cats_eye.clock import Clock, from_text, show, show_time, to_text
 from cats_eye.model import WORDS, Job, Run, RunState, Try
 
@@ -160,8 +160,14 @@ def record(
 
 
 def _reason(error: Exception) -> str:
-    text = " ".join(str(error).split())[:300]
-    return text or type(error).__name__
+    """What is kept of a failure to send, on one line: the sentence of an error that is built
+    to be safe (mail's own and the password store's); of any other only its kind, since its text
+    could echo a password."""
+    if isinstance(error, mail.NotSetUp | mail.SendFailed | secrets.Unavailable):
+        text = " ".join(str(error).split())[:300]
+        if text:
+            return text
+    return f"the email could not be sent ({type(error).__name__})"
 
 
 def send_pending(

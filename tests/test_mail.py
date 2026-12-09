@@ -9,7 +9,7 @@ import pytest
 
 from cats_eye import alerts, cli, db, mail, secrets, store
 from tests.builders import local
-from tests.conftest import FakeKeyring
+from tests.conftest import FakeKeyring, RaisingKeyring
 from tests.helpers import FakeSMTP
 
 GMAIL = mail.Settings(
@@ -267,6 +267,17 @@ def test_mail_set_says_when_the_password_store_fails(
     out = capsys.readouterr()
     assert code == 1 and "password store" in out.err and "app-password" not in out.out + out.err
     assert mail.load(db.connect(home)) is None
+
+
+def test_an_alert_the_password_store_will_not_let_out_keeps_a_safe_reason(
+    home: Path, raising_keyring: RaisingKeyring
+):
+    conn = db.connect(home)
+    mail.save(conn, GMAIL)
+    alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 2))
+    assert alerts.send_pending(conn, local(10, 2)) == 0
+    assert alerts.waiting(conn) == (1, "the password store failed: Exception")
+    assert RaisingKeyring.SAID not in "\n".join(conn.iterdump())
 
 
 def test_mail_show_never_prints_the_password(

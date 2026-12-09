@@ -3,12 +3,13 @@ import os
 import signal
 import threading
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from cats_eye import cli, db, paths, proc, scheduler, secrets, store
 from cats_eye.clock import FakeClock, utc
-from tests.conftest import FakeKeyring
+from tests.conftest import FakeKeyring, RaisingKeyring
 
 
 def sha256(text: str) -> str:
@@ -60,9 +61,52 @@ def test_it_records_whether_it_can_read_the_password_store(home: Path, fake_keyr
     )
 
 
-def test_the_self_check_records_the_time_and_zone(home: Path):
-    from zoneinfo import ZoneInfo
+def test_a_store_that_fails_in_its_own_words_is_recorded_once_as_unavailable(
+    home: Path, raising_keyring: RaisingKeyring
+):
+    conn = db.connect(home)
+    store.set_setting(conn, "probe.sha256", sha256("token-1"))
+    store.set_setting(conn, "selfcheck.password_store", "ok")  # from a start by hand
+    clk = FakeClock(utc(2026, 12, 8, 16))
+    sched = scheduler.Scheduler(home, clk, tz=ZoneInfo("America/Los_Angeles"))
+    for _ in range(5):
+        sched.tick()
+        clk.advance(seconds=1)
+    sched.close()
+    assert store.get_setting(conn, "selfcheck.password_store") == "unavailable"
+    assert store.get_setting(conn, "selfcheck.time_zone") == "America/Los_Angeles"
+    assert raising_keyring.asked == 1  # not again at every tick
+    log = (paths.logs_dir(home) / "scheduler.log").read_text()
+    assert "could not check itself" not in log and RaisingKeyring.SAID not in log
 
+
+def test_a_self_check_that_fails_is_tried_again_an_hour_later_not_at_every_tick(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    tried: list[int] = []
+
+    def broken(self: scheduler.Scheduler) -> str:
+        tried.append(1)
+        raise RuntimeError("the self-check broke")
+
+    monkeypatch.setattr(scheduler.Scheduler, "_password_store_state", broken)
+    clk = FakeClock(utc(2026, 12, 8, 16))
+    sched = scheduler.Scheduler(home, clk, tz=ZoneInfo("America/Los_Angeles"))
+    for _ in range(5):
+        sched.tick()
+        clk.advance(seconds=1)
+    assert tried == [1]
+    clk.advance(hours=1)
+    sched.tick()
+    sched.close()
+    assert tried == [1, 1]
+    conn = db.connect(home)
+    assert store.get_setting(conn, "selfcheck.time_zone") == "America/Los_Angeles"
+    log = (paths.logs_dir(home) / "scheduler.log").read_text()
+    assert log.count("could not check itself") == 2
+
+
+def test_the_self_check_records_the_time_and_zone(home: Path):
     sched = scheduler.Scheduler(
         home, FakeClock(utc(2026, 12, 8, 16)), tz=ZoneInfo("America/Los_Angeles")
     )
