@@ -66,6 +66,12 @@ def _run(
         except sqlite3.IntegrityError:
             log.info("run %s try %s already has a runner", run_id, number)
             return 1
+    if the_run.stop_requested:
+        # Asked to stop after it was given its turn: its command is never started, and the try
+        # ends stopped, as a stop while it runs ends it.
+        log.info("run %s try %s was asked to stop before it started", run_id, number)
+        _finish(conn, run_id, number, try_id, clock, sleep, log, Outcome(None, False, True))
+        return 0
     output.parent.mkdir(parents=True, exist_ok=True)
 
     try:

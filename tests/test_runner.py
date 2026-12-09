@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from cats_eye import db, runner, store
+from cats_eye import db, proc, runner, store
 from cats_eye.clock import SystemClock
 from cats_eye.model import Job, Run, RunState, State
 from tests.builders import job
@@ -184,6 +184,31 @@ def test_a_stop_request_made_as_the_command_ends_is_kept_and_does_not_change_the
     run = store.get_run(conn, run_id)
     conn.close()
     assert run is not None and run.state == "succeeded" and run.stop_requested
+
+
+def test_a_run_asked_to_stop_before_its_command_starts_is_not_started(home, tmp_path, monkeypatch):
+    """The stop came after the scheduler gave the run its turn and before its runner began:
+    the command never starts, the try is recorded and the run ends stopped, as a stop while
+    running ends it."""
+    marker = tmp_path / "ran.txt"
+    run_id = save(home, job("a", command=script("write_later.py", marker, 0)), stop_requested=True)
+    real = proc.Child.start
+    starts = []
+
+    def counted(*args, **kwargs):
+        starts.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(proc.Child, "start", counted)
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 0
+    run = stored(home, run_id)
+    (one,) = tries_of(home, run_id)
+    assert starts == []
+    assert run.state == "stopped" and run.ended_at is not None and run.holds == ()
+    assert (one.number, one.exit_code, one.result) == (1, None, "stopped")
+    assert one.ended_at is not None
+    time.sleep(0.5)
+    assert not marker.exists()
 
 
 def test_a_missing_folder_fails_with_a_plain_reason(home):
