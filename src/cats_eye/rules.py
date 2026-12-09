@@ -244,25 +244,28 @@ def _due_for(
     )
     due.sort(key=lambda d: (d[1], d[0]))
 
-    # Each slot appears once in `due`. The catch-up rule considers the latest one not skipped.
-    # Only one run of the pass may reach the jobs after it: that one, or the latest skipped run
-    # when every run of the pass is skipped by the owner.
+    # Each slot appears once in `due`. The catch-up rule considers the latest one not skipped, or
+    # the latest one when every run of the pass is skipped by the owner. Only that run may reach
+    # the jobs after it: still busy, missed, skipped by the owner or started, in that order. The
+    # others of the pass are skipped by the owner or missed, and reach no one.
     latest = next((slot for slot, _, _ in reversed(due) if slot not in skips), None)
-    reaches_followers = latest if latest is not None or not due else due[-1][0]
+    considered = latest if latest is not None or not due else due[-1][0]
     used = {move.id for _, _, move in due if move is not None}
     made: list[Run] = []
     for slot, due_at, _ in due:
         fields: dict[str, Any]
-        if slot in skips:
+        if slot != considered and slot in skips:
             used.add(skips[slot].id)
-            done = slot != reaches_followers
-            fields = _ended(RunState.SKIPPED, SKIPPED_BY_OWNER, now, followers_done=done)
-        elif slot != latest:
+            fields = _ended(RunState.SKIPPED, SKIPPED_BY_OWNER, now, followers_done=True)
+        elif slot != considered:
             fields = _ended(RunState.MISSED, NOT_RUNNING, now, followers_done=True)
-        elif now - due_at > timedelta(seconds=job.if_missed_s):
-            fields = _ended(RunState.MISSED, NOT_RUNNING, now)
         elif busy:
             fields = _ended(RunState.SKIPPED, STILL_BUSY, now, followers_done=True)
+        elif now - due_at > timedelta(seconds=job.if_missed_s):
+            fields = _ended(RunState.MISSED, NOT_RUNNING, now)
+        elif slot in skips:
+            used.add(skips[slot].id)
+            fields = _ended(RunState.SKIPPED, SKIPPED_BY_OWNER, now)
         else:
             fields = _waiting(job, now)
         made.append(
@@ -348,15 +351,16 @@ def _following(
     job: Job, due_at: datetime, now: datetime, runs: Iterable[Run], skip_waiting: bool
 ) -> tuple[dict[str, Any], bool]:
     """The fields of a new run of a job that starts after another, and whether it used the
-    owner's skip. In this order: dropped while its earlier run is still going, reaching no one
-    and leaving the skip for the next real start; skipped by the owner; missed once its catch-up
-    time has passed; else it waits for its check or its turn."""
+    owner's skip. In this order, as for the run the catch-up rule considers: dropped while its
+    earlier run is still going, reaching no one; missed once its catch-up time has passed;
+    skipped by the owner; else it waits for its check or its turn. A start that is dropped or
+    missed leaves the skip for the job's next real start."""
     if any(r.job_key == job.key and r.state in ACTIVE for r in runs):
         return _ended(RunState.SKIPPED, STILL_BUSY, now, followers_done=True), False
-    if skip_waiting:
-        return _ended(RunState.SKIPPED, SKIPPED_BY_OWNER, now), True
     if now - due_at > timedelta(seconds=job.if_missed_s):
         return _ended(RunState.MISSED, NOT_RUNNING, now), False
+    if skip_waiting:
+        return _ended(RunState.SKIPPED, SKIPPED_BY_OWNER, now), True
     return _waiting(job, now), False
 
 

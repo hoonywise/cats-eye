@@ -416,6 +416,35 @@ def test_a_start_dropped_while_busy_does_not_use_up_the_skip():
     assert w.run("c").parent_run_id == w.run("b").id
 
 
+def test_after_downtime_a_following_job_still_busy_passes_nothing_on_missed_included():
+    w = World(
+        job("a"),
+        job("b", start=after("a")),
+        job("c", start=after("b", either_way=True)),
+        start=local(8),
+    )
+    w.request("run_now", "a", with_followers=True)
+    w.finish("a")  # b runs from 8:00, and its runner outlives cats-eye
+    w.request("run_now", "a", with_followers=True)
+    w._put(rules.finish_try(w.run("a"), w.state.jobs["a"], local(8, 30), exit_code=0))
+    w.down_until(local(12, 31))  # past the catch-up time of b's new start
+    assert [(r.state, r.reason) for r in w.runs("b")] == [
+        ("running", None),
+        ("skipped", "its earlier run had not finished"),
+    ]
+    assert w.runs("c") == []
+
+
+def test_a_missed_start_does_not_use_up_the_skip():
+    w = World(job("first", start=at("08:00")), job("next", start=after("first")), start=local(7))
+    assert w.request("skip", "next") is None
+    w.to(local(8))
+    w._put(rules.finish_try(w.run("first"), w.state.jobs["first"], local(8), exit_code=0))
+    w.down_until(local(12, 1))  # "first" ended at 8:00, past the catch-up time of "next"
+    assert (w.run("next").state, w.run("next").reason) == ("missed", "cats-eye was not running")
+    assert [c.used for c in w.state.changes] == [False]
+
+
 def test_a_following_job_that_is_still_busy_passes_nothing_on():
     w = World(
         job("a", start=every("1h")),

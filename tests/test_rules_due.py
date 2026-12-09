@@ -186,6 +186,46 @@ def test_a_start_dropped_while_busy_leaves_the_skip_of_its_slot_to_expire():
     assert (w.run("look").due_at, w.run("look").state) == (local(11), "running")
 
 
+def test_after_downtime_a_job_still_busy_passes_nothing_on_missed_included():
+    w = World(
+        job("look", start=every("1h"), if_missed_s=60),
+        job("next", start=after("look", either_way=True)),
+        start=local(8, 59),
+    )
+    w.to(local(9))  # the 9:00 run starts, and its runner outlives cats-eye
+    w.down_until(local(12, 10))  # 12:00 is past its one minute of catch-up too
+    assert [(r.due_at, r.state, r.reason, r.followers_done) for r in w.runs("look")] == [
+        (local(9), "running", None, False),
+        (local(10), "missed", "cats-eye was not running", True),
+        (local(11), "missed", "cats-eye was not running", True),
+        (local(12), "skipped", "its earlier run had not finished", True),
+    ]
+    assert w.runs("next") == []
+
+
+def test_while_busy_no_run_of_a_catch_up_pass_uses_a_skip():
+    w = World(job("look", start=every("1h")), start=local(8, 59))
+    w.to(local(9))  # the 9:00 run starts, and its runner outlives cats-eye
+    assert w.request("skip", "look") is None  # for the 10:00 run
+    w.down_until(local(11, 10))
+    assert [(r.due_at, r.state, r.reason) for r in w.runs("look")] == [
+        (local(9), "running", None),
+        (local(10), "missed", "cats-eye was not running"),
+        (local(11), "skipped", "its earlier run had not finished"),
+    ]
+    assert [c.used for c in w.state.changes] == [False]
+
+
+def test_a_skipped_run_past_its_catch_up_time_is_missed_and_leaves_the_skip():
+    w = World(job("build", start=at("08:45")), start=local(8))
+    assert w.request("skip", "build") is None
+    w.down_until(local(12, 46))
+    r = w.run("build")
+    assert (r.state, r.reason, r.followers_done) == ("missed", "cats-eye was not running", True)
+    (skip,) = w.state.changes
+    assert (skip.used, skip.expires_at) == (False, local(8, 45, day=WED))
+
+
 def test_a_start_dropped_for_overlap_ends_at_once_and_owes_nothing():
     w = World(job("look", start=every("1h")), start=local(8, 59))
     w.to(local(10))
