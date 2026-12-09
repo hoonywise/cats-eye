@@ -1,3 +1,4 @@
+import re
 import sys
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -274,6 +275,22 @@ def test_the_command_prints_a_line_per_result_and_fails_on_a_failure(  # type: i
     assert any(line.startswith("ok    Python:") for line in out)
     assert any(line.startswith("FAIL  Scheduler:") for line in out)
     assert any(line.startswith("WARN  ") for line in out)
+
+
+def test_a_data_folder_that_cannot_be_made_is_one_failed_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "notes.txt").write_text("a file, not a folder")
+    folder = tmp_path / "notes.txt" / "cats-eye"
+    code = cli.main(["--home", str(folder), "doctor"], clock=FakeClock(NOW))
+    captured = capsys.readouterr()
+    assert code == 1 and captured.err == ""
+    # The error's class differs by system (NotADirectoryError on a Mac); never its text.
+    assert re.fullmatch(
+        rf"FAIL  Data folder: {re.escape(str(folder))} cannot be made \(\w+Error\); "
+        r"choose another folder with --home\n",
+        captured.out,
+    )
 
 
 def test_the_command_returns_0_when_nothing_failed(  # type: ignore[no-untyped-def]

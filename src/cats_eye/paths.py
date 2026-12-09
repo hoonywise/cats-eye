@@ -17,12 +17,17 @@ def default_home(platform: str, env: Mapping[str, str], user_home: Path) -> Path
     return user_home / ".local" / "share" / "cats-eye"
 
 
-def home(override: str | None = None) -> Path:
+def chosen_home(override: str | None = None) -> Path:
     """The data folder as a full path: the option, else CATS_EYE_HOME, else the default. A relative
-    one is taken from the current folder (links are kept as they are). Created if missing."""
+    one is taken from the current folder (links are kept as they are). Not created."""
     chosen = override or os.environ.get("CATS_EYE_HOME")
     folder = Path(chosen) if chosen else default_home(sys.platform, os.environ, Path.home())
-    folder = folder.absolute()
+    return folder.absolute()
+
+
+def home(override: str | None = None) -> Path:
+    """The data folder (chosen_home), created if missing."""
+    folder = chosen_home(override)
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 

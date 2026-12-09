@@ -187,6 +187,15 @@ def _data_folder(home: Path, env: Mapping[str, str]) -> list[Result]:
     return results
 
 
+def folder_cannot_be_made(folder: Path, error: OSError) -> Result:
+    """The one result when the data folder cannot be made, so nothing else can be checked. It
+    names the error's class only."""
+    return _fail(
+        f"Data folder: {folder} cannot be made ({type(error).__name__}); "
+        "choose another folder with --home"
+    )
+
+
 def _time_zone(tz: tzinfo | None) -> tuple[tzinfo, list[Result]]:
     """The zone to show times in, and the result. UTC stands in when the PC's zone is unreadable."""
     try:

@@ -58,3 +58,9 @@ def test_a_full_path_does_not_resolve_links(tmp_path: Path, monkeypatch):
         pytest.skip("this account cannot make a link")
     monkeypatch.chdir(tmp_path)
     assert paths.home("link") == Path.cwd() / "link"
+
+
+def test_the_chosen_folder_is_a_full_path_and_is_not_created(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert paths.chosen_home("data") == Path.cwd() / "data"
+    assert not (tmp_path / "data").exists()
