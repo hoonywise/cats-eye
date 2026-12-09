@@ -46,10 +46,16 @@ def default_run(args: Sequence[str]) -> tuple[int, bytes]:
 def _decode(data: bytes, platform: str) -> str:
     if platform == "win32":
         try:
-            return data.decode("oem")
+            return data.decode("oem", errors="replace")
         except LookupError:
             pass
     return data.decode("utf-8", errors="replace")
+
+
+def _windows_program(*parts: str) -> str:
+    """A program of Windows's own, by its full path: by a bare name Windows would look in the
+    current folder first."""
+    return str(Path(os.environ.get("SystemRoot", r"C:\Windows"), "System32", *parts))
 
 
 def _ok(text: str) -> Result:
@@ -161,7 +167,8 @@ def _signature(run: Run, platform: str) -> list[Result]:
         return []
     path = sys.executable.replace("'", "''")
     command = f"(Get-AuthenticodeSignature -LiteralPath '{path}').Status"
-    code, out = run(["powershell.exe", "-NoProfile", "-Command", command])
+    powershell = _windows_program("WindowsPowerShell", "v1.0", "powershell.exe")
+    code, out = run([powershell, "-NoProfile", "-Command", command])
     status = _decode(out, platform).strip()
     if code == 0 and status == "Valid":
         return [_ok("Python signature: this Python is signed")]
@@ -232,7 +239,7 @@ def _keeper(conn: sqlite3.Connection, clock: Clock, platform: str) -> list[Resul
 def _task(home: Path, run: Run, platform: str) -> list[Result]:
     if platform != "win32":
         return [_warn("Keep-alive task: the keep-alive is set up on Windows only for now")]
-    code, out = run(["schtasks", "/Query", "/TN", TASK_NAME, "/XML"])
+    code, out = run([_windows_program("schtasks.exe"), "/Query", "/TN", TASK_NAME, "/XML"])
     xml: str | None = None
     if code == 0:
         lines = _decode(out, platform).lstrip("﻿").splitlines()

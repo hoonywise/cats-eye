@@ -214,7 +214,7 @@ def _windows_run(signature: str = "Valid", task: str | None = GOOD):  # type: ig
 
     def run(args):  # type: ignore[no-untyped-def]
         calls.append(list(args))
-        if args[0] == "powershell.exe":
+        if Path(args[0]).name == "powershell.exe":
             return 0, signature.encode()
         if task is None:
             return 1, b"ERROR: The system cannot find the file specified."
@@ -236,14 +236,26 @@ def test_on_other_systems_the_signature_is_skipped_and_the_task_is_a_warning(  #
     ]
 
 
-def test_a_signed_python_and_a_good_task_on_windows(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+def test_a_signed_python_and_a_good_task_on_windows(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SystemRoot", r"D:\Win")
     run = _windows_run()
     results = doctor.checks(home, FakeClock(NOW), platform="win32", run=run)
     assert any(r.level == "ok" and r.text.startswith("Python signature") for r in results)
     task_levels = [r.level for r in results if r.text.startswith("Keep-alive task")]
     assert task_levels and "fail" not in task_levels
-    assert run.calls[0][0] == "powershell.exe" and sys.executable in run.calls[0][-1]  # type: ignore[attr-defined]
-    assert run.calls[1] == ["schtasks", "/Query", "/TN", "cats-eye keep-alive", "/XML"]  # type: ignore[attr-defined]
+    # By full path: by a bare name Windows would look in the current folder first.
+    system32 = Path(r"D:\Win", "System32")
+    powershell = str(system32 / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+    assert run.calls[0][0] == powershell and sys.executable in run.calls[0][-1]  # type: ignore[attr-defined]
+    assert run.calls[1] == [  # type: ignore[attr-defined]
+        str(system32 / "schtasks.exe"),
+        "/Query",
+        "/TN",
+        "cats-eye keep-alive",
+        "/XML",
+    ]
 
 
 def test_an_unsigned_python_fails(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]

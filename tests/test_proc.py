@@ -25,6 +25,21 @@ def try_lock_in_another_process(path: Path) -> str:
     return done.stdout.strip()
 
 
+def lock_soon(path: Path) -> proc.Lock:
+    """The lock at path, waited for: Windows frees the lock of a process that has ended "when
+    resources allow", not at once. Fails the test if it is still held after 10 seconds."""
+    got: list[proc.Lock] = []
+
+    def taken() -> bool:
+        lock = proc.Lock.acquire(path)
+        if lock is not None:
+            got.append(lock)
+        return lock is not None
+
+    wait_until(taken)
+    return got[0]
+
+
 def test_output_goes_to_the_file(tmp_path: Path):
     out = tmp_path / "out.log"
     child = proc.Child.start(
@@ -135,7 +150,7 @@ def test_the_lock_ends_with_its_process(tmp_path: Path):
     wait_until(lambda: try_lock_in_another_process(tmp_path / "lock") == "refused")
     holder.kill()
     holder.wait()
-    assert proc.Lock.acquire(tmp_path / "lock") is not None
+    lock_soon(tmp_path / "lock").release()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
@@ -153,6 +168,62 @@ def test_when_windows_refuses_to_let_the_child_leave_it_still_starts(
     monkeypatch.setattr(subprocess, "Popen", refuse_breakaway)
     got = proc.spawn_detached([sys.executable, "-c", "pass"], tmp_path / "log")
     assert got.pid > 0 and got.left_parent_group is False
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="job objects exist on Windows only")
+def test_on_windows_a_started_command_is_in_a_job_object_of_its_own(tmp_path: Path):
+    assert sys.platform == "win32"  # tells type checkers the Windows-only names below exist
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.IsProcessInJob.argtypes = (
+        wintypes.HANDLE,
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.BOOL),
+    )
+    kernel32.IsProcessInJob.restype = wintypes.BOOL
+    child = proc.Child.start(
+        script("sleep_then_exit.py", 60, 0),
+        cwd=str(tmp_path),
+        env=os.environ,
+        output=tmp_path / "out.log",
+    )
+    try:
+        # Without a job object kill_tree falls back to taskkill, and the tree tests pass anyway.
+        assert child._job is not None
+        inside = wintypes.BOOL()
+        handle = int(child._popen._handle)  # pyright: ignore[reportAttributeAccessIssue]
+        assert kernel32.IsProcessInJob(handle, child._job, ctypes.byref(inside))
+        assert inside.value
+    finally:
+        child.kill_tree()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="job objects exist on Windows only")
+def test_on_windows_the_job_object_alone_ends_the_whole_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    assert sys.platform == "win32"  # tells type checkers the Windows-only names below exist
+    fell_back: list[int] = []
+    monkeypatch.setattr(proc, "_taskkill_tree", fell_back.append)  # the fall-back does nothing
+    pidfile = tmp_path / "grandchild.pid"
+    child = proc.Child.start(
+        f'{PY} "{SCRIPTS / "grandchild.py"}" "{pidfile}"',
+        cwd=str(tmp_path),
+        env=os.environ,
+        output=tmp_path / "out.log",
+    )
+    try:
+        assert child._job is not None
+        wait_until(pidfile.exists)
+        grandchild = int(pidfile.read_text())
+        child.kill_tree()
+        assert fell_back == [] and child.poll() is not None
+        wait_until(lambda: not is_alive(grandchild), seconds=5)
+    finally:
+        monkeypatch.undo()  # the fall-back is back, so a failure above leaves nothing running
+        child.kill_tree()
 
 
 def test_poll_gives_the_exit_code(tmp_path: Path):
@@ -210,8 +281,8 @@ def test_the_lock_is_not_handed_down_to_processes_its_holder_starts(tmp_path: Pa
         holder.kill()
         holder.wait()
     try:
-        held = proc.Lock.acquire(lock)
-        assert held is not None and is_alive(started)
+        held = lock_soon(lock)  # never, if the child had been handed the lock
+        assert is_alive(started)
         held.release()
     finally:
         os.kill(started, signal.SIGTERM)
