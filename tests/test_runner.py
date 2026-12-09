@@ -245,3 +245,22 @@ def test_an_unexpected_error_ends_the_command_before_it_leaves(home, tmp_path, m
     with pytest.raises(RuntimeError, match="database went away"):
         runner.run(home, run_id, SystemClock(), poll_every=0.05)
     assert not is_alive(int(pidfile.read_text()))
+
+
+def test_a_failed_final_write_is_rolled_back_whole_and_the_error_is_not_swallowed(
+    home, monkeypatch
+):
+    run_id = save(home, job("a", command=script("exit_with.py", 0)))
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("the write failed")
+
+    monkeypatch.setattr(store, "save_run", broken)
+    with pytest.raises(RuntimeError, match="the write failed"):
+        runner.run(home, run_id, SystemClock(), poll_every=0.05)
+    (one,) = tries_of(home, run_id)
+    assert one.ended_at is None and one.result is None  # end_try was rolled back with it
+    conn = db.connect(home)
+    run = store.get_run(conn, run_id)
+    conn.close()
+    assert run is not None and run.state == "running"

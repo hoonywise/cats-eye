@@ -82,6 +82,11 @@ def connect(home: Path) -> sqlite3.Connection:
 
 @contextmanager
 def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """One transaction. Inside one that is already open it joins it: only the outermost block
+    begins and commits, and an error anywhere rolls everything back."""
+    if conn.in_transaction:
+        yield conn
+        return
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn

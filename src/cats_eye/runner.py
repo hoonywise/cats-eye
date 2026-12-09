@@ -43,26 +43,27 @@ def _run(
     sleep: Callable[[float], None],
     log: logging.Logger,
 ) -> int:
-    the_run = store.get_run(conn, run_id)
-    if the_run is None or the_run.state is not RunState.RUNNING:
-        log.info("run %s is not running, so there is nothing to run", run_id)
-        return 1
-    job = store.get_job(conn, the_run.job_key)
-    if job is None:
-        log.error("run %s belongs to the unknown job %s", run_id, the_run.job_key)
-        return 1
-    number = the_run.tries_used
-    output = paths.output_dir(home, run_id) / f"try-{number}.log"
+    with db.transaction(conn):
+        the_run = store.get_run(conn, run_id)
+        if the_run is None or the_run.state is not RunState.RUNNING:
+            log.info("run %s is not running, so there is nothing to run", run_id)
+            return 1
+        job = store.get_job(conn, the_run.job_key)
+        if job is None:
+            log.error("run %s belongs to the unknown job %s", run_id, the_run.job_key)
+            return 1
+        number = the_run.tries_used
+        output = paths.output_dir(home, run_id) / f"try-{number}.log"
+        started = clock.now()
+        try:
+            try_id = store.add_try(
+                conn, run_id, number, started, output.relative_to(home).as_posix()
+            )
+        except sqlite3.IntegrityError:
+            log.info("run %s try %s already has a runner", run_id, number)
+            return 1
     output.parent.mkdir(parents=True, exist_ok=True)
-    started = clock.now()
-    try:
-        try_id = store.add_try(conn, run_id, number, started, output.relative_to(home).as_posix())
-    except sqlite3.IntegrityError:
-        log.info("run %s try %s already has a runner", run_id, number)
-        return 1
 
-    exit_code: int | None = None
-    timed_out = stopped = False
     try:
         child = proc.Child.start(
             job.command, cwd=job.folder, env={**os.environ, **job.env}, output=output
@@ -71,15 +72,16 @@ def _run(
         with open(output, "ab") as out:
             out.write(f"{problem}\n".encode())
         log.warning("run %s try %s could not start: %s", run_id, number, problem)
-    else:
-        try:
-            exit_code, timed_out, stopped = _watch(
-                conn, child, run_id, job.too_long_s, started, clock, poll_every, beat_every, sleep
-            )
-        except BaseException:
-            child.kill_tree()  # no job may keep running once its run can no longer be recorded
-            raise
-    _finish(conn, run_id, number, try_id, clock, exit_code, timed_out, stopped, log)
+        _finish(conn, run_id, number, try_id, clock, None, False, False, log)
+        return 0
+    try:
+        exit_code, timed_out, stopped = _watch(
+            conn, child, run_id, job.too_long_s, started, clock, poll_every, beat_every, sleep
+        )
+        _finish(conn, run_id, number, try_id, clock, exit_code, timed_out, stopped, log)
+    except BaseException:
+        child.kill_tree()  # no job may keep running once its run can no longer be recorded
+        raise
     return 0
 
 
@@ -130,16 +132,18 @@ def _finish(
     The run is written only while it is still running this try: if the scheduler judged it
     interrupted, or it has been started again, the try is recorded and the run left as it is."""
     now = clock.now()
-    fresh = store.get_run(conn, run_id)
-    assert fresh is not None  # runs are never deleted
-    job = store.get_job(conn, fresh.job_key)
-    assert job is not None  # a removed job keeps its row
-    ended = rules.finish_try(
-        fresh, job, now, exit_code=exit_code, timed_out=timed_out, stopped=stopped
-    )
-    result = RunState.FAILED if ended.state is RunState.RETRYING else ended.state
-    store.end_try(conn, try_id, now, exit_code, result.value)
-    if store.save_run(conn, ended, only_if_try=number):
+    with db.transaction(conn):
+        fresh = store.get_run(conn, run_id)
+        assert fresh is not None  # runs are never deleted
+        job = store.get_job(conn, fresh.job_key)
+        assert job is not None  # a removed job keeps its row
+        ended = rules.finish_try(
+            fresh, job, now, exit_code=exit_code, timed_out=timed_out, stopped=stopped
+        )
+        result = RunState.FAILED if ended.state is RunState.RETRYING else ended.state
+        store.end_try(conn, try_id, now, exit_code, result.value)
+        written = store.save_run(conn, ended, only_if_try=number)
+    if written:
         log.info("run %s try %s ended: %s", run_id, number, ended.state.value)
     else:
         log.info("run %s try %s ended (%s), but the run had moved on", run_id, number, result)

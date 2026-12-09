@@ -98,3 +98,28 @@ def test_a_database_from_a_newer_cats_eye_is_refused(home):
     db.connect(home).execute("PRAGMA user_version = 99")
     with pytest.raises(db.NewerDatabase):
         db.connect(home)
+
+
+def test_blocks_inside_a_transaction_commit_together(home):
+    writer, reader = db.connect(home), db.connect(home)
+    with db.transaction(writer):
+        with db.transaction(writer):
+            writer.execute("INSERT INTO settings VALUES ('a', '1')")
+        assert writer.in_transaction  # the inner block did not commit
+        with db.transaction(writer):
+            writer.execute("INSERT INTO settings VALUES ('b', '2')")
+        assert reader.execute("SELECT count(*) FROM settings").fetchone()[0] == 0
+    assert reader.execute("SELECT count(*) FROM settings").fetchone()[0] == 2
+    assert not writer.in_transaction
+
+
+def test_an_error_after_an_inner_block_rolls_back_both(home):
+    conn = db.connect(home)
+    with pytest.raises(RuntimeError, match="boom"), db.transaction(conn):
+        with db.transaction(conn):
+            conn.execute("INSERT INTO settings VALUES ('a', '1')")
+        with db.transaction(conn):
+            conn.execute("INSERT INTO settings VALUES ('b', '2')")
+            raise RuntimeError("boom")
+    assert conn.execute("SELECT count(*) FROM settings").fetchone()[0] == 0
+    assert not conn.in_transaction
