@@ -2,6 +2,7 @@ import sqlite3
 import threading
 import time
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -152,9 +153,42 @@ def test_plain_values_are_added_to_the_environment(home):
     assert b"west" in output_of(home, run)
 
 
+class SteppedClock:
+    """A wall clock that reads `start` once, then `start + seconds` ever after: one stepped by a
+    time sync, or a whole-second clock that turned over, just after the run began."""
+
+    def __init__(self, seconds: int) -> None:
+        self._start = SystemClock().now()
+        self._seconds = seconds
+        self._read = False
+
+    def now(self):
+        if not self._read:
+            self._read = True
+            return self._start
+        return self._start + timedelta(seconds=self._seconds)
+
+
+def test_a_time_limit_is_not_cut_short_by_the_wall_clock(home):
+    run_id = save(home, job("a", command=script("sleep_then_exit.py", 1, 0), too_long_s=5))
+    assert runner.run(home, run_id, SteppedClock(5), poll_every=0.05) == 0
+    assert stored(home, run_id).state == "succeeded"
+
+
+def test_a_time_limit_is_measured_on_the_monotonic_clock_it_is_given(home):
+    run_id = save(home, job("a", command=script("sleep_then_exit.py", 60, 0), too_long_s=3))
+    ticks = iter(range(1000))  # each reading one second later
+    code = runner.run(
+        home, run_id, SystemClock(), poll_every=0.05, monotonic=lambda: float(next(ticks))
+    )
+    (one,) = tries_of(home, run_id)
+    assert code == 0 and stored(home, run_id).state == "timed_out"
+    assert one.result == "timed_out"
+
+
 def test_too_long_stops_the_whole_tree(home, tmp_path):
     pidfile = tmp_path / "grandchild.pid"
-    run = ran(home, job("a", command=script("grandchild.py", pidfile), too_long_s=1))
+    run = ran(home, job("a", command=script("grandchild.py", pidfile), too_long_s=3))
     (one,) = tries_of(home, run.id)
     assert run.state == "timed_out" and one.result == "timed_out"
     wait_until(lambda: pidfile.exists())
@@ -281,7 +315,7 @@ def test_a_runner_whose_run_was_called_interrupted_ends_its_command_and_steps_as
     run = ran(
         home,
         job("a", command=script("grandchild.py", pidfile)),
-        interrupt_after=1.0,
+        interrupt_after=3.0,  # time for two Pythons to start, even on a slow PC
         beat_every=0.1,
     )
     (one,) = tries_of(home, run.id)
@@ -300,7 +334,7 @@ def test_a_runner_whose_run_was_started_again_ends_its_command_and_leaves_the_ne
     def start_again(conn: sqlite3.Connection) -> None:
         conn.execute("UPDATE runs SET tries_used = 2 WHERE id = ?", (run_id,))
 
-    thread = later(home, 1.0, start_again)
+    thread = later(home, 3.0, start_again)  # time for two Pythons to start, even on a slow PC
     code = runner.run(home, run_id, SystemClock(), poll_every=0.05, beat_every=0.1)
     thread.join()
     run = stored(home, run_id)
