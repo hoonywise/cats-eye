@@ -7,7 +7,9 @@ when a run starts, so the plan is the one the scheduler follows when the day goe
 
 - A run ends its job's usual length after its try started, with exit code 0. A watcher (a repeat
   "until it succeeds" with "not yet" codes) ends with its lowest "not yet" code instead: it is
-  assumed to keep saying "not yet". A run with no usual length never ends.
+  assumed to keep saying "not yet". A run whose usual length is longer than its job's time limit
+  is stopped at the limit and times out, as the runner would stop it. A run with no usual length
+  never ends.
 - A check passes the moment it is asked.
 - No runner vanishes: in the copy, every running run's heartbeat is beyond the end of the plan,
   so the rules never call it interrupted and `rules.next_time` does not step once a minute.
@@ -122,15 +124,20 @@ class _Day:
         self.ends: dict[int, datetime] = {}  # run id -> the moment it ends in the plan
         self.longer: set[int] = set()  # runs already past their expected end at `now`
         self.waited: set[int] = set()  # runs seen waiting their turn once a tick had settled
+        self.timing_out: set[int] = set()  # runs stopped at their job's time limit
         self.ticks = 0
 
     # ------------------------------------------------------------ playing
 
     def expect_end(self, run: Run, since: datetime) -> None:
-        """A running run ends its usual length after `since`, or just ahead of now once past it."""
-        length = self._length(run.job_key)
-        if length is None:
+        """A running try ends its length after `since` (`_try_length`), or just ahead of now once
+        past that."""
+        found = self._try_length(run.job_key)
+        if found is None:
             return
+        length, times_out = found
+        if times_out:
+            self.timing_out.add(run.id)
         end = since + length
         if end < self.now:
             end = self.now + _PAST_ITS_END
@@ -165,7 +172,8 @@ class _Day:
         if run.state is not RunState.RUNNING or end is None or end > moment:
             return run
         job = self.state.jobs[run.job_key]  # a run with an expected end has a job (`_length`)
-        return rules.finish_try(run, job, moment, exit_code=_exit_code(job))
+        timed_out = run.id in self.timing_out
+        return rules.finish_try(run, job, moment, exit_code=_exit_code(job), timed_out=timed_out)
 
     def _tick(self, moment: datetime) -> list[Effect]:
         self.ticks += 1
@@ -174,8 +182,8 @@ class _Day:
         self.state, effects = rules.tick(self.state, moment, self.tz)
         started = {e.run_id for e in effects if isinstance(e, StartTry)}
         for run in self.state.runs:
-            if run.id in started and (length := self._length(run.job_key)) is not None:
-                self.ends[run.id] = moment + length
+            if run.id in started:
+                self.expect_end(run, moment)  # never past its end: `moment` is not before now
             if run.state is RunState.WAITING_TURN:
                 # A settled tick starts every run whose shared things are free, so a run still
                 # waiting its turn is waiting for something shared.
@@ -205,15 +213,21 @@ class _Day:
                     run.job_key, state, run.started_at, self.ends.get(run.id), note, run.due_at
                 )
             )
-        with_items = {item.job_key for item in found}
-        for key, job in self.given.jobs.items():
-            if job.on and isinstance(job.start, After) and key not in with_items:
-                note = (
-                    NO_ESTIMATE
-                    if self._length(key) is None
-                    else f"after {self._name(job.start.job)}"
-                )
+        listed = {item.job_key for item in found}
+        follows = {
+            key: job.start.job
+            for key, job in self.given.jobs.items()
+            if job.on and isinstance(job.start, After) and key not in listed
+        }
+        # A job that gets no run waits on the plan only if the job it follows is in the plan,
+        # with a run or, further down a chain, waiting the same way. A job after one that has
+        # run for the day, is off or runs by hand is not waiting on today's plan.
+        while ready := [key for key, earlier in follows.items() if earlier in listed]:
+            for key in ready:
+                earlier = follows.pop(key)
+                note = NO_ESTIMATE if self._length(key) is None else f"after {self._name(earlier)}"
                 found.append(PlanItem(key, PLANNED, None, None, note))
+                listed.add(key)
         return sorted(
             found, key=lambda i: (i.start is None, i.start or self.now, self._name(i.job_key))
         )
@@ -250,6 +264,18 @@ class _Day:
         if seconds is None or job_key not in self.given.jobs:
             return None
         return timedelta(seconds=seconds)
+
+    def _try_length(self, job_key: str) -> tuple[timedelta, bool] | None:
+        """How long a try of the job lasts in the plan, and whether it times out: its usual
+        length, or its time limit when the usual length is longer, since the runner stops it
+        there. None when it has no usual length."""
+        length = self._length(job_key)
+        if length is None:
+            return None
+        limit = self.given.jobs[job_key].too_long_s
+        if limit is not None and length > timedelta(seconds=limit):
+            return timedelta(seconds=limit), True
+        return length, False
 
     def _name(self, job_key: str) -> str:
         job = self.given.jobs.get(job_key)

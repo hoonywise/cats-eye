@@ -1,3 +1,4 @@
+import copy
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -115,7 +116,7 @@ def test_a_job_waiting_on_a_check_is_planned_at_its_due_time():
 
 def test_the_plan_does_not_change_the_state_it_is_given():
     w = morning()
-    before = w.state
+    before = copy.deepcopy(w.state)  # a copy: the state's jobs are a dict that could change
     forecast.plan(w.state, local(9, 30), local(23, 59), LA, USUAL)
     assert w.state == before
 
@@ -177,6 +178,97 @@ def test_a_run_that_ends_at_a_due_time_ends_before_that_moments_tick():
     ]
     planned = [(i.job_key, i.start, i.end) for i in items]
     assert planned == live_the_day(w, usual, until=local(23, 59))
+
+
+def test_runs_that_end_at_one_moment_all_end_before_its_tick():
+    jobs = (
+        job("first", start=at("07:50")),
+        job("second", start=at("07:50")),
+        job("zed", start=after("first"), shares=("t",)),
+        job("alpha", start=after("second"), shares=("t",)),
+    )
+    usual = {"first": 10 * MIN, "second": 10 * MIN, "zed": 10 * MIN, "alpha": 10 * MIN}
+    w = World(*jobs, start=local(7))
+    items = forecast.plan(w.state, local(7), local(23, 59), LA, usual)
+    # Both end at 8:00, so Alpha and Zed are both due at 8:00 and Alpha goes first by name. Had
+    # First ended and the rules ticked before Second ended, Zed would have gone first.
+    assert [(i.job_key, i.start, i.note) for i in items] == [
+        ("first", local(7, 50), ""),
+        ("second", local(7, 50), ""),
+        ("alpha", local(8), ""),
+        ("zed", local(8, 10), "waits its turn"),
+    ]
+    planned = [(i.job_key, i.start, i.end) for i in items]
+    assert planned == live_the_day(w, usual, until=local(23, 59))
+
+
+def test_a_job_after_one_that_has_run_for_the_day_has_no_item():
+    w = World(job("build", start=at("05:30")), job("report", start=after("build")), start=local(5))
+    w.to(local(6, 12))
+    w.finish("build")  # 5:30 to 6:12
+    w.to(local(6, 20))
+    w.finish("report")  # 6:12 to 6:20: it will not run again today
+    w.to(local(9, 30))
+    assert (
+        forecast.plan(w.state, local(9, 30), local(23, 59), LA, {"build": 60, "report": 60}) == []
+    )
+
+
+def test_a_job_after_one_that_is_off_or_runs_by_hand_has_no_item():
+    w = World(
+        job("off", start=at("10:00"), on=False),
+        job("after-off", start=after("off")),
+        job("by-hand"),
+        job("after-by-hand", start=after("by-hand")),
+        start=local(7),
+    )
+    assert forecast.plan(w.state, local(7), local(23, 59), LA, {}) == []
+
+
+def test_after_items_go_down_the_chain():
+    w = World(
+        job("a", start=at("08:00")),
+        job("c", start=after("a")),
+        job("d", start=after("c")),
+        start=local(7),
+    )
+    plan = {
+        i.job_key: i
+        for i in forecast.plan(w.state, local(7), local(23, 59), LA, {"c": 60, "d": 60})
+    }
+    assert (plan["c"].start, plan["c"].note) == (None, "after A")  # A has no estimate
+    assert (plan["d"].start, plan["d"].note) == (None, "after C")  # C has no time either
+
+
+def test_a_run_past_its_time_limit_times_out_in_the_plan():
+    jobs = (
+        job("a", start=at("08:00"), too_long_s=3600),
+        job("b", start=after("a")),  # only if it succeeded
+        job("c", start=after("a", either_way=True)),
+    )
+    usual = {"a": 2 * 60 * MIN, "b": 10 * MIN, "c": 10 * MIN}
+    w = World(*jobs, start=local(7))
+    items = forecast.plan(w.state, local(7), local(23, 59), LA, usual)
+    expected = [
+        ("a", "planned", local(8), local(9), ""),  # stopped at its limit, not at its estimate
+        ("c", "planned", local(9), local(9, 10), ""),
+        ("b", "skipped", None, None, "A timed out"),
+    ]
+    assert [(i.job_key, i.state, i.start, i.end, i.note) for i in items] == expected
+    planned = [(i.job_key, i.start, i.end) for i in items if i.start]
+    assert planned == live_the_day(w, usual, until=local(23, 59))
+
+
+def test_a_real_run_past_its_time_limit_times_out_in_the_plan():
+    w = World(
+        job("a", start=at("08:00"), too_long_s=3600), job("b", start=after("a")), start=local(7)
+    )
+    w.to(local(8, 30))
+    items = forecast.plan(w.state, local(8, 30), local(23, 59), LA, {"a": 2 * 60 * MIN, "b": 60})
+    assert [(i.job_key, i.state, i.start, i.end, i.note) for i in items] == [
+        ("a", "running", local(8), local(9), ""),
+        ("b", "skipped", None, None, "A timed out"),
+    ]
 
 
 def test_the_plan_for_a_state_with_nothing_in_it_is_empty():
@@ -324,17 +416,16 @@ def live_the_day(
     """Drive the World through the day the way the plan expects it to go.
 
     Each run ends exactly its usual length after it started; a watcher (a repeat "until it
-    succeeds" with "not yet" codes) ends with its lowest "not yet" code. A run with no usual
+    succeeds" with "not yet" codes) ends with its lowest "not yet" code. As the runner does, a
+    run whose time limit is shorter is stopped at the limit and times out. A run with no usual
     length never ends. Runs that end at the same moment end together, before the tick at that
     moment. Returns the (job_key, start, end) of each run that started, in the plan's order.
     """
     while True:
         ends = sorted(
-            (r.started_at + timedelta(seconds=length), r.id)
+            (end, r.id)
             for r in w.state.runs
-            if r.state is RunState.RUNNING
-            and r.started_at is not None
-            and (length := usual.get(r.job_key)) is not None
+            if r.state is RunState.RUNNING and (end := _lived_end(w, r, usual)) is not None
         )
         moment = rules.next_time(w.state, w.now, w.tz)
         soonest = ends[0][0] if ends else None
@@ -346,6 +437,7 @@ def live_the_day(
                     w.state.jobs[r.job_key],
                     soonest,
                     exit_code=_exit_code(w.state.jobs[r.job_key]),
+                    timed_out=_times_out(w.state.jobs[r.job_key], usual),
                 )
                 if r.id in ending
                 else r
@@ -358,18 +450,31 @@ def live_the_day(
         else:
             break
 
-    def end(r: Run, start: datetime) -> datetime | None:
-        """When it ended; for one still running at `until`, when it is due to end."""
-        if r.state not in ACTIVE:
-            return r.ended_at
-        length = usual.get(r.job_key)
-        return None if length is None else start + timedelta(seconds=length)
-
     started = sorted(
         ((r.started_at, w.state.jobs[r.job_key].name, r) for r in w.state.runs if r.started_at),
         key=lambda found: found[:2],
     )
-    return [(r.job_key, start, end(r, start)) for start, _, r in started]
+    # an ended run's end; for one still running at `until`, when it is due to end
+    return [
+        (r.job_key, start, r.ended_at if r.state not in ACTIVE else _lived_end(w, r, usual))
+        for start, _, r in started
+    ]
+
+
+def _lived_end(w: World, r: Run, usual: Mapping[str, int | None]) -> datetime | None:
+    """A running run's end: its usual length, or its job's time limit when that is shorter."""
+    job = w.state.jobs[r.job_key]
+    length = usual.get(r.job_key)
+    if length is None or r.started_at is None:
+        return None
+    if job.too_long_s is not None and length > job.too_long_s:
+        length = job.too_long_s
+    return r.started_at + timedelta(seconds=length)
+
+
+def _times_out(j: Job, usual: Mapping[str, int | None]) -> bool:
+    length = usual.get(j.key)
+    return length is not None and j.too_long_s is not None and length > j.too_long_s
 
 
 def _exit_code(j: Job) -> int:
