@@ -166,15 +166,11 @@ def test_a_chain_runs_from_start_to_finish(home):
 
 def test_jobs_that_share_something_never_overlap(home, tmp_path):
     log = tmp_path / "times"
+    start = at_now()  # once: two readings can fall in two minutes
     s = scheduler_with(
         home,
         *(
-            job(
-                k,
-                command=script("mark_start_and_end.py", log, k, 0.3),
-                start=at_now(),
-                shares=("t",),
-            )
+            job(k, command=script("mark_start_and_end.py", log, k, 0.3), start=start, shares=("t",))
             for k in "ab"
         ),
     )
@@ -297,10 +293,11 @@ def test_a_removed_job_that_is_running_still_gets_its_result(home):
 def test_an_alert_is_recorded_once_and_a_mail_error_does_not_stop_the_tick(
     home, fake_keyring: FakeKeyring
 ):
+    start = at_now()  # once: two readings can fall in two minutes
     s = scheduler_with(
         home,
-        job("a", name="Dashboard refresh", command=script("exit_with.py", 3), start=at_now()),
-        job("b", command=script("exit_with.py", 0), start=at_now()),
+        job("a", name="Dashboard refresh", command=script("exit_with.py", 3), start=start),
+        job("b", command=script("exit_with.py", 0), start=start),
     )
     ticking(s, lambda: state_of(home, "a") == "failed" and state_of(home, "b") == "succeeded")
     s.tick()

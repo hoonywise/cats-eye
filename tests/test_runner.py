@@ -2,6 +2,7 @@ import sqlite3
 import threading
 import time
 from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -431,6 +432,19 @@ def test_an_unexpected_error_is_logged_with_its_traceback(home, monkeypatch):
     assert "the database went away" in log and "Traceback" in log
 
 
+class Stepping:
+    """A clock the test controls: each reading is a second after the one before, so a heartbeat
+    is due at every poll. (The system clock has whole seconds: a beat every 0.1 s on it really
+    comes once a second, and a job of one second could end before the beat after a busy one.)"""
+
+    def __init__(self, start: datetime) -> None:
+        self._now = start
+
+    def now(self) -> datetime:
+        self._now += timedelta(seconds=1)
+        return self._now
+
+
 def test_a_busy_database_during_a_heartbeat_does_not_end_the_job(home, monkeypatch):
     run_id = save(home, job("a", command=script("sleep_then_exit.py", 1, 0)))
     real = store.beat_run
@@ -443,7 +457,7 @@ def test_a_busy_database_during_a_heartbeat_does_not_end_the_job(home, monkeypat
         return real(*args, **kwargs)
 
     monkeypatch.setattr(store, "beat_run", busy_once)
-    code = runner.run(home, run_id, SystemClock(), poll_every=0.05, beat_every=0.1)
+    code = runner.run(home, run_id, Stepping(NOW), poll_every=0.05, beat_every=0.1)
     assert code == 0 and stored(home, run_id).state == "succeeded" and len(calls) > 2
     assert "database is locked" in (home / "logs" / "runner.log").read_text()
 
