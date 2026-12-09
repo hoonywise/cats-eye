@@ -130,15 +130,15 @@ def test_a_moved_run_is_not_started_twice():
 # ---------------------------------------------------------------- due runs, beyond the brief
 
 
-def test_runs_that_end_as_they_are_made_owe_the_jobs_after_them_only_when_latest():
-    w = World(job("look", start=every("1h"), if_missed_s=60), start=local(5, 30))
+def test_runs_that_end_as_they_are_made_reach_the_jobs_after_them_only_when_latest():
+    w = World(
+        job("look", start=every("1h"), if_missed_s=60),
+        job("next", start=after("look", either_way=True)),
+        start=local(5, 30),
+    )
     w.down_until(local(9, 10))  # 9:00 is past its one minute of catch-up too
-    assert [(r.state, r.followers_done, r.ended_at) for r in w.runs("look")] == [
-        ("missed", True, local(9, 10)),
-        ("missed", True, local(9, 10)),
-        ("missed", True, local(9, 10)),
-        ("missed", False, local(9, 10)),
-    ]
+    assert [(r.state, r.ended_at) for r in w.runs("look")] == [("missed", local(9, 10))] * 4
+    assert [r.parent_run_id for r in w.runs("next")] == [w.runs("look")[-1].id]
 
 
 def test_a_skipped_run_that_is_not_the_latest_of_its_pass_owes_nothing():
@@ -253,14 +253,19 @@ def test_how_often_tick_runs_does_not_change_the_result():
 
 
 def test_a_skip_takes_todays_moved_run_even_after_its_rule_time():
-    w = World(job("build", start=at("08:45")), start=local(8))
+    w = World(
+        job("build", start=at("08:45")),
+        job("load", start=after("build", either_way=True)),
+        start=local(8),
+    )
     w.request("move", "build", to="10:30")
     w.to(local(9))
     assert w.request("skip", "build") is None
     w.to(local(10, 30))
-    assert [(r.slot, r.due_at, r.state, r.reason, r.followers_done) for r in w.runs("build")] == [
-        (local(8, 45), local(10, 30), "skipped", "skipped by the owner", False)
+    assert [(r.slot, r.due_at, r.state, r.reason) for r in w.runs("build")] == [
+        (local(8, 45), local(10, 30), "skipped", "skipped by the owner")
     ]
+    assert w.run("load").parent_run_id == w.run("build").id  # it reaches the jobs after it
     w.to(local(8, 45, day=WED))
     assert w.run("build").state == "running"
 

@@ -57,6 +57,15 @@ def test_a_run_slot_is_unique_per_job_but_free_without_a_slot(home):
         conn.execute(insert, ("s1",))
 
 
+def test_a_run_holds_nothing_unless_it_says_so(home):
+    conn = db.connect(home)
+    conn.execute(
+        "INSERT INTO runs (job_key, origin, due_at, state, created_at)"
+        " VALUES ('j', 'schedule', 't', 'running', 't')"
+    )
+    assert conn.execute("SELECT holds FROM runs").fetchone()[0] == "[]"
+
+
 def test_three_processes_share_the_file(home):
     db.connect(home)
     children = [

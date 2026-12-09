@@ -158,7 +158,21 @@ def test_run_again_if_interrupted_happens_once():
     assert (w.run("a").state, w.run("a").tries_used) == ("running", 2)
     w.runner_dies("a")
     w.to(local(8, 47))
-    assert w.run("a").state == "interrupted"
+    r = w.run("a")
+    assert r.state == "interrupted"
+    # Alerts are kept once per kind and run, so the rerun has its own kind.
+    assert alerts(w) == [Alert("rerun", r.id, "a"), Alert("interrupted", r.id, "a")]
+
+
+def test_a_rerun_is_told_only_when_the_job_emails_about_interruptions():
+    w = World(
+        job("a", start=at("08:45"), if_interrupted="run_again", email=frozenset({"failed"})),
+        start=local(8),
+    )
+    w.to(local(8, 45))
+    w.runner_dies("a")
+    w.to(local(8, 46))
+    assert w.run("a").state == "running" and alerts(w) == []
 
 
 def test_nothing_is_judged_in_the_first_minute_after_waking():  # the PC slept for two hours
@@ -229,6 +243,66 @@ def test_what_a_waiting_run_claims_does_not_hold_up_other_things():
         "other": "running",
         "free": "running",
     }
+
+
+# ---------------------------------------------------------------- what a run holds
+
+
+def test_a_run_holds_what_its_job_shares_while_it_runs():
+    w = World(job("a", start=at("08:45"), shares=("t", "u")), start=local(8))
+    w.to(local(8, 45))
+    assert w.run("a").holds == ("t", "u")
+
+
+@pytest.mark.parametrize(
+    "ending, tries_used, state",
+    [
+        (dict(exit_code=0), 1, "succeeded"),
+        (dict(exit_code=75), 1, "not_yet"),
+        (dict(exit_code=1), 1, "retrying"),
+        (dict(exit_code=1), 2, "failed"),
+        (dict(exit_code=1, timed_out=True), 1, "timed_out"),
+        (dict(exit_code=1, stopped=True), 1, "stopped"),
+    ],
+)
+def test_a_run_holds_nothing_once_its_try_ends(ending, tries_used, state):
+    j = job("a", not_yet=frozenset({75}), tries=1, retry_wait_s=300, shares=("t",))
+    running = Run(
+        1,
+        "a",
+        "schedule",
+        local(8),
+        RunState.RUNNING,
+        local(8),
+        started_at=local(8),
+        tries_used=tries_used,
+        holds=("t",),
+    )
+    done = rules.finish_try(running, j, local(9), **ending)
+    assert (done.state, done.holds) == (state, ())
+
+
+def test_an_interrupted_run_holds_nothing():
+    w = World(job("a", start=at("08:45"), shares=("t",)), start=local(8))
+    w.to(local(8, 45))
+    w.runner_dies("a")
+    w.to(local(8, 46))
+    assert (w.run("a").state, w.run("a").holds) == ("interrupted", ())
+
+
+def test_a_run_put_back_in_line_after_an_interruption_holds_nothing():
+    w = World(
+        job("a", shares=("t",), if_interrupted="run_again"),
+        job("b", start=at("08:45"), shares=("t",), waits_for=READY),
+        start=local(8, 40),
+    )
+    w.to(local(8, 45, 30))  # b waits for its check
+    w.request("run_now", "a", with_followers=False)  # a takes t
+    w.check("b", True)  # b waits its turn behind a, though it was due first
+    w.runner_dies("a")
+    w.to(local(8, 46, 30))
+    assert w.states() == {"a": "waiting_turn", "b": "running"} and w.run("a").holds == ()
+    assert alerts(w) == [Alert("rerun", w.run("a").id, "a")]
 
 
 # ---------------------------------------------------------------- tries, beyond the brief
@@ -347,6 +421,16 @@ def test_a_run_that_already_started_is_not_late():
     assert w.run("a").state == "waiting_turn" and alerts(w) == []
 
 
+def test_a_catch_up_run_is_late_only_an_hour_after_cats_eye_came_back():
+    slow = Check("ready", every_s=7200, up_to_s=7200)  # asked at 8:00, then not before 10:00
+    w = World(job("a", start=at("06:00"), waits_for=slow), start=local(5))
+    w.down_until(local(8))  # 6:00 came due while cats-eye was down
+    assert w.run("a").state == "waiting_check" and alerts(w) == []  # the downtime email tells
+    assert rules.next_time(w.state, w.now, LA) == local(9)
+    w.to(local(9))
+    assert alerts(w) == [Alert("late", w.run("a").id, "a")]
+
+
 def test_a_late_start_the_job_does_not_email_about_is_still_marked():
     w = World(
         job("a", start=at("08:00"), shares=("token",)),
@@ -441,11 +525,12 @@ def test_the_world_fails_loudly_when_no_runner_can_die():
 
 
 def remove(w: World, *keys: str) -> None:
-    """The jobs are gone from the jobs file, as a reload would leave them (load_jobs is later)."""
+    """The jobs are gone, and their waiting runs are left as they were (a reload would skip
+    them): how the phases treat any run whose job no longer exists."""
     w.state = replace(w.state, jobs={k: j for k, j in w.state.jobs.items() if k not in keys})
 
 
-def test_the_runs_of_a_removed_job_share_nothing_wait_and_send_no_alerts():
+def test_the_runs_of_a_removed_job_wait_and_send_no_alerts():
     w = World(
         job("gone", start=at("08:00"), shares=("t",)),
         job("left", start=at("08:01"), shares=("t",)),
@@ -457,18 +542,18 @@ def test_the_runs_of_a_removed_job_share_nothing_wait_and_send_no_alerts():
     w.to(local(8, 2))
     w.finish("again", exit_code=1)
     remove(w, "gone", "left", "checked", "again")
-    w.to(local(8, 2))  # the tick after the reload
-    assert w.run("stays").started_at == local(8, 2)
     w.to(local(11))
     assert w.states() == {
-        "gone": "running",  # its runner is still alive
+        "gone": "running",  # its runner is still alive, and it still holds "t"
         "left": "waiting_turn",  # it does not start or claim anything
-        "stays": "running",  # what "gone" shared is free
+        "stays": "waiting_turn",
         "checked": "waiting_check",
         "again": "retrying",
     }
     assert sum(isinstance(e, AskCheck) for e in w.effects) == 1  # 8:00, before it was removed
-    assert alerts(w) == []  # "left" is never late
+    assert alerts(w) == [Alert("late", w.run("stays").id, "stays")]  # "left" is never late
+    w.finish("gone")  # "left" was due first, but it claims nothing
+    assert w.run("stays").started_at == local(11)
     assert rules.next_time(w.state, w.now, LA) == local(11, 1)  # only the heartbeats
 
 

@@ -119,6 +119,7 @@ class Run:
     late_alerted: bool = False
     rerun_after_interrupt: bool = False
     beat_at: datetime | None = None
+    holds: tuple[str, ...] = ()  # the shared things its running try took; empty otherwise
 
 
 @dataclass(frozen=True)

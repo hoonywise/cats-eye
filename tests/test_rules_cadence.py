@@ -13,13 +13,26 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from cats_eye.model import At, Check, Effect, Job, RunState, StartTry, State
-from tests.builders import LA, TUE, World, at, every, job, local
+from tests.builders import LA, TUE, World, after, at, every, job, local
 
 SEED = 20261208
 SCENARIOS = 300
 DAYS = (TUE, date(2027, 3, 13), date(2027, 11, 6))  # an ordinary night, and both clock changes
 GRID = timedelta(minutes=13)
-KINDS = ("skip", "move", "move", "check", "check", "dies", "stop", "off", "on", "down")
+KINDS = (
+    "skip",
+    "move",
+    "move",
+    "check",
+    "check",
+    "dies",
+    "stop",
+    "off",
+    "on",
+    "down",
+    "run_now",
+    "reload",
+)
 # One quiet job and nothing but changes: ticks are few, so a rule that depends on them shows.
 CHANGES_ONLY = ("skip", "move", "move", "move", "off", "off", "on", "on")
 
@@ -109,14 +122,18 @@ def _jobs(rng: random.Random) -> list[Job]:
         ),
         job(
             "c",
-            start=every(rng.choice(("4h", "6h", "8h"))),
+            start=every(rng.choice(("4h", "6h", "8h")), until_success=rng.random() < 0.3),
             shares=rng.choice(((), ("token",))),
             not_yet=frozenset({75}),
             if_interrupted=rng.choice(("leave", "run_again")),
         ),
     ]
     # Fewer jobs mean fewer ticks between the moments that matter, where cadence bugs hide.
-    return sorted(rng.sample(jobs, rng.choice((1, 1, 2, 3))), key=lambda j: j.key)
+    chosen = sorted(rng.sample(jobs, rng.choice((1, 1, 2, 3))), key=lambda j: j.key)
+    if rng.random() < 0.5:  # and sometimes a job that starts after one of them
+        rule = after(rng.choice(chosen).key, either_way=rng.random() < 0.5)
+        chosen.append(job("d", start=rule, shares=rng.choice(((), ("token",)))))
+    return chosen
 
 
 def _events(rng: random.Random, jobs: list[Job], start: datetime) -> list[Event]:
@@ -138,14 +155,26 @@ def _events(rng: random.Random, jobs: list[Job], start: datetime) -> list[Event]
             args["down"] = rng.choice((0, 0, rng.randrange(1, 120)))
         if kind == "down":
             args["minutes"] = rng.randrange(5, 6 * 60)
+        if kind == "run_now":
+            args["with_followers"] = rng.random() < 0.5
+        if kind == "reload":
+            args["shares"] = rng.choice(((), ("token",), ("token", "printer")))
         events.append((moment, kind, key, args))
     return sorted(events, key=lambda e: e[0])
 
 
 def _do(w: Played, kind: str, key: str, args: dict[str, Any]) -> str | None:
     """Carry out one event; the answer to a request, or a note of what happened."""
-    if kind in ("skip", "move", "stop"):
+    if kind in ("skip", "move", "stop", "off", "on", "run_now"):
         return w.request(kind, key, **args)
+    if kind == "reload":  # new shares for a running job when there is one: what it holds stays
+        running = [r.job_key for r in w.state.runs if r.state is RunState.RUNNING]
+        target = running[0] if running else key
+        jobs = [
+            replace(j, shares=args["shares"]) if j.key == target else j
+            for j in w.state.jobs.values()
+        ]
+        return w.load(*jobs)
     if kind == "down":
         w.down_until(w.now + timedelta(minutes=args["minutes"]))
         return "back"
@@ -158,17 +187,7 @@ def _do(w: Played, kind: str, key: str, args: dict[str, Any]) -> str | None:
         if args["down"]:
             w.down_until(w.now + timedelta(minutes=args["down"]))
         return f"{alive[0].job_key} died"
-    if kind == "off" and w.state.jobs[key].on:
-        _set_job(w, replace(w.state.jobs[key], on=False))
-        return "off"
-    if kind == "on" and not w.state.jobs[key].on:
-        _set_job(w, replace(w.state.jobs[key], on=True, on_since=w.now))
-        return "on"
     return None
-
-
-def _set_job(w: Played, changed: Job) -> None:
-    w.state = replace(w.state, jobs={**w.state.jobs, changed.key: changed})
 
 
 def _settled(state: State) -> State:

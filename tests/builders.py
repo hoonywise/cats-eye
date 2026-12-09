@@ -140,6 +140,7 @@ class World:
         return refused
 
     def load(self, *jobs: Job) -> str | None:
+        """Load these jobs as a jobs file that declares every shared thing they use."""
         shared: dict[str, str | None] = {thing: None for j in jobs for thing in j.shares}
         file = jobsfile.to_dict(JobsFile(jobs={j.key: j for j in jobs}, shared=shared))
         return self.request("load_jobs", file=file)

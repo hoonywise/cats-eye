@@ -21,7 +21,8 @@ CREATE TABLE runs (
   created_at TEXT NOT NULL, started_at TEXT, ended_at TEXT, tries_used INTEGER NOT NULL DEFAULT 0,
   check_next_at TEXT, check_deadline TEXT, retry_at TEXT,
   stop_requested INTEGER NOT NULL DEFAULT 0, late_alerted INTEGER NOT NULL DEFAULT 0,
-  rerun_after_interrupt INTEGER NOT NULL DEFAULT 0, beat_at TEXT);
+  rerun_after_interrupt INTEGER NOT NULL DEFAULT 0, beat_at TEXT,
+  holds TEXT NOT NULL DEFAULT '[]');
 CREATE UNIQUE INDEX runs_slot ON runs(job_key, slot) WHERE slot IS NOT NULL;
 CREATE INDEX runs_state ON runs(state);
 CREATE INDEX runs_due ON runs(due_at);
