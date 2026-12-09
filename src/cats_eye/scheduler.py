@@ -286,8 +286,9 @@ class Scheduler:
 
     def _fail_unstarted(self, run_id: int, why: str, now: datetime) -> None:
         """End the try of a run whose runner could not be started as `rules.finish_try` ends a
-        command that could not start, so the job's tries apply; a run that ends gets the reason.
-        Only while the run is still on that try. A run whose job cannot be found is failed."""
+        command that could not start, so the job's tries apply; a run that fails gets the reason.
+        A run asked to stop ends stopped, as its runner would have ended it. Only while the run is
+        still on that try. A run whose job cannot be found is failed."""
         reason = f"its runner could not be started: {why}"
         with db.transaction(self.conn):
             run = store.get_run(self.conn, run_id)
@@ -297,8 +298,8 @@ class Scheduler:
             if job is None:
                 ended = replace(run, state=RunState.FAILED, ended_at=now, holds=(), reason=reason)
             else:
-                ended = rules.finish_try(run, job, now, exit_code=None)
-                if ended.state is not RunState.RETRYING:
+                ended = rules.finish_try(run, job, now, exit_code=None, stopped=run.stop_requested)
+                if ended.state is RunState.FAILED:
                     ended = replace(ended, reason=reason)
             store.save_run(self.conn, ended, only_if_try=run.tries_used)
 
