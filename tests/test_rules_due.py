@@ -165,6 +165,27 @@ def test_a_run_that_starts_after_downtime_keeps_its_followers_over_a_later_skip(
     ]
 
 
+def test_a_start_dropped_while_busy_leaves_the_skip_of_its_slot_to_expire():
+    w = World(
+        job("look", start=every("1h")),
+        job("next", start=after("look", either_way=True)),
+        start=local(8, 59),
+    )
+    w.to(local(9))  # the 9:00 run is still running at 10:00
+    assert w.request("skip", "look") is None  # for the 10:00 run
+    w.to(local(10))
+    assert [(r.state, r.reason, r.followers_done) for r in w.runs("look")] == [
+        ("running", None, False),
+        ("skipped", "its earlier run had not finished", True),
+    ]
+    assert w.runs("next") == []
+    (skip,) = w.state.changes
+    assert (skip.slot, skip.used, skip.expires_at) == (local(10), False, local(10, day=WED))
+    w.finish("look")
+    w.to(local(11))
+    assert (w.run("look").due_at, w.run("look").state) == (local(11), "running")
+
+
 def test_a_start_dropped_for_overlap_ends_at_once_and_owes_nothing():
     w = World(job("look", start=every("1h")), start=local(8, 59))
     w.to(local(10))

@@ -3,7 +3,7 @@ from dataclasses import replace
 import pytest
 
 from cats_eye import rules
-from cats_eye.model import Alert, AskCheck, Check, Run, RunState, StartTry
+from cats_eye.model import ACTIVE, Alert, AskCheck, Check, Run, RunState, StartTry
 from tests.builders import LA, World, at, every, job, local
 
 READY = Check("ready")  # every 5 minutes, for 45 minutes, then run anyway
@@ -525,12 +525,12 @@ def test_the_world_fails_loudly_when_no_runner_can_die():
 
 
 def remove(w: World, *keys: str) -> None:
-    """The jobs are gone, and their waiting runs are left as they were (a reload would skip
-    them): how the phases treat any run whose job no longer exists."""
+    """The jobs are gone from the state, without a reload: what the phases do with the runs of a
+    job that no longer exists."""
     w.state = replace(w.state, jobs={k: j for k, j in w.state.jobs.items() if k not in keys})
 
 
-def test_the_runs_of_a_removed_job_wait_and_send_no_alerts():
+def test_nothing_of_a_removed_job_waits_and_its_running_run_goes_on():
     w = World(
         job("gone", start=at("08:00"), shares=("t",)),
         job("left", start=at("08:01"), shares=("t",)),
@@ -541,18 +541,22 @@ def test_the_runs_of_a_removed_job_wait_and_send_no_alerts():
     )
     w.to(local(8, 2))
     w.finish("again", exit_code=1)
-    remove(w, "gone", "left", "checked", "again")
-    w.to(local(11))
-    assert w.states() == {
-        "gone": "running",  # its runner is still alive, and it still holds "t"
-        "left": "waiting_turn",  # it does not start or claim anything
-        "stays": "waiting_turn",
-        "checked": "waiting_check",
-        "again": "retrying",
+    removed = ("gone", "left", "checked", "again")
+    remove(w, *removed)
+    w.to(local(8, 2))  # the first tick that sees them
+    assert {k: (w.run(k).state, w.run(k).reason) for k in removed} == {
+        "gone": ("running", None),  # its runner is still alive, and it still holds "t"
+        "left": ("skipped", "the job was removed"),
+        "checked": ("skipped", "the job was removed"),
+        "again": ("failed", "the job was removed"),
     }
+    active = [r.job_key for r in w.state.runs if r.job_key in removed and r.state in ACTIVE]
+    assert active == ["gone"]
+    w.to(local(11))
+    assert w.run("stays").state == "waiting_turn"
     assert sum(isinstance(e, AskCheck) for e in w.effects) == 1  # 8:00, before it was removed
-    assert alerts(w) == [Alert("late", w.run("stays").id, "stays")]  # "left" is never late
-    w.finish("gone")  # "left" was due first, but it claims nothing
+    assert alerts(w) == [Alert("late", w.run("stays").id, "stays")]  # none about removed jobs
+    w.finish("gone")
     assert w.run("stays").started_at == local(11)
     assert rules.next_time(w.state, w.now, LA) == local(11, 1)  # only the heartbeats
 

@@ -4,8 +4,8 @@ from typing import Any
 
 import pytest
 
-from cats_eye import rules
-from cats_eye.model import Alert, Check, Request, RunState
+from cats_eye import jobsfile, rules
+from cats_eye.model import Alert, Check, JobsFile, Request, RunState
 from tests.builders import LA, WED, World, after, at, every, job, local
 
 READY = Check("ready")  # every 5 minutes, for 45 minutes, then run anyway
@@ -389,18 +389,31 @@ def test_a_skip_is_used_only_by_a_run_that_would_start():
     assert w.run("b").state == "running"
 
 
-def test_a_skip_comes_before_the_earlier_run_being_still_busy():  # as for a run at a time
-    w = World(job("a", start=every("1h")), job("b", start=after("a")), start=local(7, 59))
+def test_a_start_dropped_while_busy_does_not_use_up_the_skip():
+    w = World(
+        job("a", start=every("1h")),
+        job("b", start=after("a")),
+        job("c", start=after("b", either_way=True)),
+        start=local(7, 59),
+    )
     w.to(local(8))
     w.finish("a")  # b runs from 8:00
     assert w.request("skip", "b") is None
     w.to(local(9))
-    w.finish("a")
-    assert [(r.state, r.reason) for r in w.runs("b")] == [
-        ("running", None),
-        ("skipped", "skipped by the owner"),
+    w.finish("a")  # b is still running, so this start is dropped, skip or no skip
+    assert [(r.state, r.reason, r.followers_done) for r in w.runs("b")] == [
+        ("running", None, False),
+        ("skipped", "its earlier run had not finished", True),
     ]
-    assert [c.used for c in w.state.changes] == [True]
+    assert w.runs("c") == [] and [c.used for c in w.state.changes] == [False]
+    w.finish("b")  # its 8:00 run ends, and c follows that one
+    w.finish("c")
+    w.to(local(10))
+    w.finish("a")  # b's next real start uses the skip
+    assert w.run("b").reason == "skipped by the owner" and [c.used for c in w.state.changes] == [
+        True
+    ]
+    assert w.run("c").parent_run_id == w.run("b").id
 
 
 def test_a_following_job_that_is_still_busy_passes_nothing_on():
@@ -640,7 +653,7 @@ def test_a_reload_drops_the_unused_changes_of_removed_and_changed_jobs():
     assert [c.job_key for c in w.state.changes] == ["kept", "next"]
 
 
-def test_a_reload_skips_every_waiting_run_of_a_removed_job():
+def test_a_reload_ends_every_waiting_run_of_a_removed_job():
     w = World(
         job("checked", start=at("08:00"), waits_for=READY),
         job("again", start=at("08:00"), tries=1, retry_wait_s=600),
@@ -651,10 +664,83 @@ def test_a_reload_skips_every_waiting_run_of_a_removed_job():
     w.finish("again", exit_code=1)
     assert w.load(job("stays", start=at("09:00"))) is None
     assert [(r.state, r.reason, r.ended_at) for r in (w.run("checked"), w.run("again"))] == [
-        ("skipped", "the job was removed", local(8))
-    ] * 2
+        ("skipped", "the job was removed", local(8)),
+        ("failed", "the job was removed", local(8)),  # a try had failed, and none is left
+    ]
     w.to(local(10))
     assert alerts(w) == [] and len(w.runs("again")) == 1
+
+
+def test_a_reload_ends_them_by_itself_before_any_tick():
+    w = World(
+        job("a", start=at("08:00"), shares=("t",)),
+        job("b", start=at("08:00"), shares=("t",)),
+        start=local(7),
+    )
+    w.to(local(8))  # a runs, b waits its turn
+    file = jobsfile.to_dict(JobsFile(jobs={"a": w.state.jobs["a"]}, shared={"t": None}))
+    state, reason = rules.request(
+        w.state, Request("load_jobs", None, {"file": file}), w.now, LA, live=False
+    )
+    assert reason is None
+    assert [(r.job_key, r.state, r.reason) for r in state.runs] == [
+        ("a", "running", None),
+        ("b", "skipped", "the job was removed"),
+    ]
+
+
+def test_a_removed_jobs_run_that_fails_with_a_try_left_is_failed():
+    w = World(job("a", start=at("08:00"), tries=1, retry_wait_s=600), start=local(7))
+    w.to(local(8))
+    assert w.load() is None  # "a" is removed while it runs
+    w.to(local(8, 30))
+    w.finish("a", exit_code=1)
+    r = w.run("a")
+    assert (r.state, r.reason, r.ended_at, r.followers_done) == (
+        "failed",
+        "the job was removed",
+        local(8, 30),
+        True,
+    )
+    assert alerts(w) == [] and rules.next_time(w.state, w.now, LA) is None
+
+
+# ---------------------------------------------------------------- what an alert counts
+
+
+@pytest.mark.parametrize("run_now, count", [(False, 2), (True, 0)])
+def test_the_final_interruption_counts_the_jobs_after_it_and_a_rerun_does_not(run_now, count):
+    w = World(
+        job("a", start=None if run_now else at("08:00"), if_interrupted="run_again"),
+        job("b", start=after("a")),
+        job("c", start=after("a", either_way=True)),
+        start=local(7, 59),
+    )
+    if run_now:  # without the jobs after it: they are left alone, so none is counted
+        w.request("run_now", "a", with_followers=False)
+    else:  # b and c: "either way" does not go past a run whose result is unknown
+        w.to(local(8))
+    w.runner_dies("a")
+    w.to(w.now + timedelta(minutes=1))
+    w.runner_dies("a")
+    w.to(w.now + timedelta(minutes=1))
+    r = w.run("a")
+    assert r.state == "interrupted"
+    assert alerts(w) == [Alert("rerun", r.id, "a"), Alert("interrupted", r.id, "a", count)]
+
+
+def test_a_check_that_ran_out_counts_the_jobs_after_it():
+    w = World(
+        job("a", start=at("08:00"), waits_for=Check("ready", then="skip")),
+        job("b", start=after("a")),
+        job("c", start=after("a", either_way=True)),
+        start=local(7),
+    )
+    w.to(local(8, 45))
+    r = w.run("a")
+    assert (r.state, r.reason) == ("skipped", "its check did not pass in time")
+    assert alerts(w) == [Alert("check", r.id, "a", not_run_after=1)]  # b; c starts
+    assert (w.run("b").state, w.run("c").state) == ("skipped", "running")
 
 
 def test_a_reload_that_turns_a_job_off_skips_its_waiting_run():
