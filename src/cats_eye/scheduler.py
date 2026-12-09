@@ -83,15 +83,16 @@ def _answer(
     return after, refusal is None
 
 
-def _settled(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect], str | None]:
-    """`rules.tick`, guarded: the state it gives and its effects, and no failure. If the rules
-    raise, the traceback is logged and it gives the state it was given, no effects, and the
-    error's class name, so the tick still reads the requests that could put things right."""
+def _settled(
+    state: State, now: datetime, tz: tzinfo
+) -> tuple[State, list[Effect], Exception | None]:
+    """`rules.tick`, guarded: the state it gives and its effects, and no error. If the rules
+    raise, it gives the state it was given, no effects, and the error (the scheduler logs it),
+    so the tick still reads the requests that could put things right."""
     try:
         after, effects = rules.tick(state, now, tz)
     except Exception as error:
-        _log.exception("the rules could not work out what to start")
-        return state, [], type(error).__name__
+        return state, [], error
     return after, effects, None
 
 
@@ -121,6 +122,7 @@ class Scheduler:
         self._last_beat: datetime | None = None
         self._last_selfcheck: datetime | None = None
         self._checks: dict[int, _CheckGoing] = {}  # by run id
+        self._problem_logged_at: datetime | None = None  # while the scheduler cannot decide
 
     def tick(self) -> None:
         """One pass. Each step that fails is logged with its traceback, and the rest go on."""
@@ -129,12 +131,11 @@ class Scheduler:
             self.awake_since = now
         self._last_tick = now
         work: list[StartTry | AskCheck] = []
-        failure: str | None = None
+        failure: Exception | None = None
         try:
             work, failure = self._decide(now)
         except Exception as error:  # rolled back: nothing of this tick is carried out
-            self.log.exception("could not decide what to do")
-            failure = type(error).__name__
+            failure = error
         with self._step("note whether the scheduler could decide"):
             self._note_problem(failure, now)
         for effect in work:
@@ -164,13 +165,13 @@ class Scheduler:
 
     # ------------------------------------------------------------ the rules and the requests
 
-    def _decide(self, now: datetime) -> tuple[list[StartTry | AskCheck], str | None]:
+    def _decide(self, now: datetime) -> tuple[list[StartTry | AskCheck], Exception | None]:
         """In one transaction: the rules, then each pending request, oldest first, each read
         against the state the rules settled after the one before; the state saved; and each
         alert recorded, so an event is never marked handled without its alert.
 
-        Returns the runners and checks to start, every run id a real one, and the class name of
-        an error the rules raised, if any (`_settled`)."""
+        Returns the runners and checks to start, every run id a real one, and the first error
+        the rules raised, if any (`_settled`)."""
         with db.transaction(self.conn):
             before = store.load_state(self.conn, self.awake_since)
             state, effects, failure = _settled(before, now, self.tz)
@@ -189,17 +190,29 @@ class Scheduler:
                     self._record_alert(effect, now)
         return [e for e in effects if not isinstance(e, Alert)], failure
 
-    def _note_problem(self, failure: str | None, now: datetime) -> None:
+    def _note_problem(self, failure: Exception | None, now: datetime) -> None:
         """Make a scheduler that cannot decide visible: the setting `scheduler.problem`, and one
         alert per episode, not again while the setting is set. A tick that decided without a
         failure clears it. Its own transaction, since the tick's may have rolled back, and only
-        when something changes (only the scheduler writes the setting)."""
+        when something changes (only the scheduler writes the setting).
+
+        The log gets the traceback when the problem starts, when its kind of error changes, and
+        the first time this process meets it; otherwise one line at most once a minute."""
         noted = store.get_setting(self.conn, PROBLEM)
         if failure is None:
             if noted is not None:
                 store.set_setting(self.conn, PROBLEM, None)
+                self.log.info("the scheduler can work out what to start again")
+            self._problem_logged_at = None
             return
-        problem = f"the scheduler could not work out what to start ({failure})"
+        kind = type(failure).__name__
+        problem = f"the scheduler could not work out what to start ({kind})"
+        if noted != problem or self._problem_logged_at is None:
+            self.log.error("the scheduler could not work out what to start", exc_info=failure)
+            self._problem_logged_at = now
+        elif _due(now, self._problem_logged_at, timedelta(minutes=1)):
+            self.log.error("the scheduler still cannot work out what to start (%s)", kind)
+            self._problem_logged_at = now
         if noted == problem:
             return
         with db.transaction(self.conn):

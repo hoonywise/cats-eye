@@ -1,4 +1,5 @@
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -204,6 +205,24 @@ def test_alerts_go_oldest_first_and_the_first_failure_ends_the_pass(home: Path):
     assert alerts.send_pending(conn, local(11), send=send) == 1
     assert tried == ["first", "second"] and alerts.waiting(conn) == (2, "rejected")
     assert next_tries(conn) == [None, "2026-12-08T19:05:00Z", "2026-12-08T19:05:00Z"]  # 11:05 AM
+
+
+def test_an_alert_the_server_keeps_refusing_drops_behind_newer_ones(home: Path):
+    conn = db.connect(home)
+    for run_id, subject in [(1, "refused"), (2, "newer"), (3, "newest")]:
+        alerts.record(conn, "failed", run_id, "refresh", subject, "b", local(10))
+    sent: list[str] = []
+
+    def send(c: object, subject: str, body: str) -> None:
+        if subject == "refused":
+            raise RuntimeError("message refused")
+        sent.append(subject)
+
+    moment = local(10)
+    for _ in range(3):  # each pass 5 minutes after the failure before it
+        alerts.send_pending(conn, moment, send=send)
+        moment += timedelta(seconds=alerts.RETRY_S)
+    assert sent == ["newer", "newest"] and alerts.waiting(conn) == (1, "message refused")
 
 
 def test_a_slow_failure_puts_every_waiting_alert_off_from_the_moment_it_failed(home: Path):

@@ -1,6 +1,7 @@
 """The scheduler's tick. Two kinds of test, never mixed in one test (see tests/helpers.py): real
 runners on the system clock, and a pretend clock with `fake_spawn`."""
 
+import logging
 import os
 import sqlite3
 import subprocess
@@ -687,6 +688,41 @@ def test_a_job_that_breaks_the_rules_cannot_stop_the_others_silently(
     assert "a rules bug" in log and "Traceback" in log
 
 
+class Records(logging.Handler):
+    """Keeps every log record it is given."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+def test_a_rule_that_keeps_failing_logs_its_traceback_once(
+    home, fake_keyring: FakeKeyring, monkeypatch
+):
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, job("a", command="x", start=at("08:00")), clock=clk, spawn=fake_spawn)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("a rules bug")
+
+    monkeypatch.setattr(rules, "tick", broken)
+    kept = Records()
+    logger = logging.getLogger("cats_eye.scheduler")  # it does not pass records up to caplog
+    logger.addHandler(kept)
+    try:
+        for _ in range(120):
+            clk.advance(seconds=1)
+            s.tick()
+    finally:
+        logger.removeHandler(kept)
+    assert len([r for r in kept.records if r.exc_info]) == 1
+    assert len(kept.records) <= 3
+    assert alert_kinds(home) == ["scheduler_error"]
+
+
 def test_a_tick_that_cannot_decide_is_made_visible_and_the_next_one_goes_on(
     home, fake_keyring: FakeKeyring, monkeypatch
 ):
@@ -737,7 +773,7 @@ def test_mail_that_fails_slowly_costs_one_try_every_five_minutes(home, monkeypat
     pass_time(s, clk, 295)
     assert tried == ["subject 0"]
     pass_time(s, clk, 5)
-    assert tried == ["subject 0", "subject 0"]
+    assert tried == ["subject 0", "subject 1"]  # the one that failed drops behind
     conn.close()
 
 
