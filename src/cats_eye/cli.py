@@ -28,7 +28,7 @@ from cats_eye import (
     store,
     today,
 )
-from cats_eye.clock import Clock, SystemClock, local_zone, show_time
+from cats_eye.clock import Clock, SystemClock, local_zone, show, show_time
 from cats_eye.model import After, Change, JobsFile, Request
 
 ANSWER_WAIT_S = 10.0  # how long a command waits for a running scheduler to answer a request
@@ -347,24 +347,39 @@ def _stop(args: argparse.Namespace) -> int:
     return _control(args, "stop", lambda name: f"{name} is being stopped.")
 
 
-def _skip(args: argparse.Namespace) -> int:
-    return _control(args, "skip", lambda name: f"The next run of {name} will be skipped.")
-
-
-def _moves(args: argparse.Namespace, conn: sqlite3.Connection) -> dict[int, Change]:
+def _changes(args: argparse.Namespace, conn: sqlite3.Connection, kind: str) -> dict[int, Change]:
     state = store.load_state(conn, args.clock.now())
-    return {c.id: c for c in state.changes if c.job_key == args.job and c.kind == "move"}
+    return {c.id: c for c in state.changes if c.job_key == args.job and c.kind == kind}
+
+
+def _skip(args: argparse.Namespace) -> int:
+    tz = _zone(args)
+    with _database(args) as conn:
+        before = _changes(args, conn, "skip")
+
+        def said() -> list[str]:
+            name = _name(conn, args.job)
+            # The change the request made; a job that starts after another has no slot and no time.
+            made = [c for c in _changes(args, conn, "skip").values() if before.get(c.id) != c]
+            slot = max(made, key=lambda c: c.id).slot if made else None
+            if slot is None:
+                return [f"The next run of {name} will be skipped."]
+            moved = [c for c in _changes(args, conn, "move").values() if c.slot == slot]
+            due = next((c.new_due_at for c in moved if c.new_due_at), slot)
+            return [f"The next run of {name} will be skipped ({show(due, tz)})."]
+
+        return _carry_out(args, conn, Request("skip", args.job), said)
 
 
 def _move(args: argparse.Namespace) -> int:
     request_args = {"to": args.to, **({"from": args.from_} if args.from_ else {})}
     tz = _zone(args)
     with _database(args) as conn:
-        before = _moves(args, conn)
+        before = _changes(args, conn, "move")
 
         def said() -> list[str]:
             # The change the request made: the one that is new, or that now says something new.
-            made = [c for c in _moves(args, conn).values() if before.get(c.id) != c]
+            made = [c for c in _changes(args, conn, "move").values() if before.get(c.id) != c]
             due = max(made, key=lambda c: c.id).new_due_at if made else None
             when = args.to if due is None else show_time(due, tz)
             return [f"Today's run of {_name(conn, args.job)} moves to {when}."]
