@@ -43,17 +43,20 @@ _HISTORY = 10  # a usual length is worked out from the newest lengths only
 _MAX_STEPS = 20_000  # ticks; a plan that needs more raises instead of looping
 _PAST_ITS_END = timedelta(seconds=60)  # how soon a run past its expected end is expected to end
 _ALIVE_PAST_THE_PLAN = timedelta(days=1)
+# States a run keeps in the plan from when the plan was made (a run waiting its turn is planned).
+_KEPT = frozenset({RunState.RUNNING, RunState.WAITING_CHECK, RunState.RETRYING})
 
 
 @dataclass(frozen=True)
 class PlanItem:
     job_key: str
-    # Its state when the plan was made if it had started by then (running, trying again); how it
-    # ends if it ends without starting (skipped, missed); else "planned".
+    # How it ends if it ends in the plan without starting (skipped, missed); else its state when
+    # the plan was made if that was running, waiting for a check or trying again; else "planned".
     state: str
     start: datetime | None  # when the run started, in fact or in the plan; None if it never does
     end: datetime | None  # when it ends in the plan; None if it never starts or has no estimate
     note: str
+    due: datetime | None = None  # the run's due time; None for a job that gets no run
 
 
 def usual_length(lengths: Sequence[int], estimate_s: int | None) -> int | None:
@@ -196,9 +199,11 @@ class _Day:
             before = given.get(run.id)
             if before is not None and before.state not in ACTIVE:
                 continue  # it had ended when the plan was made
-            state = self._state(run, before)
+            state, note = self._state(run, before), self._note(run)
             found.append(
-                PlanItem(run.job_key, state, run.started_at, self.ends.get(run.id), self._note(run))
+                PlanItem(
+                    run.job_key, state, run.started_at, self.ends.get(run.id), note, run.due_at
+                )
             )
         with_items = {item.job_key for item in found}
         for key, job in self.given.jobs.items():
@@ -214,21 +219,23 @@ class _Day:
         )
 
     def _state(self, run: Run, before: Run | None) -> str:
-        """Its state when the plan was made if it had started by then (running, trying again).
-        One that ends in the plan without starting (skipped, missed) shows how it ends. Any
-        other run has not started yet: planned."""
-        if before is not None and before.started_at is not None:
-            return before.state.value
+        """A run that ends in the plan without starting shows how it ends (skipped, missed). A
+        run that was running, waiting for its check or trying again when the plan was made keeps
+        that state, which says what the plan cannot. Any other run is planned: one waiting its
+        turn when the plan was made, or made by the plan."""
         if _never_runs(run):
             return run.state.value
+        if before is not None and before.state in _KEPT:
+            return before.state.value
         return PLANNED
 
     def _note(self, run: Run) -> str:
-        """The first that applies: running longer than usual, no estimate yet, waits its turn."""
+        """For a run that never runs, its reason. Otherwise the first that applies: running
+        longer than usual, no estimate yet, waits its turn."""
         if run.id in self.longer:
             return LONGER_THAN_USUAL
         if _never_runs(run):
-            return ""
+            return run.reason or ""  # a waiting run the owner stopped has no reason: "stopped"
         if self._length(run.job_key) is None:
             return NO_ESTIMATE
         if run.id in self.waited:

@@ -201,19 +201,44 @@ def test_a_move_and_a_skip_made_for_today_show_in_the_plan():
     assert w.request("move", "build", to="10:30") is None
     assert w.request("skip", "publish") is None  # the 9:00 run
     items = forecast.plan(w.state, local(7), local(23, 59), LA, {"build": 60, "publish": 60})
-    assert [(i.job_key, i.state, i.start, i.end, i.note) for i in items] == [
-        ("build", "planned", local(10, 30), local(10, 31), ""),
-        ("publish", "planned", local(15), local(15, 1), ""),
-        ("publish", "skipped", None, None, ""),  # the 9:00 run never starts
+    assert [(i.job_key, i.state, i.start, i.end, i.note, i.due) for i in items] == [
+        ("build", "planned", local(10, 30), local(10, 31), "", local(10, 30)),
+        ("publish", "planned", local(15), local(15, 1), "", local(15)),
+        ("publish", "skipped", None, None, "skipped by the owner", local(9)),  # never starts
     ]
 
 
-def test_a_run_waiting_for_its_check_starts_when_the_check_is_next_asked():
+def test_a_run_that_will_not_run_says_why():
+    w = World(
+        job("slow", start=at("08:00", "09:00")), job("early", start=at("08:00")), start=local(7)
+    )
+    # cats-eye has not ticked since 7:00, so at 13:00 Early's 8:00 run is past its 4 hours
+    items = forecast.plan(w.state, local(13), local(23, 59), LA, {"slow": 90 * MIN, "early": 60})
+    assert [(i.job_key, i.state, i.start, i.note, i.due) for i in items] == [
+        ("slow", "planned", local(13), "", local(9)),  # caught up: 9:00 is the latest, 4h ago
+        ("early", "missed", None, "cats-eye was not running", local(8)),
+        ("slow", "missed", None, "cats-eye was not running", local(8)),  # not the latest
+    ]
+    items = forecast.plan(w.state, local(7), local(23, 59), LA, {"slow": 90 * MIN, "early": 60})
+    assert [(i.job_key, i.state, i.start, i.note, i.due) for i in items] == [
+        ("early", "planned", local(8), "", local(8)),
+        ("slow", "planned", local(8), "", local(8)),  # until 9:30
+        ("slow", "skipped", None, "its earlier run had not finished", local(9)),
+    ]
+
+
+def test_a_run_waiting_for_its_check_when_the_plan_is_made_says_so():
     w = World(job("a", start=at("08:45"), waits_for=Check("ready")), start=local(8))
-    w.to(local(8, 47))  # asked at 8:45; asked again at 8:50
+    w.to(local(8, 50))  # asked at 8:45 and 8:50, and not passed yet; asked next at 8:55
     assert w.run("a").state == "waiting_check"
-    (item,) = forecast.plan(w.state, local(8, 47), local(23, 59), LA, {"a": 600})
-    assert (item.state, item.start, item.end, item.note) == ("planned", local(8, 50), local(9), "")
+    (item,) = forecast.plan(w.state, local(8, 50), local(23, 59), LA, {"a": 600})
+    assert (item.state, item.start, item.end, item.note, item.due) == (
+        "waiting_check",
+        local(8, 55),  # its next ask passes
+        local(9, 5),
+        "",
+        local(8, 45),
+    )
 
 
 def test_a_run_trying_again_is_planned_to_try_again():
@@ -222,11 +247,12 @@ def test_a_run_trying_again_is_planned_to_try_again():
     w.finish("refresh", exit_code=1)  # the first try failed; it tries again at 9:00
     assert w.run("refresh").state == "retrying"
     (item,) = forecast.plan(w.state, local(8, 55), local(23, 59), LA, {"refresh": 600})
-    assert (item.state, item.start, item.end, item.note) == (
+    assert (item.state, item.start, item.end, item.note, item.due) == (
         "retrying",
         local(8, 45),  # when the run started
         local(9, 10),  # its next try, 9:00, plus its usual length
         "",
+        local(8, 45),
     )
 
 
@@ -262,11 +288,11 @@ def test_ties_and_items_with_no_start_go_by_job_name():
     )
     usual = {"second": 60, "third": 60, "fourth": 60}  # Zebra has no estimate, so it never ends
     items = forecast.plan(w.state, local(7), local(23, 59), LA, usual)
-    assert [(i.job_key, i.start) for i in items] == [
-        ("second", local(9)),
-        ("first", local(9)),
-        ("fourth", None),
-        ("third", None),
+    assert [(i.job_key, i.start, i.due) for i in items] == [
+        ("second", local(9), local(9)),
+        ("first", local(9), local(9)),
+        ("fourth", None, None),  # a job that gets no run has no due time
+        ("third", None, None),
     ]
 
 
