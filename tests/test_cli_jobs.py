@@ -1,4 +1,5 @@
 import json
+import threading
 from dataclasses import replace
 from datetime import date
 from pathlib import Path
@@ -42,7 +43,41 @@ def test_a_file_that_cannot_be_read_says_so(home: Path, tmp_path: Path):
     binary = tmp_path / "binary.toml"
     binary.write_bytes(b"\xff\xfe\x00")
     code, out = run_cli(home, "jobs", "load", str(binary))
-    assert code == 2 and "could not be read" in out
+    assert code == 2
+    assert out == f"{binary} is not saved as UTF-8 text. Save it as UTF-8 and load it again.\n"
+
+
+def test_a_file_with_a_byte_order_mark_loads(home: Path, tmp_path: Path):
+    source = loaded(home, tmp_path)
+    marked = tmp_path / "marked.toml"
+    marked.write_bytes(b"\xef\xbb\xbf" + source.read_bytes())
+    assert run_cli(home, "jobs", "load", str(marked)) == (0, "4 jobs loaded.\n")
+
+
+def test_a_file_saved_as_utf16_is_named_as_such(home: Path, tmp_path: Path):
+    source = loaded(home, tmp_path)
+    wide = tmp_path / "wide.toml"
+    wide.write_bytes(source.read_text().encode("utf-16"))
+    code, out = run_cli(home, "jobs", "load", str(wide))
+    assert (code, out) == (
+        2,
+        f"{wide} is not saved as UTF-8 text. Save it as UTF-8 and load it again.\n",
+    )
+
+
+@pytest.mark.parametrize("text", ["", "# nothing here\n", "[jobs]\n"])
+def test_a_file_with_no_jobs_is_refused_unless_asked(home: Path, tmp_path: Path, text: str):
+    loaded(home, tmp_path)
+    empty = tmp_path / "empty.toml"
+    empty.write_text(text)
+    code, out = run_cli(home, "jobs", "load", str(empty))
+    assert code == 2 and out == (
+        f"{empty} has no jobs in it. Loading it would remove every job, so nothing was loaded. "
+        "To remove them all on purpose, add --allow-empty.\n"
+    )
+    assert len(store.jobs(db.connect(home))) == 4
+    assert run_cli(home, "jobs", "load", str(empty), "--allow-empty") == (0, "0 jobs loaded.\n")
+    assert store.jobs(db.connect(home)) == {}
 
 
 def test_a_missing_folder_is_a_warning_when_loading(home: Path, tmp_path: Path):
@@ -277,3 +312,19 @@ def test_runs_reaches_back_the_days_asked_for(home: Path):
 def test_runs_of_an_unknown_job(home: Path):
     morning_in_the_database(home).close()
     assert run_cli(home, "runs", "nobody") == (1, 'There is no job called "nobody".\n')
+
+
+def test_a_command_that_waits_applies_its_request_when_the_lock_frees(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    loaded(home, tmp_path)
+    monkeypatch.setattr(cli, "ANSWER_WAIT_S", 5)
+    held = proc.Lock.acquire(paths.lock_file(home))
+    assert held is not None
+    timer = threading.Timer(0.5, held.release)  # another command, done a moment later
+    timer.start()
+    try:
+        assert run_cli(home, "off", "vendor-load") == (0, "Vendor load is off.\n")
+    finally:
+        timer.join()
+    assert store.jobs(db.connect(home))["vendor-load"].on is False

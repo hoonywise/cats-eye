@@ -196,9 +196,12 @@ def _name(conn: sqlite3.Connection, key: str) -> str:
 
 def _read_jobs_file(path: Path) -> str:
     try:
-        return path.read_text(encoding="utf-8")
+        # utf-8-sig: Windows tools often put a byte-order mark first, which is not part of the text.
+        return path.read_text(encoding="utf-8-sig")
     except UnicodeDecodeError:
-        raise _Stop(f"The file {path} could not be read: it is not text in UTF-8.", 2) from None
+        raise _Stop(
+            f"{path} is not saved as UTF-8 text. Save it as UTF-8 and load it again.", 2
+        ) from None
     except OSError as error:
         why = error.strerror or type(error).__name__
         raise _Stop(f"The file {path} could not be read: {why}.", 2) from None
@@ -210,6 +213,12 @@ def _jobs_load(args: argparse.Namespace) -> int:
         parsed = jobsfile.parse(text)
     except jobsfile.Problems as error:
         print("\n".join(error.problems))
+        return 2
+    if not parsed.jobs and not args.allow_empty:
+        print(
+            f"{args.file} has no jobs in it. Loading it would remove every job, so nothing was "
+            "loaded. To remove them all on purpose, add --allow-empty."
+        )
         return 2
     for job in parsed.jobs.values():
         if not Path(job.folder).is_dir():
@@ -282,6 +291,21 @@ def _positive(text: str) -> int:
     return number
 
 
+def _answer_here(
+    args: argparse.Namespace, conn: sqlite3.Connection, home: Path, tz: tzinfo
+) -> bool:
+    """Answer the pending requests in this process if no scheduler holds the lock; True if so."""
+    lock = proc.Lock.acquire(paths.lock_file(home))
+    if lock is None:
+        return False
+    try:
+        logs.setup(home, "scheduler")  # a refusal can point the person at this log
+        scheduler.handle_requests(conn, args.clock.now(), tz, live=False)
+    finally:
+        lock.release()
+    return True
+
+
 def _send(
     args: argparse.Namespace, conn: sqlite3.Connection, request: Request
 ) -> tuple[str, str | None]:
@@ -290,20 +314,18 @@ def _send(
     (with the reason), "cancelled" (a run-now nobody answered) or "new" (still waiting)."""
     home, tz = _home(args), _zone(args)
     request_id = store.add_request(conn, request, args.clock.now())
-    lock = proc.Lock.acquire(paths.lock_file(home))
-    if lock is not None:
-        try:
-            logs.setup(home, "scheduler")  # a refusal can point the person at this log
-            scheduler.handle_requests(conn, args.clock.now(), tz, live=False)
-        finally:
-            lock.release()
-    else:
-        deadline = time.monotonic() + ANSWER_WAIT_S
-        while store.request_result(conn, request_id)[0] == "new" and time.monotonic() < deadline:
-            time.sleep(_ASK_EVERY_S)
-        if request.kind == "run_now":
-            # A run nobody answered must not start later, when the person has forgotten it.
-            store.cancel_request(conn, request_id)
+    deadline = time.monotonic() + ANSWER_WAIT_S
+    while True:
+        # Each look tries the lock again: a holder that let go meanwhile means no scheduler is
+        # running after all, and this process answers.
+        if _answer_here(args, conn, home, tz):
+            break
+        if store.request_result(conn, request_id)[0] != "new" or time.monotonic() >= deadline:
+            break
+        time.sleep(_ASK_EVERY_S)
+    if request.kind == "run_now":
+        # A run nobody answered must not start later, when the person has forgotten it.
+        store.cancel_request(conn, request_id)
     return store.request_result(conn, request_id)
 
 
@@ -452,6 +474,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     load = jobs_commands.add_parser("load", help="read a jobs file and make its jobs the jobs")
     load.add_argument("file", type=Path)
+    load.add_argument(
+        "--allow-empty", action="store_true", help="load a file with no jobs, removing every job"
+    )
     load.set_defaults(func=_jobs_load)
     save = jobs_commands.add_parser("save", help="write the jobs to a jobs file")
     save.add_argument("file", type=Path)
