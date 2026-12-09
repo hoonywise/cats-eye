@@ -257,9 +257,10 @@ class Scheduler:
         ends the loop once this is saved.
 
         The scheduler's heartbeat is saved in the same transaction, every BEAT_EVERY_S and always
-        at the tick that tells the downtime and clears `stopped_at`: the next start reads from
-        them when this one was last alive, so no commit may leave neither, and no slow step
-        (runners, checks, mail) may come between a saved tick and its heartbeat.
+        at the tick that tells the downtime and clears `stopped_at`. The next start learns when
+        this one was last alive from the heartbeat or `stopped_at`, so no commit may leave the
+        database with neither, and no slow step (runners, checks, mail) may come between a saved
+        tick and its heartbeat.
 
         Returns the runners and checks to start, every run id a real one, and the first error
         the rules raised, if any (`_settled`)."""
