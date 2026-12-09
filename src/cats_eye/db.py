@@ -86,6 +86,7 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     try:
         yield conn
     except BaseException:
-        conn.execute("ROLLBACK")
+        if conn.in_transaction:  # the body may have ended it; its own error must come out
+            conn.execute("ROLLBACK")
         raise
     conn.execute("COMMIT")

@@ -44,6 +44,14 @@ def test_a_failed_transaction_is_rolled_back(home):
     assert not conn.in_transaction
 
 
+def test_the_bodys_error_is_not_hidden_when_the_transaction_has_already_ended(home):
+    conn = db.connect(home)
+    with pytest.raises(RuntimeError, match="boom"), db.transaction(conn):
+        conn.execute("ROLLBACK")
+        raise RuntimeError("boom")
+    assert not conn.in_transaction
+
+
 def test_a_run_slot_is_unique_per_job_but_free_without_a_slot(home):
     conn = db.connect(home)
     insert = (
