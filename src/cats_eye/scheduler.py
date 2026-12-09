@@ -40,6 +40,8 @@ CHECK_LIMIT_S = 60  # a check still going after this long is ended, and counts a
 PROBLEM = "scheduler.problem"  # the setting that says the scheduler cannot decide; else unset
 ERROR_ALERTED_AT = "scheduler.alerted_at"  # the moment of the last scheduler_error alert
 ERROR_ALERT_EVERY = timedelta(hours=1)  # a scheduler_error alert at most this often
+# Set while the problem's alert waits for ERROR_ALERT_EVERY to pass since the last one.
+ERROR_ALERT_HELD = "scheduler.alert_held"
 DOWN_AFTER_S = 300  # a gap between heartbeats this long is told even when nothing was missed
 # The same after a restart the owner asked for: they were told the keep-alive brings it back
 # within 5 minutes, so only a gap this long, the keep-alive not doing its part, is told.
@@ -414,16 +416,20 @@ class Scheduler:
     def _note_problem(self, failure: Exception | None, now: datetime) -> None:
         """Make a scheduler that cannot decide visible: the setting `scheduler.problem`, and one
         alert per episode, not again while the setting is set, and at most one per
-        ERROR_ALERT_EVERY, so a fault that comes and goes is not told at every return. A tick
-        that decided without a failure clears it. Its own transaction, since the tick's may have
-        rolled back, and only when something changes (only the scheduler writes the setting).
+        ERROR_ALERT_EVERY, so a fault that comes and goes is not told at every return. An episode
+        whose alert that limit held back (`scheduler.alert_held`) is told once it has passed, if
+        the problem is still there. A tick that decided without a failure clears both settings.
+        Its own transaction, since the tick's may have rolled back, and only when something
+        changes (only the scheduler writes these settings).
 
         The log gets the traceback when the problem starts, when its kind of error changes, and
         the first time this process meets it; otherwise one line at most once a minute."""
         noted = store.get_setting(self.conn, PROBLEM)
         if failure is None:
             if noted is not None:
-                store.set_setting(self.conn, PROBLEM, None)
+                with db.transaction(self.conn):
+                    store.set_setting(self.conn, PROBLEM, None)
+                    store.set_setting(self.conn, ERROR_ALERT_HELD, None)
                 self.log.info("the scheduler can work out what to start again")
             self._problem_logged_at = None
             return
@@ -435,16 +441,22 @@ class Scheduler:
         elif _due(now, self._problem_logged_at, timedelta(minutes=1)):
             self.log.error("the scheduler still cannot work out what to start (%s)", kind)
             self._problem_logged_at = now
-        if noted == problem:
+        untold = noted is None or store.get_setting(self.conn, ERROR_ALERT_HELD) is not None
+        if noted == problem and not untold:
             return
+        text = store.get_setting(self.conn, ERROR_ALERTED_AT)
+        tell = untold and _due(now, None if text is None else from_text(text), ERROR_ALERT_EVERY)
+        if noted == problem and not tell:
+            return  # still held back
         with db.transaction(self.conn):
             store.set_setting(self.conn, PROBLEM, problem)
-            text = store.get_setting(self.conn, ERROR_ALERTED_AT)
-            last = None if text is None else from_text(text)
-            if noted is None and _due(now, last, ERROR_ALERT_EVERY):
+            if tell:
                 subject, body = alerts.scheduler_error(now, self.tz)
                 alerts.record(self.conn, "scheduler_error", None, None, subject, body, now)
                 store.set_setting(self.conn, ERROR_ALERTED_AT, to_text(now))
+                store.set_setting(self.conn, ERROR_ALERT_HELD, None)
+            elif untold:
+                store.set_setting(self.conn, ERROR_ALERT_HELD, to_text(now))
 
     def _carry_out(self, effect: StartTry | AskCheck, now: datetime) -> None:
         if isinstance(effect, StartTry):

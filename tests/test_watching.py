@@ -10,7 +10,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 
 import pytest
@@ -30,7 +30,7 @@ from cats_eye import (
     today,
 )
 from cats_eye.clock import FakeClock, SystemClock, to_text
-from cats_eye.model import Job, Request, Run, RunState, State
+from cats_eye.model import Effect, Job, Request, Run, RunState, State
 from tests.builders import LA, WED, at, every, job, local
 from tests.cli_helpers import a_scheduler, run_cli
 from tests.conftest import FakeKeyring
@@ -759,6 +759,41 @@ def test_a_scheduler_error_that_comes_and_goes_is_told_at_most_once_an_hour(home
     s.tick()
     assert len(alert_texts(home, "scheduler_error")) == 2
     conn.close()
+
+
+class FailingRules:
+    """The rules raise while `failing` is true, as it is at first."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.failing = True
+        real = rules.tick
+
+        def tick(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]]:
+            if self.failing:
+                raise RuntimeError("a rules bug")
+            return real(state, now, tz)
+
+        monkeypatch.setattr(rules, "tick", tick)
+
+
+def test_a_problem_that_returns_within_the_hour_is_told_once_the_hour_has_passed(home, monkeypatch):
+    clk = FakeClock(local(9))
+    s = scheduler_with(home, clock=clk, spawn=fake_spawn)
+    broken = FailingRules(monkeypatch)
+    s.tick()  # 9:00: the problem, and its alert
+    broken.failing = False
+    clk.set(local(9, 10))
+    s.tick()  # 9:10: it can decide again
+    conn = db.connect(home)
+    assert store.get_setting(conn, "scheduler.problem") is None
+    conn.close()
+    broken.failing = True  # 9:40: the problem is back, and stays
+    told: list[int] = []
+    for moment in (local(9, 40), local(9, 59, 59), local(10), local(10, 0, 5), local(11, 30)):
+        clk.set(moment)
+        s.tick()
+        told.append(len(alert_texts(home, "scheduler_error")))
+    assert told == [1, 1, 2, 2, 2]  # held back by the hour, told at 10:00, and only once
 
 
 # ---------------------------------------------------------------- the scheduler's lock
