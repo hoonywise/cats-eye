@@ -1,5 +1,6 @@
 """The scheduler: one process, one lock, and a loop whose tick carries out requests, runs the
-rules, starts runners and checks, records and sends alerts, beats and checks itself."""
+rules, starts runners and checks, records and sends alerts, beats and checks itself, watches the
+keep-alive and cleans up once a day. After it was down, it tells what it missed."""
 
 import hashlib
 import logging
@@ -16,15 +17,35 @@ from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from types import FrameType
 
-from cats_eye import alerts, db, jobsfile, logs, paths, proc, rules, secrets, store
-from cats_eye.clock import Clock, local_zone, to_text
-from cats_eye.model import Alert, AskCheck, Effect, Request, RunState, StartTry, State
+from cats_eye import alerts, db, jobsfile, logs, paths, proc, rules, secrets, store, times
+from cats_eye.clock import Clock, from_text, local_zone, show, to_text
+from cats_eye.model import (
+    ACTIVE,
+    Alert,
+    AskCheck,
+    Effect,
+    Job,
+    Request,
+    Run,
+    RunState,
+    StartTry,
+    State,
+)
 
 STALE_AFTER_S = 60
 BEAT_EVERY_S = 5
 SELFCHECK_EVERY = timedelta(hours=1)
 CHECK_LIMIT_S = 60  # a check still going after this long is ended, and counts as "not yet"
 PROBLEM = "scheduler.problem"  # the setting that says the scheduler cannot decide; else unset
+ERROR_ALERTED_AT = "scheduler.alerted_at"  # the moment of the last scheduler_error alert
+ERROR_ALERT_EVERY = timedelta(hours=1)  # a scheduler_error alert at most this often
+DOWN_AFTER_S = 300  # a gap between heartbeats this long is told even when nothing was missed
+LATE_AFTER_S = 60  # a run made this long after its due time started late
+KEEPALIVE_QUIET_S = 1200  # the keep-alive is told about after this long without a heartbeat
+KEEPALIVE_PROBLEM = "keepalive.problem"  # set while the keep-alive has stopped checking in
+CLEANED_DAY = "cleanup.day"  # the local day of the last clean-up
+LOCK_WAIT_S = 5  # how long a starting scheduler waits for a command to let go of the lock
+LOCK_TRY_EVERY_S = 0.2
 # A clock further than this from the last tick means the PC slept or the clock was set: runners
 # get time to check in again before any is judged gone.
 AWAKE_GAP = timedelta(seconds=10)
@@ -123,6 +144,13 @@ class Scheduler:
         self._last_selfcheck: datetime | None = None
         self._checks: dict[int, _CheckGoing] = {}  # by run id
         self._problem_logged_at: datetime | None = None  # while the scheduler cannot decide
+        # The last heartbeat of the scheduler before this one, read before this one writes its
+        # own: None the first time cats-eye ever runs. Looked at once, by the first tick whose
+        # decisions are saved (`_record_downtime`).
+        self._previous_beat = store.heartbeat(self.conn, "scheduler")
+        self._downtime_looked = False
+        self._cleaned_day: str | None = None  # the local day this process last cleaned up for
+        self.shutdown_asked = False  # a tick accepted a shutdown request: the loop ends
 
     def tick(self) -> None:
         """One pass. Each step that fails is logged with its traceback, and the rest go on."""
@@ -144,6 +172,8 @@ class Scheduler:
         for run_id in list(self._checks):
             with self._step(f"look at the check of run {run_id}"):
                 self._settle_check(run_id, now)
+        with self._step("watch the keep-alive"):
+            self._watch_keepalive(now)
         with self._step("send the alerts"):
             # Outside any transaction: a rollback would make an alert that was sent look unsent.
             alerts.send_pending(self.conn, now, clock=self.clock)
@@ -155,6 +185,8 @@ class Scheduler:
             if _due(now, self._last_selfcheck, SELFCHECK_EVERY):
                 self._selfcheck(now)
                 self._last_selfcheck = now
+        with self._step("clean up old runs and output"):
+            self._clean_up(now)
 
     @contextmanager
     def _step(self, what: str) -> Iterator[None]:
@@ -170,8 +202,12 @@ class Scheduler:
         against the state the rules settled after the one before; the state saved; and each
         alert recorded, so an event is never marked handled without its alert.
 
+        The first time it saves, it also looks at how long the scheduler was down
+        (`_record_downtime`). An accepted shutdown request ends the loop once this is saved.
+
         Returns the runners and checks to start, every run id a real one, and the first error
         the rules raised, if any (`_settled`)."""
+        shutdown = False
         with db.transaction(self.conn):
             before = store.load_state(self.conn, self.awake_since)
             state, effects, failure = _settled(before, now, self.tz)
@@ -180,6 +216,7 @@ class Scheduler:
                     self.conn, state, request_id, req, now, self.tz, live=True
                 )
                 if accepted:
+                    shutdown = shutdown or req.kind == "shutdown"
                     state, made, failed = _settled(state, now, self.tz)
                     effects += made
                     failure = failure or failed
@@ -188,13 +225,64 @@ class Scheduler:
             for effect in effects:
                 if isinstance(effect, Alert):
                     self._record_alert(effect, now)
+            if not self._downtime_looked:
+                self._record_downtime(state, ids, now)
+        self._downtime_looked = True
+        if shutdown:
+            self.shutdown_asked = True
+            self.log.info("a restart was asked: the scheduler stops after this tick")
         return [e for e in effects if not isinstance(e, Alert)], failure
+
+    def _record_downtime(self, after: State, ids: dict[int, int], now: datetime) -> None:
+        """Inside the first saved tick's transaction: one alert when the scheduler was not
+        running for DOWN_AFTER_S or more, or when that tick made runs that were missed or that
+        start LATE_AFTER_S or more after their due time. Nothing the first time cats-eye ever
+        runs. A run skipped as it was made did not start, so it is in neither list."""
+        previous = self._previous_beat
+        if previous is None:
+            return
+        made = [replace(run, id=ids[run.id]) for run in after.runs if run.id in ids]
+        missed = [run for run in made if run.state is RunState.MISSED]
+        late = [
+            run
+            for run in made
+            if run.state in ACTIVE and now - run.due_at >= timedelta(seconds=LATE_AFTER_S)
+        ]
+        if now - previous.beat_at < timedelta(seconds=DOWN_AFTER_S) and not missed and not late:
+            return
+
+        def with_job(runs: list[Run]) -> list[tuple[Job, Run]]:
+            # A job removed by a request in this same tick keeps its row, and so its name.
+            return [
+                (
+                    after.jobs.get(run.job_key)
+                    or store.get_job(self.conn, run.job_key)
+                    or Job(run.job_key, run.job_key, "", ""),
+                    run,
+                )
+                for run in runs
+            ]
+
+        try:
+            subject, body = alerts.compose_downtime(
+                previous.beat_at, now, with_job(missed), with_job(late), self.tz
+            )
+        except Exception:
+            self.log.exception("the downtime alert is sent plainly")
+            subject = "cats-eye was not running"
+            body = (
+                f"cats-eye was not running until {show(now, self.tz)}, "
+                "but cats-eye could not describe what it missed.\n"
+                "Run: python -m cats_eye runs\n"
+            )
+        alerts.record(self.conn, "was_down", None, None, subject, body, now)
 
     def _note_problem(self, failure: Exception | None, now: datetime) -> None:
         """Make a scheduler that cannot decide visible: the setting `scheduler.problem`, and one
-        alert per episode, not again while the setting is set. A tick that decided without a
-        failure clears it. Its own transaction, since the tick's may have rolled back, and only
-        when something changes (only the scheduler writes the setting).
+        alert per episode, not again while the setting is set, and at most one per
+        ERROR_ALERT_EVERY, so a fault that comes and goes is not told at every return. A tick
+        that decided without a failure clears it. Its own transaction, since the tick's may have
+        rolled back, and only when something changes (only the scheduler writes the setting).
 
         The log gets the traceback when the problem starts, when its kind of error changes, and
         the first time this process meets it; otherwise one line at most once a minute."""
@@ -217,9 +305,12 @@ class Scheduler:
             return
         with db.transaction(self.conn):
             store.set_setting(self.conn, PROBLEM, problem)
-            if noted is None:
+            text = store.get_setting(self.conn, ERROR_ALERTED_AT)
+            last = None if text is None else from_text(text)
+            if noted is None and _due(now, last, ERROR_ALERT_EVERY):
                 subject, body = alerts.scheduler_error(now, self.tz)
                 alerts.record(self.conn, "scheduler_error", None, None, subject, body, now)
+                store.set_setting(self.conn, ERROR_ALERTED_AT, to_text(now))
 
     def _carry_out(self, effect: StartTry | AskCheck, now: datetime) -> None:
         if isinstance(effect, StartTry):
@@ -346,6 +437,47 @@ class Scheduler:
             subject, body = alerts.fallback(effect.kind, effect.job_key, name, now, self.tz)
         alerts.record(self.conn, effect.kind, effect.run_id, effect.job_key, subject, body, now)
 
+    # ------------------------------------------------------------ watching the keep-alive
+
+    def _watch_keepalive(self, now: datetime) -> None:
+        """The keep-alive is watched too (spec 7): when its heartbeat is KEEPALIVE_QUIET_S old,
+        the setting `keepalive.problem` and one alert, not again until a younger heartbeat clears
+        the setting. Nothing when no keep-alive has ever checked in."""
+        beat = store.heartbeat(self.conn, "keeper")
+        if beat is None:
+            return
+        noted = store.get_setting(self.conn, KEEPALIVE_PROBLEM)
+        if now - beat.beat_at < timedelta(seconds=KEEPALIVE_QUIET_S):
+            if noted is not None:
+                store.set_setting(self.conn, KEEPALIVE_PROBLEM, None)
+                self.log.info("the keep-alive is checking in again")
+            return
+        if noted is not None:
+            return
+        with db.transaction(self.conn):
+            store.set_setting(
+                self.conn, KEEPALIVE_PROBLEM, "the keep-alive has stopped checking in"
+            )
+            subject, body = alerts.keepalive_quiet(beat.beat_at, self.tz)
+            alerts.record(self.conn, "keepalive", None, None, subject, body, now)
+        self.log.warning("the keep-alive has not checked in since %s", to_text(beat.beat_at))
+
+    # ------------------------------------------------------------ clean-up
+
+    def _clean_up(self, now: datetime) -> None:
+        """Once per local day: at the day's first tick, and at the first tick after a start when
+        that day's has not run (store.clean_up). Tried once a day in this process: one that
+        fails is logged by the tick, and tried again the next day or at the next start."""
+        day = times.local_day(now, self.tz).isoformat()
+        if day == self._cleaned_day:
+            return
+        self._cleaned_day = day
+        if store.get_setting(self.conn, CLEANED_DAY) == day:
+            return
+        store.clean_up(self.conn, self.home, now)
+        store.set_setting(self.conn, CLEANED_DAY, day)
+        self.log.info("cleaned up old runs, output, alerts and requests")
+
     # ------------------------------------------------------------ the self-check
 
     def _selfcheck(self, now: datetime) -> None:
@@ -381,8 +513,11 @@ def run(
     sleep: Callable[[float], None] = time.sleep,
     max_ticks: int | None = None,
 ) -> int:
-    """Run the scheduler until SIGINT or SIGTERM (or max_ticks, for tests). 3: already running;
-    4: the PC's time zone could not be read."""
+    """Run the scheduler until SIGINT or SIGTERM, or until the tick that accepts a shutdown
+    request (or max_ticks, for tests). 3: already running; 4: the PC's time zone could not be read.
+
+    A command with no scheduler running holds the lock for a moment while it carries out its
+    request, so a lock that is taken is tried again for up to LOCK_WAIT_S before giving up."""
     home.mkdir(parents=True, exist_ok=True)
     try:
         tz = local_zone()
@@ -390,6 +525,11 @@ def run(
         print(NO_ZONE)
         return 4
     lock = proc.Lock.acquire(paths.lock_file(home))
+    for _ in range(round(LOCK_WAIT_S / LOCK_TRY_EVERY_S)):
+        if lock is not None:
+            break
+        sleep(LOCK_TRY_EVERY_S)
+        lock = proc.Lock.acquire(paths.lock_file(home))
     if lock is None:
         print("The scheduler is already running.")
         return 3
@@ -410,6 +550,8 @@ def run(
         while not stopping and (max_ticks is None or ticks < max_ticks):
             scheduler.tick()
             ticks += 1
+            if scheduler.shutdown_asked:
+                break
             if not stopping and (max_ticks is None or ticks < max_ticks):
                 sleep(1)
         return 0

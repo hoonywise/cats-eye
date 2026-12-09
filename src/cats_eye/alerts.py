@@ -5,7 +5,7 @@ import sqlite3
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, tzinfo
 
-from cats_eye import db, mail
+from cats_eye import db, durations, mail
 from cats_eye.clock import Clock, from_text, show, show_time, to_text
 from cats_eye.model import WORDS, Job, Run, RunState, Try
 
@@ -85,6 +85,46 @@ def scheduler_error(when: datetime, tz: tzinfo) -> tuple[str, str]:
         "cats-eye: the scheduler hit an error",
         f"The scheduler could not work out what to start at {show(when, tz)}. "
         "Jobs may not start until this is fixed.\n"
+        "Run: python -m cats_eye doctor\n",
+    )
+
+
+def compose_downtime(
+    down_from: datetime,
+    back_at: datetime,
+    missed: Sequence[tuple[Job, Run]],
+    late: Sequence[tuple[Job, Run]],
+    tz: tzinfo,
+) -> tuple[str, str]:
+    """The subject and body of the one alert after the scheduler was not running: how long, then
+    what was missed and what started late, each by due time. A list that is empty has no line. A
+    run due on another day than the one the scheduler came back on shows its day."""
+    back_day = back_at.astimezone(tz).date()
+
+    def due(run: Run) -> str:
+        same_day = run.due_at.astimezone(tz).date() == back_day
+        return show_time(run.due_at, tz) if same_day else show(run.due_at, tz)
+
+    def listed(pairs: Sequence[tuple[Job, Run]]) -> str:
+        ordered = sorted(pairs, key=lambda pair: (pair[1].due_at, pair[0].name))
+        # Each name on one line, so a name cannot add mail headers.
+        return ", ".join(f"{' '.join(job.name.split())} (due {due(run)})" for job, run in ordered)
+
+    lines = [f"cats-eye was not running from {show(down_from, tz)} to {show(back_at, tz)}."]
+    if missed:
+        lines.append(f"Missed: {listed(missed)}")
+    if late:
+        lines.append(f"Started late: {listed(late)}")
+    gap = durations.show(max(0, int((back_at - down_from).total_seconds())))
+    return f"cats-eye was not running for {gap}", "\n".join(lines) + "\n"
+
+
+def keepalive_quiet(last: datetime, tz: tzinfo) -> tuple[str, str]:
+    """The subject and body of the one alert sent when the keep-alive stops checking in."""
+    return (
+        "cats-eye: the keep-alive has stopped checking in",
+        f"The keep-alive last checked in at {show(last, tz)}. cats-eye will not come back after "
+        "the next restart of this PC until it is fixed.\n"
         "Run: python -m cats_eye doctor\n",
     )
 

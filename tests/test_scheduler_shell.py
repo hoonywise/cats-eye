@@ -33,7 +33,8 @@ def test_it_beats_while_it_runs(home: Path):
 def test_a_second_scheduler_exits(home: Path, capsys: pytest.CaptureFixture[str]):
     held = proc.Lock.acquire(paths.lock_file(home))
     assert held is not None
-    assert scheduler.run(home, FakeClock(utc(2026, 12, 8, 16)), max_ticks=1) == 3
+    clk = FakeClock(utc(2026, 12, 8, 16))
+    assert scheduler.run(home, clk, sleep=lambda s: None, max_ticks=1) == 3  # no real waiting
     assert "The scheduler is already running." in capsys.readouterr().out
     held.release()
 

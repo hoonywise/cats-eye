@@ -291,14 +291,29 @@ def _positive(text: str) -> int:
     return number
 
 
+_LIVE_ONLY = frozenset({"shutdown"})  # only a running scheduler can carry these out
+# Requests that must not take effect later, when the person has forgotten them: cancelled when
+# no scheduler answers in time.
+_NOW_OR_NEVER = frozenset({"run_now", "shutdown"})
+
+
 def _answer_here(
-    args: argparse.Namespace, conn: sqlite3.Connection, home: Path, tz: tzinfo
+    args: argparse.Namespace,
+    conn: sqlite3.Connection,
+    home: Path,
+    tz: tzinfo,
+    *,
+    cancel: int | None = None,
 ) -> bool:
-    """Answer the pending requests in this process if no scheduler holds the lock; True if so."""
+    """Answer the pending requests in this process if no scheduler holds the lock; True if so.
+    `cancel` is a request only a running scheduler can carry out: it is cancelled first, so the
+    next scheduler to start does not obey it."""
     lock = proc.Lock.acquire(paths.lock_file(home))
     if lock is None:
         return False
     try:
+        if cancel is not None:
+            store.cancel_request(conn, cancel)
         logs.setup(home, "scheduler")  # a refusal can point the person at this log
         scheduler.handle_requests(conn, args.clock.now(), tz, live=False)
     finally:
@@ -311,22 +326,30 @@ def _send(
 ) -> tuple[str, str | None]:
     """Add the request and get it answered. With no scheduler running (its lock is free) this
     process answers it; otherwise it waits for the scheduler. The outcome is "done", "refused"
-    (with the reason), "cancelled" (a run-now nobody answered) or "new" (still waiting)."""
+    (with the reason), "cancelled" (a run-now or restart nobody answered), "not running" (a
+    restart with no scheduler to stop) or "new" (still waiting)."""
     home, tz = _home(args), _zone(args)
     request_id = store.add_request(conn, request, args.clock.now())
+    live_only = request_id if request.kind in _LIVE_ONLY else None
+    here = False
     deadline = time.monotonic() + ANSWER_WAIT_S
     while True:
         # Each look tries the lock again: a holder that let go meanwhile means no scheduler is
         # running after all, and this process answers.
-        if _answer_here(args, conn, home, tz):
+        if _answer_here(args, conn, home, tz, cancel=live_only):
+            here = True
             break
         if store.request_result(conn, request_id)[0] != "new" or time.monotonic() >= deadline:
             break
         time.sleep(_ASK_EVERY_S)
-    if request.kind == "run_now":
-        # A run nobody answered must not start later, when the person has forgotten it.
-        store.cancel_request(conn, request_id)
-    return store.request_result(conn, request_id)
+    if request.kind in _NOW_OR_NEVER:
+        store.cancel_request(conn, request_id)  # nothing when it was answered
+    outcome, reason = store.request_result(conn, request_id)
+    if here and outcome == "cancelled":
+        # Cancelled by this process, so no scheduler had it. One that answered it and then let
+        # go of the lock left it done.
+        return "not running", None
+    return outcome, reason
 
 
 def _carry_out(
@@ -344,7 +367,10 @@ def _carry_out(
     if outcome == "refused" and reason is not None:
         print(f"Not done: {reason if reason.endswith('.') else reason + '.'}")
         return 1
-    if request.kind == "run_now":
+    if outcome == "not running":
+        print("The scheduler is not running.")
+        return 1
+    if request.kind in _NOW_OR_NEVER:
         print("Not done: the scheduler did not answer.")
         return 1
     print("Saved. The scheduler has not picked it up yet.")
@@ -367,6 +393,16 @@ def _run_now(args: argparse.Namespace) -> int:
 
 def _stop(args: argparse.Namespace) -> int:
     return _control(args, "stop", lambda name: f"{name} is being stopped.")
+
+
+def _restart(args: argparse.Namespace) -> int:
+    with _database(args) as conn:
+        return _carry_out(
+            args,
+            conn,
+            Request("shutdown"),
+            lambda: ["The scheduler is stopping. The keep-alive starts it again within 5 minutes."],
+        )
 
 
 def _changes(args: argparse.Namespace, conn: sqlite3.Connection, kind: str) -> dict[int, Change]:
@@ -510,6 +546,9 @@ def build_parser() -> argparse.ArgumentParser:
     move.add_argument("--to", required=True, metavar="HH:MM")
     move.add_argument("--from", dest="from_", metavar="HH:MM", help="which of today's runs")
     move.set_defaults(func=_move)
+    commands.add_parser(
+        "restart", help="stop the scheduler; the keep-alive starts it again"
+    ).set_defaults(func=_restart)
     return parser
 
 

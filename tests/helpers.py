@@ -145,6 +145,21 @@ def scheduler_with(
     return made
 
 
+def scheduler_again(
+    home: Path,
+    *,
+    clock: Clock,
+    spawn: Callable[[Sequence[str], Path], proc.Spawned] | None = None,
+) -> scheduler.Scheduler:
+    """Another scheduler on the same data folder with its jobs as they are, as after a restart: a
+    pretend clock and the zone LA. The conftest closes it after the test."""
+    made = scheduler.Scheduler(
+        home, clock, tz=LA, spawn=spawn if spawn is not None else proc.spawn_detached
+    )
+    _made.append(made)
+    return made
+
+
 def close_schedulers() -> None:
     """Close every scheduler `scheduler_with` made."""
     while _made:

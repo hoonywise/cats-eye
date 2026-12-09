@@ -8,8 +8,8 @@ from cats_eye import alerts, durations, forecast, store, times
 from cats_eye.clock import show, show_time
 from cats_eye.jobsfile import DAY_NAMES
 from cats_eye.model import ACTIVE, ALL_DAYS, WORDS, After, At, Every, Job, Run, RunState
+from cats_eye.scheduler import KEEPALIVE_PROBLEM, STALE_AFTER_S
 from cats_eye.scheduler import PROBLEM as SCHEDULER_PROBLEM
-from cats_eye.scheduler import STALE_AFTER_S
 
 KEEPER_PROBLEM = "keeper.problem"
 NO_ESTIMATE = "no estimate yet"
@@ -75,6 +75,8 @@ def header(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> list[str]:
         lines.append(_sentence(f"The scheduler reported a problem: {problem}"))
     if (problem := store.get_setting(conn, KEEPER_PROBLEM)) is not None:
         lines.append(_sentence(f"The keep-alive reported a problem: {problem}"))
+    if store.get_setting(conn, KEEPALIVE_PROBLEM) is not None:
+        lines.append("The keep-alive has stopped checking in.")
     unsent, error = alerts.waiting(conn)
     if unsent:
         count = "1 alert has" if unsent == 1 else f"{unsent} alerts have"
