@@ -85,6 +85,12 @@ def _pass(
     # running: that is not a scheduler that has stopped responding.
     lock = proc.Lock.acquire_within(paths.lock_file(home), LOCK_WAIT_S, LOCK_TRY_EVERY_S, sleep)
     if lock is None:
+        # A scheduler that beat while this pass waited is running: after a wake from sleep this
+        # pass can come before the scheduler's first tick.
+        scheduler = store.heartbeat(conn, "scheduler")
+        if scheduler is not None and heartbeat_is_fresh(scheduler.beat_at, clock.now()):
+            log.info("the scheduler is running")
+            return None, False
         log.warning("the scheduler holds its lock but does not beat; not starting another")
         return NOT_RESPONDING, False
     lock.release()

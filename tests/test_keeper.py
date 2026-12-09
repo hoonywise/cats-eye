@@ -275,6 +275,45 @@ def test_a_lock_held_throughout_is_a_scheduler_that_does_not_respond(home: Path)
     assert sum(sleeps) == pytest.approx(5) and max(sleeps) <= 0.5
 
 
+def a_pass_with_the_lock_held(home: Path, *, beats: bool) -> tuple[str | None, list[str]]:
+    """A keeper pass after a wake from sleep, before the scheduler's first tick: the heartbeat
+    is two hours old and the scheduler holds its lock throughout. With `beats`, it beats while
+    the keeper waits for the lock. The keeper's problem afterwards, and the subjects it emailed."""
+    clk = FakeClock(NOW)
+    conn = db.connect(home)
+    store.beat(conn, "scheduler", 1, NOW - timedelta(hours=2))
+    held = proc.Lock.acquire(paths.lock_file(home))
+    assert held is not None
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        if beats and len(sleeps) == 3:
+            store.beat(conn, "scheduler", 1, clk.now())  # its first tick after the wake
+
+    sent: list[str] = []
+    spawn = started(home, clk)
+    try:
+        keeper.run(home, clk, spawn=spawn, sleep=sleep, send=lambda c, s, b: sent.append(s))
+    finally:
+        held.release()
+    assert spawn.calls == []
+    problem = store.get_setting(conn, "keeper.problem")
+    conn.close()
+    return problem, sent
+
+
+def test_a_scheduler_that_beats_while_the_keeper_waits_for_its_lock_is_running(home: Path):
+    assert a_pass_with_the_lock_held(home, beats=True) == (None, [])
+
+
+def test_a_scheduler_that_holds_its_lock_and_does_not_beat_is_still_reported(home: Path):
+    assert a_pass_with_the_lock_held(home, beats=False) == (
+        "the scheduler is running but not responding",
+        ["cats-eye: the scheduler is running but not responding"],
+    )
+
+
 def test_a_failure_to_start_is_a_problem_not_an_error(home: Path):
     def cannot(args: list[str], log: Path) -> proc.Spawned:
         raise proc.CannotStart("no such program")
