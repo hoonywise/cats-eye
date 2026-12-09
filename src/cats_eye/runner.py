@@ -8,7 +8,7 @@ import logging
 import os
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -73,15 +73,22 @@ def _run(
         except sqlite3.IntegrityError:
             log.info("run %s try %s already has a runner", run_id, number)
             return 1
-    output.parent.mkdir(parents=True, exist_ok=True)
-
+    if the_run.stop_requested:
+        # Asked to stop after it was given its turn: its command is never started, and the try
+        # ends stopped, as a stop while it runs ends it.
+        log.info("run %s try %s was asked to stop before it started", run_id, number)
+        _finish(conn, run_id, number, try_id, clock, sleep, log, Outcome(None, False, True))
+        return 0
     try:
-        child = proc.Child.start(
-            job.command, cwd=job.folder, env={**os.environ, **job.env}, output=output
-        )
-    except proc.CannotStart as problem:
-        with open(output, "ab") as out:
-            out.write(f"{problem}\n".encode())
+        child = _start(job.command, job.folder, job.env, output)
+    except _NotStarted as problem:
+        # The try is recorded, so it must end: as a command that could not start, whose job's
+        # tries then apply.
+        try:
+            with open(output, "ab") as out:
+                out.write(f"{problem}\n".encode())
+        except OSError:
+            pass  # no output file to say it in: the log says it
         log.warning("run %s try %s could not start: %s", run_id, number, problem)
         _finish(conn, run_id, number, try_id, clock, sleep, log, Outcome(None, False, False))
         return 0
@@ -110,6 +117,27 @@ def _run(
         log.exception("run %s try %s: unexpected error", run_id, number)
         raise
     return 0
+
+
+class _NotStarted(Exception):
+    """The command was not started; the message says why in plain words that are safe to keep."""
+
+
+def _start(command: str, folder: str, env: Mapping[str, str], output: Path) -> proc.Child:
+    """Make the output folder and start the command. Any failure raises _NotStarted, worded
+    from what failed and the error's class: an error's own text could hold a secret, and only
+    proc.CannotStart's is built to be safe."""
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        why = f"the output folder could not be made: {output.parent} ({type(error).__name__})"
+        raise _NotStarted(why) from error
+    try:
+        return proc.Child.start(command, cwd=folder, env={**os.environ, **env}, output=output)
+    except proc.CannotStart as error:
+        raise _NotStarted(str(error)) from error
+    except Exception as error:
+        raise _NotStarted(f"it could not be started ({type(error).__name__})") from error
 
 
 class Outcome(NamedTuple):

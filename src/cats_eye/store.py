@@ -387,15 +387,23 @@ def _scheduled_through(conn: sqlite3.Connection, default: datetime) -> datetime:
     return default if through is None else through
 
 
-def load_state(conn: sqlite3.Connection, awake_since: datetime) -> State:
+def load_state(
+    conn: sqlite3.Connection, awake_since: datetime, *, now: datetime | None = None
+) -> State:
     """The jobs, the changes and the runs the rules need: those still active, those whose jobs
-    after it are not yet handled, and those whose slot is later than `scheduled_through`."""
+    after it are not yet handled, and those whose slot is later than `scheduled_through` or
+    `now`, whichever is earlier. `now` is `awake_since` unless given: the scheduler, awake
+    since long before, gives it.
+
+    After the clock was set back, `now` is the earlier: the runs made while the clock was ahead
+    are given too, so no rule takes their slots as still to come."""
     through = _scheduled_through(conn, awake_since)
+    since = min(through, now or awake_since)
     active = ", ".join(f"'{state.value}'" for state in sorted(ACTIVE))
     rows = conn.execute(
         f"SELECT * FROM runs WHERE state IN ({active}) OR followers_done = 0 "
         "OR slot > ? ORDER BY id",
-        (to_text(through),),
+        (to_text(since),),
     )
     changes = conn.execute("SELECT * FROM changes ORDER BY id")
     return State(
@@ -448,9 +456,14 @@ def save_state(
 ) -> dict[int, int]:
     """Write what differs between `before` and `after`; the caller holds the transaction.
 
-    Returns the real id of each run that came with a negative one (a change is never referred
-    to by its temporary id). A run is never deleted.
+    Returns the real id of each run that came with a negative one and was saved (a change is
+    never referred to by its temporary id). A run is never deleted.
     A job that is only in `before` is marked removed, and keeps its row for its history.
+
+    A new run whose job already has a run for its slot is left unsaved, and so is each new run
+    made for the jobs after it: two runs for one slot must never be, and one such run must not
+    undo the whole save. Neither has an id here; what else changed is saved as given, including
+    a change the rules marked used when they made that run.
     """
     for key, job in after.jobs.items():
         if before.jobs.get(key) != job:
@@ -459,13 +472,24 @@ def save_state(
         conn.execute("UPDATE jobs SET removed_at = ? WHERE key = ?", (to_text(now), key))
 
     ids: dict[int, int] = {}
+    unsaved: set[int] = set()
     old_runs = {run.id: run for run in before.runs}
     new_runs = [run for run in after.runs if run.id < 0]
     names = ", ".join(_RUN_COLUMNS)
     marks = ", ".join("?" for _ in _RUN_COLUMNS)
     for run in new_runs:  # a parent is pointed at its real id once every new run has one
+        if run.parent_run_id in unsaved:  # a run is made after its parent, so comes after it
+            unsaved.add(run.id)
+            continue
         values = [_run_value(run, column, lambda _: None) for column in _RUN_COLUMNS]
-        done = conn.execute(f"INSERT INTO runs ({names}) VALUES ({marks})", values)
+        done = conn.execute(
+            f"INSERT INTO runs ({names}) VALUES ({marks}) "
+            "ON CONFLICT (job_key, slot) WHERE slot IS NOT NULL DO NOTHING",
+            values,
+        )
+        if done.rowcount == 0:  # its job already has a run for that slot
+            unsaved.add(run.id)
+            continue
         assert done.lastrowid is not None
         ids[run.id] = done.lastrowid
 
@@ -473,7 +497,7 @@ def save_state(
         return ids.get(parent, parent) if parent is not None else None
 
     for run in new_runs:
-        if run.parent_run_id is not None:
+        if run.id in ids and run.parent_run_id is not None:
             conn.execute(
                 "UPDATE runs SET parent_run_id = ? WHERE id = ?",
                 (real(run.parent_run_id), ids[run.id]),

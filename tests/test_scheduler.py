@@ -1,6 +1,7 @@
 """The scheduler's tick. Two kinds of test, never mixed in one test (see tests/helpers.py): real
 runners on the system clock, and a pretend clock with `fake_spawn`."""
 
+import errno
 import logging
 import os
 import sqlite3
@@ -9,6 +10,8 @@ import sys
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
+from datetime import date
 from pathlib import Path
 from zoneinfo import ZoneInfoNotFoundError
 
@@ -16,8 +19,8 @@ import pytest
 
 from cats_eye import alerts, db, jobsfile, proc, rules, scheduler, store
 from cats_eye.clock import FakeClock, to_text
-from cats_eye.model import Check, JobsFile, Request, Run, RunState, State
-from tests.builders import LA, after, at, job, local
+from cats_eye.model import Change, Check, JobsFile, Request, Run, RunState, State
+from tests.builders import LA, WED, after, at, job, local
 from tests.conftest import FakeKeyring
 from tests.helpers import (
     at_now,
@@ -163,15 +166,11 @@ def test_a_chain_runs_from_start_to_finish(home):
 
 def test_jobs_that_share_something_never_overlap(home, tmp_path):
     log = tmp_path / "times"
+    start = at_now()  # once: two readings can fall in two minutes
     s = scheduler_with(
         home,
         *(
-            job(
-                k,
-                command=script("mark_start_and_end.py", log, k, 0.3),
-                start=at_now(),
-                shares=("t",),
-            )
+            job(k, command=script("mark_start_and_end.py", log, k, 0.3), start=start, shares=("t",))
             for k in "ab"
         ),
     )
@@ -260,12 +259,13 @@ def test_closing_the_scheduler_ends_its_checks(home, tmp_path):
 
 def test_a_runner_that_cannot_be_started_fails_the_run(home):
     def broken(args, log):
-        raise OSError("cannot start")
+        raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN))
 
     s = scheduler_with(home, job("a", command="x", start=at_now()), spawn=broken)
     s.tick()
     run = latest(home, "a")
-    assert (run.state, run.reason) == ("failed", "its runner could not be started: cannot start")
+    why = f"{os.strerror(errno.EAGAIN)} (BlockingIOError)"
+    assert (run.state, run.reason) == ("failed", f"its runner could not be started: {why}")
 
 
 def test_requests_are_carried_out_and_answered(home):
@@ -293,10 +293,11 @@ def test_a_removed_job_that_is_running_still_gets_its_result(home):
 def test_an_alert_is_recorded_once_and_a_mail_error_does_not_stop_the_tick(
     home, fake_keyring: FakeKeyring
 ):
+    start = at_now()  # once: two readings can fall in two minutes
     s = scheduler_with(
         home,
-        job("a", name="Dashboard refresh", command=script("exit_with.py", 3), start=at_now()),
-        job("b", command=script("exit_with.py", 0), start=at_now()),
+        job("a", name="Dashboard refresh", command=script("exit_with.py", 3), start=start),
+        job("b", command=script("exit_with.py", 0), start=start),
     )
     ticking(s, lambda: state_of(home, "a") == "failed" and state_of(home, "b") == "succeeded")
     s.tick()
@@ -396,6 +397,143 @@ def test_a_clock_set_back_does_not_start_a_job_twice(home):  # Review Focus 4
     conn = db.connect(home)
     assert len(store.recent_runs(conn, "a", 10)) == 1
     conn.close()
+
+
+def runs_of(home: Path, job_key: str) -> list[tuple[object, RunState]]:
+    """The job's runs as (slot, state), newest first."""
+    conn = db.connect(home)
+    try:
+        return [(r.slot, r.state) for r in store.recent_runs(conn, job_key, 20)]
+    finally:
+        conn.close()
+
+
+def no_tick_failed(home: Path) -> bool:
+    return setting(home, "scheduler.problem") is None and "scheduler_error" not in alert_kinds(home)
+
+
+def test_a_move_after_the_clock_was_set_back_cannot_take_a_time_that_already_ran(
+    home, fake_keyring: FakeKeyring
+):
+    """refresh ran at 09:00 and the rules planned up to 09:30; then the clock is set back to
+    08:30. The 09:00 run still counts: a move cannot make a second run for that time, and no
+    tick fails."""
+    clk = FakeClock(local(9))
+    s = scheduler_with(
+        home, job("refresh", command="x", start=at("09:00")), clock=clk, spawn=fake_spawn
+    )
+    s.tick()
+    clk.set(local(9, 10))
+    runner_ends(home, "refresh", clk.now())
+    s.tick()
+    clk.set(local(9, 30))
+    s.tick()
+    clk.set(local(8, 30))  # the clock is set back
+    s.tick()
+    asked = ask(home, Request("move", "refresh", {"to": "08:45"}), clk.now())
+    s.tick()
+    assert answer(home, asked) == ("refused", "it has no run left today")
+    clk.set(local(8, 45))
+    s.tick()
+    pass_time(s, clk, 30)
+    assert runs_of(home, "refresh") == [(local(9), RunState.SUCCEEDED)]
+    assert no_tick_failed(home)
+
+
+def test_after_the_clock_was_ahead_a_move_or_a_skip_for_today_does_no_harm(
+    home, fake_keyring: FakeKeyring
+):
+    """The clock ran two days ahead for a while, so the rules made the runs of those days (the
+    earlier ones missed). Set right again, those runs still count: a move of today's run is
+    refused, a skip takes the first time with no run yet, and no tick fails."""
+    thu, fri = date(2026, 12, 10), date(2026, 12, 11)
+    clk = FakeClock(local(8))
+    s = scheduler_with(
+        home, job("refresh", command="x", start=at("08:45")), clock=clk, spawn=fake_spawn
+    )
+    s.tick()
+    clk.set(local(9, day=thu))  # two days ahead
+    s.tick()
+    runner_ends(home, "refresh", clk.now())
+    s.tick()
+    clk.set(local(8, 5))  # set right: Tuesday again
+    s.tick()
+    move = ask(home, Request("move", "refresh", {"to": "10:00"}), clk.now())
+    skip = ask(home, Request("skip", "refresh"), clk.now())
+    s.tick()
+    assert answer(home, move) == ("refused", "it has no run left today")
+    assert answer(home, skip) == ("done", None)
+    clk.set(local(10))
+    s.tick()
+    pass_time(s, clk, 30)
+    assert runs_of(home, "refresh") == [
+        (local(8, 45, day=thu), RunState.SUCCEEDED),
+        (local(8, 45, day=WED), RunState.MISSED),
+        (local(8, 45), RunState.MISSED),
+    ]
+    conn = db.connect(home)
+    skips = [c.slot for c in store.load_state(conn, clk.now()).changes if c.kind == "skip"]
+    conn.close()
+    assert skips == [local(8, 45, day=fri)]
+    assert no_tick_failed(home)
+
+
+def test_a_move_of_todays_run_still_moves_it(home):
+    clk = FakeClock(local(8))
+    s = scheduler_with(
+        home, job("refresh", command="x", start=at("08:45")), clock=clk, spawn=fake_spawn
+    )
+    s.tick()
+    asked = ask(home, Request("move", "refresh", {"to": "10:00"}), clk.now())
+    s.tick()
+    assert answer(home, asked) == ("done", None)
+    clk.set(local(8, 45))
+    s.tick()
+    assert state_of(home, "refresh") is None
+    clk.set(local(10))
+    s.tick()
+    run = latest(home, "refresh")
+    assert (run.slot, run.due_at, run.state) == (local(8, 45), local(10), RunState.RUNNING)
+
+
+def test_a_run_made_for_a_time_that_already_has_one_is_left_unsaved_and_the_tick_goes_on(
+    home, fake_keyring: FakeKeyring
+):
+    """Whatever let it happen (here a move saved by an older cats-eye for a time that had
+    already run): the run the rules make for a time that already has a run is left unsaved,
+    the move that made it is used, one line is logged, and the rest of the tick is kept."""
+    clk = FakeClock(local(9))
+    started: list[int] = []
+    s = scheduler_with(
+        home,
+        job("refresh", command="x", start=at("09:00")),
+        job("other", command="x", start=at("10:00")),
+        clock=clk,
+        spawn=recording_spawn(started),
+    )
+    s.tick()
+    runner_ends(home, "refresh", clk.now())
+    s.tick()
+    ran = latest(home, "refresh")
+    conn = db.connect(home)
+    before = store.load_state(conn, clk.now())
+    bad = Change(-1, "refresh", "move", local(9), local(10), local(23, 59))
+    with db.transaction(conn):
+        store.save_state(conn, before, replace(before, changes=(bad,)), clk.now())
+    conn.close()
+    asked = ask(home, Request("off", "refresh"), clk.now())
+    clk.set(local(10))
+    s.tick()
+    other = latest(home, "other")
+    assert no_tick_failed(home)
+    assert runs_of(home, "refresh") == [(local(9), RunState.SUCCEEDED)]
+    assert started == [ran.id, other.id] and other.state is RunState.RUNNING
+    assert answer(home, asked) == ("done", None)
+    conn = db.connect(home)
+    assert [c.used for c in store.load_state(conn, clk.now()).changes] == [True]
+    conn.close()
+    lines = [line for line in log_of(home).splitlines() if "was not saved" in line]
+    assert len(lines) == 1 and "refresh" in lines[0]
 
 
 def test_loading_jobs_replaces_the_shared_things_too(home):
@@ -552,6 +690,88 @@ def test_a_runner_that_could_not_start_is_handled_by_the_rules(home, fake_keyrin
     b = latest(home, "b")
     assert alert_subjects(home) == ["cats-eye: A failed"]
     assert (b.state, b.reason) == ("skipped", "A failed")
+
+
+def test_a_runner_that_cannot_be_started_is_tried_again_while_tries_are_left(
+    home, fake_keyring: FakeKeyring
+):
+    """As a command that could not start: the job's tries apply. The reason is worded from the
+    error's kind, never its text."""
+    clk = FakeClock(local(8))
+
+    def broken(args, log):
+        raise RuntimeError("password=hunter2")
+
+    s = scheduler_with(
+        home,
+        job("a", command="x", start=at("08:00"), tries=2, retry_wait_s=300),
+        clock=clk,
+        spawn=broken,
+    )
+    s.tick()
+    run = latest(home, "a")
+    assert (run.state, run.retry_at, run.tries_used) == (RunState.RETRYING, local(8, 5), 1)
+    assert run.ended_at is None and run.holds == () and alert_kinds(home) == []
+    pass_time(s, clk, 300)  # 08:05: tried again, and again it cannot be started
+    run = latest(home, "a")
+    assert (run.state, run.retry_at, run.tries_used) == (RunState.RETRYING, local(8, 10), 2)
+    pass_time(s, clk, 300)  # 08:10: no tries left
+    run = latest(home, "a")
+    assert (run.state, run.tries_used, run.ended_at) == (RunState.FAILED, 3, local(8, 10))
+    assert run.reason == "its runner could not be started: RuntimeError"
+    pass_time(s, clk, 5)
+    assert alert_subjects(home) == ["cats-eye: A failed"]
+    assert "hunter2" not in log_of(home)
+
+
+def test_a_runner_that_cannot_be_started_for_a_job_that_cannot_be_found_fails_the_run(
+    home, monkeypatch
+):
+    clk = FakeClock(local(8))
+
+    def broken(args, log):
+        raise RuntimeError("no")
+
+    s = scheduler_with(
+        home,
+        job("a", command="x", start=at("08:00"), tries=2, retry_wait_s=300),
+        clock=clk,
+        spawn=broken,
+    )
+    monkeypatch.setattr(store, "get_job", lambda conn, key: None)
+    s.tick()
+    run = latest(home, "a")
+    assert (run.state, run.ended_at) == (RunState.FAILED, local(8))
+    assert run.reason == "its runner could not be started: RuntimeError"
+
+
+def test_a_runner_that_cannot_be_started_with_no_tries_left_tells_who_did_not_run(
+    home, fake_keyring: FakeKeyring
+):
+    clk = FakeClock(local(8))
+
+    def broken(args, log):
+        raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN))
+
+    s = scheduler_with(
+        home,
+        job("a", command="x", start=at("08:00")),
+        job("b", command="x", start=after("a")),
+        job("c", command="x", start=after("b")),
+        clock=clk,
+        spawn=broken,
+    )
+    s.tick()
+    assert state_of(home, "a") == "failed"
+    pass_time(s, clk, 5)
+    assert [(kind, subject, body) for kind, _, subject, body in alerts_in_full(home)] == [
+        (
+            "failed",
+            "cats-eye: A failed",
+            "A failed.\nWhen: Tue Dec 8, 8:00 AM\n2 jobs after it did not run.\n",
+        )
+    ]
+    assert (state_of(home, "b"), state_of(home, "c")) == ("skipped", "skipped")
 
 
 def test_one_effect_that_fails_does_not_stop_the_others(home, monkeypatch):

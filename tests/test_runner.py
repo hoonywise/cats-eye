@@ -2,12 +2,12 @@ import sqlite3
 import threading
 import time
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from cats_eye import db, runner, store
+from cats_eye import db, proc, runner, store
 from cats_eye.clock import SystemClock
 from cats_eye.model import Job, Run, RunState, State
 from tests.builders import job
@@ -220,6 +220,80 @@ def test_a_stop_request_made_as_the_command_ends_is_kept_and_does_not_change_the
     assert run is not None and run.state == "succeeded" and run.stop_requested
 
 
+def test_a_run_asked_to_stop_before_its_command_starts_is_not_started(home, tmp_path, monkeypatch):
+    """The stop came after the scheduler gave the run its turn and before its runner began:
+    the command never starts, the try is recorded and the run ends stopped, as a stop while
+    running ends it."""
+    marker = tmp_path / "ran.txt"
+    run_id = save(home, job("a", command=script("write_later.py", marker, 0)), stop_requested=True)
+    real = proc.Child.start
+    starts = []
+
+    def counted(*args, **kwargs):
+        starts.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(proc.Child, "start", counted)
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 0
+    run = stored(home, run_id)
+    (one,) = tries_of(home, run_id)
+    assert starts == []
+    assert run.state == "stopped" and run.ended_at is not None and run.holds == ()
+    assert (one.number, one.exit_code, one.result) == (1, None, "stopped")
+    assert one.ended_at is not None
+    time.sleep(0.5)
+    assert not marker.exists()
+
+
+def in_the_way(home: Path, run_id: int) -> Path:
+    """A file where the run's output folder would be made."""
+    (home / "output").mkdir(exist_ok=True)
+    blocker = home / "output" / str(run_id)
+    blocker.write_text("in the way")
+    return blocker
+
+
+def runner_log(home: Path) -> str:
+    return (home / "logs" / "runner.log").read_text()
+
+
+def test_a_try_whose_output_folder_cannot_be_made_fails_with_a_plain_reason(home):
+    run_id = save(home, job("a", command=script("exit_with.py", 0)))
+    blocker = in_the_way(home, run_id)
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 0
+    run = stored(home, run_id)
+    (one,) = tries_of(home, run_id)
+    assert run.state == "failed" and run.ended_at is not None and run.holds == ()
+    assert (one.exit_code, one.result) == (None, "failed") and one.ended_at is not None
+    assert f"the output folder could not be made: {blocker} (FileExistsError)" in runner_log(home)
+
+
+def test_a_try_whose_output_folder_cannot_be_made_is_tried_again_while_tries_are_left(home):
+    run_id = save(home, job("a", command=script("exit_with.py", 0), tries=1, retry_wait_s=300))
+    in_the_way(home, run_id)
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 0
+    run = stored(home, run_id)
+    (one,) = tries_of(home, run_id)
+    assert run.state == "retrying" and run.retry_at is not None
+    assert one.result == "failed" and one.ended_at is not None
+
+
+def test_an_unexpected_error_starting_the_command_fails_the_try_without_its_text(home, monkeypatch):
+    run_id = save(home, job("a", command=script("exit_with.py", 0)))
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("password=hunter2")
+
+    monkeypatch.setattr(proc.Child, "start", broken)
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 0
+    run = stored(home, run_id)
+    (one,) = tries_of(home, run_id)
+    assert run.state == "failed" and one.result == "failed" and one.ended_at is not None
+    said = "it could not be started (RuntimeError)"
+    assert said in runner_log(home) and said.encode() in output_of(home, run)
+    assert "hunter2" not in runner_log(home) and b"hunter2" not in output_of(home, run)
+
+
 def test_a_missing_folder_fails_with_a_plain_reason(home):
     run = ran(home, job("a", command="anything", folder=str(home / "nowhere")))
     (one,) = tries_of(home, run.id)
@@ -391,6 +465,19 @@ def test_an_unexpected_error_is_logged_with_its_traceback(home, monkeypatch):
     assert "the database went away" in log and "Traceback" in log
 
 
+class Stepping:
+    """A clock the test controls: each reading is a second after the one before, so a heartbeat
+    is due at every poll. (The system clock has whole seconds: a beat every 0.1 s on it really
+    comes once a second, and a job of one second could end before the beat after a busy one.)"""
+
+    def __init__(self, start: datetime) -> None:
+        self._now = start
+
+    def now(self) -> datetime:
+        self._now += timedelta(seconds=1)
+        return self._now
+
+
 def test_a_busy_database_during_a_heartbeat_does_not_end_the_job(home, monkeypatch):
     run_id = save(home, job("a", command=script("sleep_then_exit.py", 1, 0)))
     real = store.beat_run
@@ -403,7 +490,7 @@ def test_a_busy_database_during_a_heartbeat_does_not_end_the_job(home, monkeypat
         return real(*args, **kwargs)
 
     monkeypatch.setattr(store, "beat_run", busy_once)
-    code = runner.run(home, run_id, SystemClock(), poll_every=0.05, beat_every=0.1)
+    code = runner.run(home, run_id, Stepping(NOW), poll_every=0.05, beat_every=0.1)
     assert code == 0 and stored(home, run_id).state == "succeeded" and len(calls) > 2
     assert "database is locked" in (home / "logs" / "runner.log").read_text()
 

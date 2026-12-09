@@ -191,18 +191,21 @@ def send_pending(
     send: Callable[[sqlite3.Connection, str, str], None] = mail.send_now,
     clock: Clock | None = None,
 ) -> int:
-    """Send each alert that is due, fewest tries first, then oldest. Returns how many were sent.
+    """Send each alert that is waiting, fewest tries first, then oldest. Returns how many were
+    sent.
 
     The first failure ends the pass and is kept on that alert. Every alert still waiting gets
     its next try RETRY_S after the moment of the failure (the clock's time when one is given,
-    else `now`), so a mail server that does not answer costs at most one slow failure per
-    RETRY_S. An alert the server keeps refusing drops behind newer ones instead of holding them
-    back. A failure to send never raises."""
-    due = [
-        row
-        for row in conn.execute("SELECT * FROM alerts WHERE sent_at IS NULL ORDER BY attempts, id")
-        if row["next_try_at"] is None or from_text(row["next_try_at"]) <= now
-    ]
+    else `now`). Until then no alert is tried, one recorded since included, so a mail server
+    that does not answer costs at most one slow failure per RETRY_S. A wait whose failure is
+    later than `now` is over: the clock was set back. An alert the server keeps refusing drops
+    behind newer ones instead of holding them back. A failure to send never raises."""
+    due = conn.execute(
+        "SELECT * FROM alerts WHERE sent_at IS NULL ORDER BY attempts, id"
+    ).fetchall()
+    waits = {from_text(row["next_try_at"]) for row in due if row["next_try_at"] is not None}
+    if any(wait - timedelta(seconds=RETRY_S) <= now < wait for wait in waits):
+        return 0
     sent = 0
     for row in due:
         try:
