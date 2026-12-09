@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from cats_eye import alerts, db, durations, keeper, mail, paths, scheduler, secrets, store
-from cats_eye.clock import Clock, local_zone, show
+from cats_eye.clock import Clock, from_text, local_zone, show
 from cats_eye.model import After, Job
 from cats_eye.scheduler import heartbeat_is_fresh
 from cats_eye.setup_cmd import TASK_NAME
@@ -220,8 +220,14 @@ def _time_zone(tz: tzinfo | None) -> tuple[tzinfo, list[Result]]:
 
 
 def _scheduler(conn: sqlite3.Connection, clock: Clock, tz: tzinfo) -> list[Result]:
+    """A scheduler that stopped on purpose (`restart`) removed its heartbeat and recorded when it
+    stopped; with neither, no scheduler has ever run on this data folder."""
     beat = store.heartbeat(conn, "scheduler")
     if beat is None:
+        stopped = store.get_setting(conn, scheduler.STOPPED_AT)
+        if stopped is not None:
+            when = show(from_text(stopped), tz)
+            return [_fail(f"Scheduler: not running; it was stopped on purpose at {when}")]
         return [_fail("Scheduler: not running, and it has never run")]
     if heartbeat_is_fresh(beat.beat_at, clock.now()):
         return [_ok(f"Scheduler: running since {show(beat.started_at, tz)}")]

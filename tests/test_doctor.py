@@ -122,6 +122,27 @@ def test_a_scheduler_not_seen_for_a_while_is_not_running(home: Path, fake_keyrin
     assert "not running" in scheduler.text and "7:50 AM" in scheduler.text
 
 
+def scheduler_line(home: Path) -> doctor.Result:
+    results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
+    (line,) = [r for r in results if r.text.startswith("Scheduler:")]
+    return line
+
+
+def test_a_data_folder_where_no_scheduler_ever_ran(home: Path, fake_keyring: FakeKeyring) -> None:
+    assert scheduler_line(home) == doctor.Result(
+        "fail", "Scheduler: not running, and it has never run"
+    )
+
+
+def test_a_scheduler_stopped_on_purpose_says_when(home: Path, fake_keyring: FakeKeyring) -> None:
+    conn = db.connect(home)  # what a scheduler leaves when it stops for `restart`: no heartbeat
+    store.set_setting(conn, scheduler.STOPPED_AT, "2026-12-08T15:58:00Z")
+    conn.close()
+    assert scheduler_line(home) == doctor.Result(
+        "fail", "Scheduler: not running; it was stopped on purpose at Tue Dec 8, 7:58 AM"
+    )
+
+
 def test_a_heartbeat_an_hour_ahead_is_not_a_running_scheduler(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
     conn = db.connect(home)  # it beat while the clock ran an hour fast; the clock was set right
     store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 17))
