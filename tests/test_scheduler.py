@@ -745,6 +745,37 @@ def test_a_runner_that_cannot_be_started_for_a_job_that_cannot_be_found_fails_th
     assert run.reason == "its runner could not be started: RuntimeError"
 
 
+def test_a_run_asked_to_stop_whose_runner_cannot_be_started_ends_stopped(
+    home, fake_keyring: FakeKeyring
+):
+    """The stop is read in the tick that gives the run its turn, and then its runner cannot be
+    started: the run ends stopped, as its runner would have ended it, not failed. No failure
+    alert, and the jobs after it are skipped as after a stopped run, "either way" included."""
+    clk = FakeClock(local(8))
+
+    def broken(args, log):
+        raise RuntimeError("no")
+
+    s = scheduler_with(
+        home,
+        job("a", command="x", start=at("08:00")),
+        job("b", command="x", start=after("a", either_way=True)),
+        job("c", command="x", start=after("a")),
+        clock=clk,
+        spawn=broken,
+    )
+    ask(home, Request("stop", "a"), clk.now())
+    s.tick()
+    a = latest(home, "a")
+    assert (a.state, a.stop_requested, a.ended_at) == (RunState.STOPPED, True, local(8))
+    assert a.reason is None and a.holds == ()  # as the runner ends a run stopped before it starts
+    pass_time(s, clk, 5)
+    assert alert_kinds(home) == []
+    for key in "bc":
+        run = latest(home, key)
+        assert (run.state, run.reason) == (RunState.SKIPPED, "A was stopped")
+
+
 def test_a_runner_that_cannot_be_started_with_no_tries_left_tells_who_did_not_run(
     home, fake_keyring: FakeKeyring
 ):
