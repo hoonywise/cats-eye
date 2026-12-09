@@ -4,7 +4,7 @@ from datetime import date, time
 import pytest
 
 from cats_eye import rules
-from cats_eye.model import Alert, At, Check, Run, RunState, StartTry
+from cats_eye.model import Alert, At, Check, Request, Run, RunState, StartTry
 from tests.builders import LA, WED, World, after, at, every, job, local
 
 FALL_BACK = date(2027, 11, 7)  # 25 hours long in Los Angeles
@@ -171,7 +171,7 @@ def test_a_start_dropped_while_busy_leaves_the_skip_of_its_slot_to_expire():
         job("next", start=after("look", either_way=True)),
         start=local(8, 59),
     )
-    w.to(local(9))  # the 9:00 run is still running at 10:00
+    w.to(local(9))  # the 9:00 run starts, and it will still be running at 10:00
     assert w.request("skip", "look") is None  # for the 10:00 run
     w.to(local(10))
     assert [(r.state, r.reason, r.followers_done) for r in w.runs("look")] == [
@@ -637,6 +637,51 @@ def test_move_from_picks_which_run():
     assert [(r.slot, r.due_at) for r in w.runs("build")] == [
         (local(8, 45), local(8, 45)),
         (local(12), local(13)),
+    ]
+
+
+def _yesterdays_move_unused_and_no_tick_since() -> World:
+    """Tuesday's 8:45 run was moved to 10:00, and cats-eye stopped at 9:00, so the move was
+    never used. It is 8:00 on Wednesday and nothing has ticked since: the move has expired, but
+    no tick has dropped it."""
+    w = World(job("build", start=at("08:45")), start=local(8))
+    assert w.request("move", "build", to="10:00") is None
+    w.to(local(9))
+    w.now = local(8, day=WED)
+    return w
+
+
+def _apply_with_no_scheduler(w: World, kind: str, **args: str) -> None:
+    """The command line applies the request itself (`live=False`), before any tick."""
+    w.state, refused = rules.request(w.state, Request(kind, "build", args), w.now, w.tz, live=False)
+    assert refused is None
+
+
+def test_a_move_with_no_scheduler_running_ignores_a_move_that_has_expired():
+    w = _yesterdays_move_unused_and_no_tick_since()
+    _apply_with_no_scheduler(w, "move", to="11:00")
+    assert {(c.slot, c.new_due_at) for c in w.state.changes} == {
+        (local(8, 45), local(10)),  # Tuesday's, left as it was
+        (local(8, 45, day=WED), local(11, day=WED)),
+    }
+    w.down_until(local(8, 5, day=WED))
+    w.to(local(11, day=WED))
+    assert [(r.slot, r.due_at, r.state) for r in w.runs("build")] == [
+        (local(8, 45), local(10), "missed"),
+        (local(8, 45, day=WED), local(11, day=WED), "running"),  # once on Wednesday, at 11:00
+    ]
+
+
+def test_a_skip_with_no_scheduler_running_ignores_a_move_that_has_expired():
+    w = _yesterdays_move_unused_and_no_tick_since()
+    _apply_with_no_scheduler(w, "skip")
+    (skip,) = (c for c in w.state.changes if c.kind == "skip")
+    assert skip.slot == local(8, 45, day=WED)
+    w.down_until(local(8, 5, day=WED))
+    w.to(local(8, 45, day=WED))
+    assert [(r.slot, r.state, r.reason) for r in w.runs("build")] == [
+        (local(8, 45), "missed", "cats-eye was not running"),
+        (local(8, 45, day=WED), "skipped", "skipped by the owner"),
     ]
 
 
