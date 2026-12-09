@@ -1,11 +1,15 @@
+import smtplib
 import sys
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from cats_eye import cli, db, doctor, secrets, store
+from cats_eye import alerts, cli, db, doctor, mail, secrets, store
 from cats_eye.clock import FakeClock, utc
+from tests.builders import after, job, local
+from tests.helpers import FakeSMTP
+from tests.test_mail import GMAIL
 
 NOW = utc(2026, 12, 8, 16)
 
@@ -299,3 +303,98 @@ def test_a_quote_in_the_python_path_is_doubled_for_powershell(  # type: ignore[n
         r"(Get-AuthenticodeSignature -LiteralPath "
         r"'C:\Users\o''brien\.venv\Scripts\python.exe').Status"
     )
+
+
+def test_mail_that_is_not_set_up_is_a_failure() -> None:
+    (only,) = doctor.check_mail(None, None)
+    assert only.level == "fail" and "python -m cats_eye mail set" in only.text
+
+
+def test_settings_without_a_stored_password_point_at_mail_set() -> None:
+    (only,) = doctor.check_mail(GMAIL, None)
+    assert only.level == "fail" and "python -m cats_eye mail set" in only.text
+
+
+def test_mail_signs_in_without_sending_anything() -> None:
+    server = FakeSMTP()
+    (only,) = doctor.check_mail(GMAIL, "app-password", smtp=server.factory)
+    assert only.level == "ok"
+    assert server.calls == ["starttls", "login reports@example.com", "quit"]
+    assert server.timeout == 15 and server.sent is None
+    assert "app-password" not in only.text
+
+
+def test_mail_that_cannot_sign_in_says_why() -> None:
+    refusal = smtplib.SMTPAuthenticationError(535, b"5.7.8 Username and Password not accepted")
+    (only,) = doctor.check_mail(GMAIL, "wrong", smtp=FakeSMTP(login_error=refusal).factory)
+    assert only.level == "fail"
+    assert "the mail server refused the sign-in (code 535)" in only.text
+    assert "Username and Password not accepted" not in only.text and "wrong" not in only.text
+
+
+def test_jobs_with_something_wrong(tmp_path: Path) -> None:
+    jobs = {
+        "a": job("a", folder=str(tmp_path / "gone")),
+        "b": job("b", folder=str(tmp_path), on=False),
+        "c": job("c", folder=str(tmp_path), start=after("b")),
+    }
+    texts = [(r.level, r.text) for r in doctor.check_jobs(jobs)]
+    assert ("fail", f"The folder of A does not exist: {tmp_path / 'gone'}") in texts
+    assert ("warn", "C waits for a job that is off: B") in texts
+
+
+def test_jobs_with_nothing_wrong_say_how_many_are_loaded(tmp_path: Path) -> None:
+    jobs = {"a": job("a", folder=str(tmp_path)), "b": job("b", folder=str(tmp_path))}
+    assert doctor.check_jobs(jobs) == [doctor.Result("ok", "Jobs: 2 jobs are loaded")]
+
+
+def test_no_jobs_loaded_points_at_jobs_load() -> None:
+    (only,) = doctor.check_jobs({})
+    assert only.level == "warn" and "python -m cats_eye jobs load" in only.text
+
+
+def test_unsent_alerts_and_recorded_problems_are_reported(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    conn = db.connect(home)
+    alerts.record(conn, "failed", 1, "a", "s", "b", local(9))
+    alerts.send_pending(conn, local(9))
+    store.set_setting(conn, "keeper.problem", "the scheduler did not start")
+    store.set_setting(conn, "scheduler.problem", "it could not decide")
+    store.set_setting(conn, "keepalive.problem", "the keep-alive has stopped checking in")
+    server = FakeSMTP()
+    text = "\n".join(
+        f"{r.level} {r.text}"
+        for r in doctor.checks(home, FakeClock(local(9, 1)), smtp=server.factory)
+    )
+    assert "warn 1 alert has not been sent: mail is not set up" in text
+    assert "fail The keep-alive reported: the scheduler did not start" in text
+    assert "fail The scheduler reported: it could not decide" in text
+    assert "fail The scheduler reported: the keep-alive has stopped checking in" in text
+    assert text.count("the scheduler did not start") == 1
+    assert server.calls == []  # mail is not set up, so nothing connected
+
+
+def test_checks_sign_in_to_mail_through_the_given_server(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    conn = db.connect(home)
+    mail.save(conn, GMAIL)
+    secrets.put(mail.PASSWORD_NAME, "app-password")
+    server = FakeSMTP()
+    results = doctor.checks(home, FakeClock(NOW), smtp=server.factory)
+    assert server.calls == ["starttls", "login reports@example.com", "quit"]
+    assert any(r.level == "ok" and r.text.startswith("Mail:") for r in results)
+
+
+def test_settings_saved_but_no_password_is_a_failure(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    mail.save(db.connect(home), GMAIL)
+    server = FakeSMTP()
+    results = doctor.checks(home, FakeClock(NOW), smtp=server.factory)
+    (only,) = [r for r in results if r.text.startswith("Mail:")]
+    assert only.level == "fail" and "mail set" in only.text and server.calls == []
+
+
+def test_an_unreadable_password_store_is_said_in_plain_words_for_mail(
+    home: Path, failing_keyring
+) -> None:  # type: ignore[no-untyped-def]
+    mail.save(db.connect(home), GMAIL)
+    results = doctor.checks(home, FakeClock(NOW), smtp=FakeSMTP().factory)
+    (only,) = [r for r in results if r.text.startswith("Mail:")]
+    assert only.level == "fail" and "password store cannot be read" in only.text

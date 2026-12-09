@@ -216,3 +216,9 @@ def waiting(conn: sqlite3.Connection) -> tuple[int, str | None]:
         "ORDER BY id DESC LIMIT 1"
     ).fetchone()
     return count, None if error is None else error["last_error"]
+
+
+def unsent_sentence(count: int, error: str | None) -> str:
+    """`1 alert has not been sent: <error>`, saying how many are waiting and the latest error."""
+    many = "1 alert has" if count == 1 else f"{count} alerts have"
+    return f"{many} not been sent" + (f": {error}" if error else "")

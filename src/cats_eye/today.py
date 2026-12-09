@@ -79,8 +79,7 @@ def header(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> list[str]:
         lines.append("The keep-alive has stopped checking in.")
     unsent, error = alerts.waiting(conn)
     if unsent:
-        count = "1 alert has" if unsent == 1 else f"{unsent} alerts have"
-        lines.append(_sentence(f"{count} not been sent" + (f": {error}" if error else "")))
+        lines.append(_sentence(alerts.unsent_sentence(unsent, error)))
     return lines
 
 
