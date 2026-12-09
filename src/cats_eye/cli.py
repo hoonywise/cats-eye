@@ -8,7 +8,7 @@ import time
 import tomllib
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from datetime import tzinfo
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 
 from cats_eye import (
@@ -395,14 +395,38 @@ def _stop(args: argparse.Namespace) -> int:
     return _control(args, "stop", lambda name: f"{name} is being stopped.")
 
 
+KEEPER_SEEN_WITHIN = timedelta(minutes=10)  # two keep-alive passes: `restart` relies on it
+
+
+def _keep_alive_works(conn: sqlite3.Connection, now: datetime) -> bool:
+    """The keep-alive checked in within KEEPER_SEEN_WITHIN and the scheduler has not found it
+    silent, so something will start the scheduler again."""
+    beat = store.heartbeat(conn, "keeper")
+    return (
+        beat is not None
+        and now - beat.beat_at < KEEPER_SEEN_WITHIN
+        and store.get_setting(conn, scheduler.KEEPALIVE_PROBLEM) is None
+    )
+
+
 def _restart(args: argparse.Namespace) -> int:
+    """Stop the scheduler for the keep-alive to start again. Refused, sending nothing, when
+    nothing would start it again, unless forced (also the way to stop it with no keep-alive)."""
     with _database(args) as conn:
-        return _carry_out(
-            args,
-            conn,
-            Request("shutdown"),
-            lambda: ["The scheduler is stopping. The keep-alive starts it again within 5 minutes."],
+        works = _keep_alive_works(conn, args.clock.now())
+        if not works and not args.force:
+            print(
+                "Not done: the keep-alive is not checking in, so nothing would start the "
+                "scheduler again. Run: python -m cats_eye doctor"
+            )
+            return 1
+        said = (
+            "The scheduler is stopping. The keep-alive starts it again within 5 minutes."
+            if works
+            else "The scheduler is stopping. Nothing will start it again until you start it or "
+            "fix the keep-alive."
         )
+        return _carry_out(args, conn, Request("shutdown"), lambda: [said])
 
 
 def _changes(args: argparse.Namespace, conn: sqlite3.Connection, kind: str) -> dict[int, Change]:
@@ -546,9 +570,13 @@ def build_parser() -> argparse.ArgumentParser:
     move.add_argument("--to", required=True, metavar="HH:MM")
     move.add_argument("--from", dest="from_", metavar="HH:MM", help="which of today's runs")
     move.set_defaults(func=_move)
-    commands.add_parser(
+    restart = commands.add_parser(
         "restart", help="stop the scheduler; the keep-alive starts it again"
-    ).set_defaults(func=_restart)
+    )
+    restart.add_argument(
+        "--force", action="store_true", help="stop it even when no keep-alive would start it again"
+    )
+    restart.set_defaults(func=_restart)
     return parser
 
 

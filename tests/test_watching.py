@@ -5,6 +5,7 @@ import logging
 import os
 import signal
 import sqlite3
+import sys
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -47,23 +48,17 @@ def alert_texts(home: Path, kind: str) -> list[tuple[str, str]]:
         conn.close()
 
 
-def alert_kinds(home: Path) -> list[str]:
-    conn = db.connect(home)
-    try:
-        return [row["kind"] for row in conn.execute("SELECT kind FROM alerts ORDER BY id")]
-    finally:
-        conn.close()
-
-
 def saved_run(
     home: Path,
     *,
     ended: datetime | None,
     state: RunState = RunState.SUCCEEDED,
     output: bool = True,
+    followers_done: bool | None = None,
 ) -> Run:
     """A run of "build" saved to the database with one try, started five minutes before it ended
-    (or before 9:00 when it has not ended), and its output folder with try-1.log in it."""
+    (or before 9:00 when it has not ended), and its output folder with try-1.log in it. Its jobs
+    after it are handled once it has ended, unless `followers_done` says otherwise."""
     began = (ended or local(9)) - timedelta(minutes=5)
     run = Run(
         -1,
@@ -75,7 +70,7 @@ def saved_run(
         started_at=began,
         ended_at=ended,
         tries_used=1,
-        followers_done=ended is not None,
+        followers_done=ended is not None if followers_done is None else followers_done,
     )
     conn = db.connect(home)
     try:
@@ -136,6 +131,21 @@ def advance(clk: FakeClock):
     return lambda seconds: clk.advance(seconds=int(seconds))
 
 
+def awake_until(s: scheduler.Scheduler, clk: FakeClock, moment: datetime) -> None:
+    """Tick every 10 seconds up to `moment`, then at it: a scheduler awake all along, as opposed
+    to a clock set straight to `moment`, which is a gap it slept through."""
+    while clk.now() < moment:
+        clk.set(min(clk.now() + scheduler.AWAKE_GAP, moment))
+        s.tick()
+
+
+def keeper_checked_in(home: Path, when: datetime | None = None) -> None:
+    """A keep-alive heartbeat, just now unless `when` says otherwise."""
+    conn = db.connect(home)
+    store.beat(conn, "keeper", 1, when or SystemClock().now())
+    conn.close()
+
+
 # ---------------------------------------------------------------- after downtime
 
 
@@ -179,8 +189,8 @@ def test_five_minutes_down_is_told_even_with_nothing_missed(home):
     clk.advance(minutes=5)
     again = scheduler_again(home, clock=clk, spawn=fake_spawn)
     again.tick()
-    clk.advance(minutes=10)
-    again.tick()  # only the first tick after a start looks
+    clk.advance(seconds=5)
+    again.tick()  # the next tick does not tell it again
     assert alert_texts(home, "was_down") == [
         (
             "cats-eye was not running for 5m",
@@ -318,6 +328,110 @@ def test_a_run_due_on_an_earlier_day_names_its_day():
     )
 
 
+def test_runs_missed_while_the_pc_slept_are_told(home):
+    clk = FakeClock(local(5))
+    s = scheduler_with(
+        home,
+        job("build", name="Warehouse build", command="x", start=at("05:30"), if_missed_s=600),
+        clock=clk,
+        spawn=fake_spawn,
+    )
+    s.tick()
+    clk.set(local(9, 10))  # the same process: the PC slept, or the clock was set forward
+    s.tick()
+    clk.advance(seconds=5)
+    s.tick()
+    assert alert_texts(home, "was_down") == [
+        (
+            "cats-eye was not running for 4h 10m",
+            "cats-eye was not running from Tue Dec 8, 5:00 AM to Tue Dec 8, 9:10 AM.\n"
+            "Missed: Warehouse build (due 5:30 AM)\n",
+        )
+    ]
+
+
+def test_a_three_minute_gap_with_nothing_due_sends_nothing(home):
+    clk = FakeClock(local(5))
+    s = scheduler_with(home, job("a", command="x", start=at("08:45")), clock=clk, spawn=fake_spawn)
+    s.tick()
+    clk.set(local(5, 3))
+    s.tick()
+    assert alert_texts(home, "was_down") == []
+
+
+def test_a_clock_set_back_arms_nothing(home):
+    clk = FakeClock(local(9))
+    s = scheduler_with(home, job("a", command="x", start=at("08:45")), clock=clk, spawn=fake_spawn)
+    s.tick()
+    clk.set(local(8))  # an hour back
+    s.tick()
+    awake_until(s, clk, local(8, 1))
+    assert alert_texts(home, "was_down") == []
+
+
+def rules_fail_for(monkeypatch: pytest.MonkeyPatch, ticks: int) -> None:
+    """The rules raise for the next `ticks` calls, then work again."""
+    real = rules.tick
+    calls: list[int] = []
+
+    def failing_at_first(state, now, tz):
+        calls.append(1)
+        if len(calls) <= ticks:
+            raise RuntimeError("a rules bug")
+        return real(state, now, tz)
+
+    monkeypatch.setattr(rules, "tick", failing_at_first)
+
+
+def test_a_gap_whose_first_tick_cannot_decide_is_told_when_the_rules_recover(home, monkeypatch):
+    clk = FakeClock(local(5))
+    s = scheduler_with(
+        home,
+        job("build", name="Warehouse build", command="x", start=at("05:30"), if_missed_s=600),
+        clock=clk,
+        spawn=fake_spawn,
+    )
+    s.tick()
+    rules_fail_for(monkeypatch, 2)
+    clk.set(local(9, 10))  # the PC slept
+    s.tick()
+    clk.advance(seconds=5)
+    s.tick()
+    assert alert_texts(home, "was_down") == []  # nothing can be said while the rules fail
+    clk.advance(seconds=5)
+    s.tick()  # they work again: the run is made, missed, and told
+    clk.advance(seconds=5)
+    s.tick()
+    assert alert_texts(home, "was_down") == [
+        (
+            "cats-eye was not running for 4h 10m",
+            "cats-eye was not running from Tue Dec 8, 5:00 AM to Tue Dec 8, 9:10 AM.\n"
+            "Missed: Warehouse build (due 5:30 AM)\n",
+        )
+    ]
+
+
+def test_runs_missed_while_the_rules_failed_after_a_start_are_told(home, monkeypatch):
+    clk = FakeClock(local(5))
+    s = scheduler_with(
+        home,
+        job("build", name="Warehouse build", command="x", start=at("05:30"), if_missed_s=600),
+        clock=clk,
+        spawn=fake_spawn,
+    )
+    s.tick()
+    s.close()
+    rules_fail_for(monkeypatch, 1)
+    clk.set(local(9, 10))
+    again = scheduler_again(home, clock=clk, spawn=fake_spawn)
+    again.tick()  # the first tick after the start cannot decide
+    clk.advance(seconds=5)
+    again.tick()
+    ((subject, body),) = alert_texts(home, "was_down")
+    assert subject == "cats-eye was not running for 4h 10m"
+    assert body.endswith("Missed: Warehouse build (due 5:30 AM)\n")
+
+
 # ---------------------------------------------------------------- the keep-alive is watched
 
 
@@ -327,31 +441,59 @@ def test_a_quiet_keep_alive_is_told_once_and_clears_when_it_returns(home):
     conn = db.connect(home)
     store.beat(conn, "keeper", 9, local(8))
     s.tick()
-    clk.set(local(8, 19, 59))
-    s.tick()
+    awake_until(s, clk, local(8, 19, 59))  # the scheduler awake all along (see the next test)
     assert alert_texts(home, "keepalive") == []
-    clk.set(local(8, 20))
-    s.tick()
-    clk.set(local(9))
-    s.tick()
+    awake_until(s, clk, local(8, 20))
+    awake_until(s, clk, local(9))
     assert [t[0] for t in alert_texts(home, "keepalive")] == [
         "cats-eye: the keep-alive has stopped checking in"
     ]
     assert store.get_setting(conn, "keepalive.problem") is not None
     store.beat(conn, "keeper", 9, local(9, 1))
-    clk.set(local(9, 1))
-    s.tick()
+    awake_until(s, clk, local(9, 1))
     assert store.get_setting(conn, "keepalive.problem") is None
     conn.close()
+
+
+def test_the_keep_alive_is_not_judged_right_after_a_wake(home):
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, clock=clk)
+    keeper_checked_in(home, local(8))
+    s.tick()
+    clk.set(local(8, 4))
+    s.tick()
+    clk.set(local(10))  # the PC slept for two hours, and Task Scheduler with it
+    s.tick()
+    assert alert_texts(home, "keepalive") == []
+    awake_until(s, clk, local(10, 19, 59))
+    assert alert_texts(home, "keepalive") == []
+    awake_until(s, clk, local(10, 20))  # 20 minutes awake, and still no keep-alive
+    assert [t[0] for t in alert_texts(home, "keepalive")] == [
+        "cats-eye: the keep-alive has stopped checking in"
+    ]
+
+
+def test_a_keep_alive_problem_is_not_cleared_by_a_wake(home):
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, clock=clk)
+    keeper_checked_in(home, local(8))
+    s.tick()
+    awake_until(s, clk, local(8, 20))
+    clk.set(local(11))  # it slept; the keep-alive is still silent
+    s.tick()
+    awake_until(s, clk, local(11, 30))
+    conn = db.connect(home)
+    assert store.get_setting(conn, "keepalive.problem") is not None
+    conn.close()
+    assert len(alert_texts(home, "keepalive")) == 1
 
 
 def test_the_keep_alive_alert_says_when_it_last_checked_in(home):
     clk = FakeClock(local(8, 30))
     s = scheduler_with(home, clock=clk)
-    conn = db.connect(home)
-    store.beat(conn, "keeper", 9, local(8, 5))
-    conn.close()
+    keeper_checked_in(home, local(8, 5))
     s.tick()
+    awake_until(s, clk, local(8, 50))  # 20 minutes of this scheduler awake
     assert alert_texts(home, "keepalive") == [
         (
             "cats-eye: the keep-alive has stopped checking in",
@@ -507,15 +649,15 @@ def test_a_scheduler_error_that_comes_and_goes_is_told_at_most_once_an_hour(home
         problems.append(store.get_setting(conn, "scheduler.problem") is not None)
         clk.advance(seconds=5)
     assert problems == [True, False] * 10  # set and cleared as before
-    assert alert_kinds(home) == ["scheduler_error"]
-    clk.set(local(8, 59, 59))
+    assert len(alert_texts(home, "scheduler_error")) == 1
+    clk.set(local(8, 59, 59))  # a gap, so a was_down alert too; only scheduler_error counts here
     s.tick()
     s.tick()
-    assert alert_kinds(home) == ["scheduler_error"]
+    assert len(alert_texts(home, "scheduler_error")) == 1
     clk.set(local(9))
     s.tick()
     s.tick()
-    assert alert_kinds(home) == ["scheduler_error", "scheduler_error"]
+    assert len(alert_texts(home, "scheduler_error")) == 2
     conn.close()
 
 
@@ -654,6 +796,46 @@ def test_the_clean_up_removes_a_link_but_never_what_it_points_to(home, tmp_path)
     conn.close()
 
 
+def test_a_run_whose_jobs_after_it_are_not_handled_keeps_its_row(home):
+    conn = db.connect(home)
+    waiting = saved_run(home, ended=local(9) - timedelta(days=91), followers_done=False)
+    handled = saved_run(home, ended=local(9) - timedelta(days=91))
+    saved_run(home, ended=local(9) - timedelta(days=1))  # the newest run
+    store.clean_up(conn, home, local(9))
+    assert store.get_run(conn, waiting.id) is not None  # the rules still need it
+    assert not (home / "output" / str(waiting.id)).exists()  # its output goes all the same
+    assert store.get_run(conn, handled.id) is None
+    conn.close()
+
+
+def make_junction(target: Path, junction: Path) -> None:
+    """A Windows directory junction: no special right is needed to make one."""
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(junction))
+    else:
+        raise AssertionError("junctions exist on Windows only")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions exist on Windows only")
+def test_the_clean_up_removes_junctions_but_never_what_they_point_to(home, tmp_path):
+    conn = db.connect(home)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("not cats-eye's")
+    as_folder = saved_run(home, ended=local(9) - timedelta(days=31), output=False)
+    (home / "output").mkdir(exist_ok=True)
+    make_junction(outside, home / "output" / str(as_folder.id))  # output/<id> is a junction
+    inside = saved_run(home, ended=local(9) - timedelta(days=31))  # a real folder holding one
+    make_junction(outside, home / "output" / str(inside.id) / "a-junction")
+    store.clean_up(conn, home, local(9))
+    assert not os.path.lexists(home / "output" / str(as_folder.id))
+    assert not os.path.lexists(home / "output" / str(inside.id))
+    assert (outside / "keep.txt").read_text() == "not cats-eye's"
+    conn.close()
+
+
 def test_a_folder_that_cannot_be_removed_is_logged_and_its_run_kept(home, monkeypatch):
     conn = db.connect(home)
     old = saved_run(home, ended=local(9) - timedelta(days=91))
@@ -695,6 +877,97 @@ def test_the_clean_up_runs_once_per_local_day_and_again_the_next(home, monkeypat
     assert days == [local(8), local(0, day=WED)]
 
 
+def history(home: Path) -> list[Run]:
+    """Three runs of "build" that ended 12, 11 and 10 days before Tuesday 9:00, each with its
+    output: young enough to keep, but 200 days later every one is past its time."""
+    return [saved_run(home, ended=local(9) - timedelta(days=days)) for days in (12, 11, 10)]
+
+
+def kept(home: Path, runs: list[Run]) -> bool:
+    """Every one of the runs still has its row and its output."""
+    conn = db.connect(home)
+    try:
+        return all(
+            store.get_run(conn, run.id) is not None
+            and (home / "output" / str(run.id) / "try-1.log").exists()
+            for run in runs
+        )
+    finally:
+        conn.close()
+
+
+def counting_clean_ups(monkeypatch: pytest.MonkeyPatch) -> list[datetime]:
+    """The moment of each clean-up, which still runs."""
+    moments: list[datetime] = []
+    real = store.clean_up
+
+    def counted(conn: sqlite3.Connection, home: Path, now: datetime) -> None:
+        moments.append(now)
+        real(conn, home, now)
+
+    monkeypatch.setattr(store, "clean_up", counted)
+    return moments
+
+
+def test_a_clock_set_200_days_ahead_deletes_nothing_and_set_right_again_loses_nothing(
+    home, monkeypatch
+):
+    runs = history(home)
+    cleaned = counting_clean_ups(monkeypatch)
+    clk = FakeClock(local(9))
+    s = scheduler_with(home, clock=clk, spawn=fake_spawn)
+    s.tick()  # Tuesday's clean-up: nothing is old enough
+    wrong = local(9) + timedelta(days=200)
+    clk.set(wrong)  # the clock is set wrong, before a time sync
+    s.tick()
+    clk.set(wrong + timedelta(hours=20))  # a new local day, its clean-up time
+    s.tick()
+    assert kept(home, runs) and cleaned == [local(9)]
+    clk.set(local(10))  # set right again within the day
+    s.tick()
+    clk.set(local(0, 0, 5, day=WED))
+    s.tick()
+    clk.set(local(9, 59, 59, day=WED))
+    s.tick()
+    assert kept(home, runs) and cleaned == [local(9)]  # still waiting: a day after the jump back
+    clk.set(local(10, day=WED))
+    s.tick()
+    assert cleaned == [local(9), local(10, day=WED)]  # it resumes
+    assert kept(home, runs)  # 11 to 13 days old: nothing was lost
+
+
+def test_after_a_real_200_day_gap_the_old_runs_go_a_day_later(home, monkeypatch):
+    runs = history(home)
+    clk = FakeClock(local(9))
+    s = scheduler_with(home, clock=clk, spawn=fake_spawn)
+    s.tick()
+    s.close()
+    back = local(9) + timedelta(days=200)  # the PC was off; the clock is right
+    clk.set(back)
+    again = scheduler_again(home, clock=clk, spawn=fake_spawn)
+    again.tick()
+    clk.set(back + timedelta(hours=23, minutes=59, seconds=59))
+    again.tick()
+    assert kept(home, runs)
+    clk.set(back + timedelta(hours=24))
+    again.tick()
+    conn = db.connect(home)
+    assert [store.get_run(conn, run.id) is None for run in runs] == [True, True, False]
+    conn.close()  # the newest keeps its row (its id is not given again); every output goes
+    assert not any((home / "output" / str(run.id)).exists() for run in runs)
+
+
+def test_a_wait_far_ahead_of_the_clock_is_brought_back_to_a_day(home):
+    clk = FakeClock(local(9))
+    s = scheduler_with(home, clock=clk, spawn=fake_spawn)
+    conn = db.connect(home)
+    far = to_text(local(9) + timedelta(days=3))  # set before the clock was moved back
+    store.set_setting(conn, "cleanup.not_before", far)
+    s.tick()
+    assert store.get_setting(conn, "cleanup.not_before") == to_text(local(9, day=WED))
+    conn.close()
+
+
 def test_an_error_in_the_clean_up_does_not_stop_the_tick(home, monkeypatch):
     calls: list[int] = []
 
@@ -721,13 +994,77 @@ def test_an_error_in_the_clean_up_does_not_stop_the_tick(home, monkeypatch):
 
 
 def test_restart_stops_the_scheduler_and_says_what_happens_next(home):
+    keeper_checked_in(home)  # a keep-alive that works, to start it again
     with a_scheduler(home) as running:
         code, out = run_cli(home, "restart")
         assert running.wait(timeout=10) == 0
     assert (code, out) == (0, RESTARTING)
 
 
+REFUSED = (
+    "Not done: the keep-alive is not checking in, so nothing would start the scheduler again. "
+    "Run: python -m cats_eye doctor\n"
+)
+
+
+def no_keeper(home: Path) -> None:
+    pass
+
+
+def keeper_ten_minutes_ago(home: Path) -> None:
+    keeper_checked_in(home, local(9) - timedelta(minutes=10))
+
+
+def keeper_with_a_problem(home: Path) -> None:
+    keeper_checked_in(home, local(9))
+    conn = db.connect(home)
+    store.set_setting(conn, "keepalive.problem", "the keep-alive has stopped checking in")
+    conn.close()
+
+
+@pytest.mark.parametrize("keep_alive", [no_keeper, keeper_ten_minutes_ago, keeper_with_a_problem])
+def test_restart_refuses_when_nothing_would_start_the_scheduler_again(home, keep_alive):
+    keep_alive(home)
+    held = proc.Lock.acquire(paths.lock_file(home))  # a scheduler is running
+    assert held is not None
+    try:
+        assert run_cli(home, "restart", clk=FakeClock(local(9))) == (1, REFUSED)
+    finally:
+        held.release()
+    conn = db.connect(home)
+    assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+    conn.close()
+
+
+def test_a_keep_alive_seen_under_ten_minutes_ago_is_enough_for_restart(home):
+    keeper_checked_in(home, local(9) - timedelta(minutes=9, seconds=59))
+    code, out = run_cli(home, "restart", clk=FakeClock(local(9)))
+    assert (code, out) == (1, "The scheduler is not running.\n")  # past the check: no scheduler
+
+
+def test_restart_force_stops_the_scheduler_with_no_keep_alive(home):
+    with a_scheduler(home) as running:
+        code, out = run_cli(home, "restart", "--force")
+        assert running.wait(timeout=10) == 0
+    assert (code, out) == (
+        0,
+        "The scheduler is stopping. Nothing will start it again until you start it or fix the "
+        "keep-alive.\n",
+    )
+
+
+def test_a_leftover_shutdown_does_not_stop_a_scheduler_that_starts_later(home):
+    conn = db.connect(home)
+    left = store.add_request(conn, Request("shutdown"), local(7))  # its command was ended mid-wait
+    sleeps: list[float] = []
+    assert scheduler.run(home, FakeClock(local(8)), sleep=sleeps.append, max_ticks=3) == 0
+    assert sleeps == [1, 1]  # all three ticks
+    assert store.request_result(conn, left) == ("cancelled", None)
+    conn.close()
+
+
 def test_after_restart_there_is_no_heartbeat_so_the_keeper_starts_the_scheduler_at_once(home):
+    keeper_checked_in(home)
     with a_scheduler(home) as running:
         assert run_cli(home, "restart") == (0, RESTARTING)
         assert running.wait(timeout=10) == 0
@@ -840,11 +1177,17 @@ def test_a_short_restart_that_missed_a_run_is_told(home):
 def test_the_scheduler_ends_after_the_tick_that_accepts_a_shutdown(home):
     clk = FakeClock(local(8))
     conn = db.connect(home)
-    asked = store.add_request(conn, Request("shutdown"), clk.now())
+    asked: list[int] = []
     sleeps: list[float] = []
-    assert scheduler.run(home, clk, sleep=sleeps.append, max_ticks=10) == 0
-    assert sleeps == []  # one tick, then it ended
-    assert store.request_result(conn, asked) == ("done", None)
+
+    def sleep(seconds: float) -> None:  # `restart` is run while the scheduler runs
+        sleeps.append(seconds)
+        if not asked:
+            asked.append(store.add_request(conn, Request("shutdown"), clk.now()))
+
+    assert scheduler.run(home, clk, sleep=sleep, max_ticks=10) == 0
+    assert sleeps == [1]  # the tick after it was asked accepted it, and the loop ended
+    assert store.request_result(conn, asked[0]) == ("done", None)
     assert store.heartbeat(conn, "scheduler") is None  # removed as it stopped for the restart
     assert store.get_setting(conn, "scheduler.stopped_at") == to_text(local(8))
     conn.close()
@@ -854,6 +1197,7 @@ def test_the_scheduler_ends_after_the_tick_that_accepts_a_shutdown(home):
 
 
 def test_restart_with_no_scheduler_running_leaves_no_shutdown_behind(home):
+    keeper_checked_in(home)
     assert run_cli(home, "restart") == (1, "The scheduler is not running.\n")
     conn = db.connect(home)
     assert [(r["kind"], r["state"]) for r in conn.execute("SELECT kind, state FROM requests")] == [
@@ -868,6 +1212,7 @@ def test_restart_with_no_scheduler_running_leaves_no_shutdown_behind(home):
 
 def test_restart_that_no_scheduler_answers_is_cancelled(home, monkeypatch):
     monkeypatch.setattr(cli, "ANSWER_WAIT_S", 0.3)
+    keeper_checked_in(home)
     held = proc.Lock.acquire(paths.lock_file(home))
     assert held is not None
     try:
