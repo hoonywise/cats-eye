@@ -367,6 +367,14 @@ def _change(row: sqlite3.Row) -> Change:
     )
 
 
+def has_history(conn: sqlite3.Connection) -> bool:
+    """True once the scheduler has decided anything: `scheduled_through` is saved or a run
+    exists."""
+    if get_setting(conn, "scheduled_through") is not None:
+        return True
+    return conn.execute("SELECT 1 FROM runs LIMIT 1").fetchone() is not None
+
+
 def _scheduled_through(conn: sqlite3.Connection, default: datetime) -> datetime:
     text = get_setting(conn, "scheduled_through")
     return default if text is None else from_text(text)

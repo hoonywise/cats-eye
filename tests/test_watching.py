@@ -146,6 +146,14 @@ def keeper_checked_in(home: Path, when: datetime | None = None) -> None:
     conn.close()
 
 
+def scheduler_ran_until(home: Path, moment: datetime) -> None:
+    """The heartbeat a scheduler that ran until `moment` leaves: the next one to start has an
+    earlier moment to check its clock against."""
+    conn = db.connect(home)
+    store.beat(conn, "scheduler", 1, moment)
+    conn.close()
+
+
 # ---------------------------------------------------------------- after downtime
 
 
@@ -861,6 +869,7 @@ def test_the_clean_up_runs_once_per_local_day_and_again_the_next(home, monkeypat
     days: list[datetime] = []
     monkeypatch.setattr(store, "clean_up", lambda conn, home, now: days.append(now))
     clk = FakeClock(local(8))
+    scheduler_ran_until(home, local(7, 59))
     s = scheduler_with(home, clock=clk, spawn=fake_spawn)
     s.tick()
     clk.advance(seconds=5)
@@ -915,6 +924,7 @@ def test_a_clock_set_200_days_ahead_deletes_nothing_and_set_right_again_loses_no
     runs = history(home)
     cleaned = counting_clean_ups(monkeypatch)
     clk = FakeClock(local(9))
+    scheduler_ran_until(home, local(8, 59))
     s = scheduler_with(home, clock=clk, spawn=fake_spawn)
     s.tick()  # Tuesday's clean-up: nothing is old enough
     wrong = local(9) + timedelta(days=200)
@@ -957,8 +967,51 @@ def test_after_a_real_200_day_gap_the_old_runs_go_a_day_later(home, monkeypatch)
     assert not any((home / "output" / str(run.id)).exists() for run in runs)
 
 
+def test_a_start_with_history_but_no_earlier_moment_deletes_nothing_on_a_wrong_clock(home):
+    runs = [saved_run(home, ended=local(9) - timedelta(days=1)) for _ in range(2)]
+    wrong = local(9) + timedelta(days=200)  # no heartbeat, no stopped_at: the clock is unchecked
+    clk = FakeClock(wrong)
+    scheduler_again(home, clock=clk, spawn=fake_spawn).tick()
+    assert kept(home, runs)
+    conn = db.connect(home)
+    assert store.get_setting(conn, "cleanup.not_before") == to_text(wrong + timedelta(days=1))
+    conn.close()
+
+
+def test_the_very_first_start_cleans_up_at_once(home, monkeypatch):
+    cleaned = counting_clean_ups(monkeypatch)
+    scheduler_again(home, clock=FakeClock(local(9)), spawn=fake_spawn).tick()  # nothing saved yet
+    assert cleaned == [local(9)]
+    conn = db.connect(home)
+    assert store.get_setting(conn, "cleanup.not_before") is None
+    conn.close()
+
+
+def test_a_wait_that_cannot_be_saved_still_holds_in_the_scheduler(home, monkeypatch):
+    runs = history(home)
+    clk = FakeClock(local(9))
+    scheduler_ran_until(home, local(8, 59))
+    s = scheduler_with(home, clock=clk, spawn=fake_spawn)
+    s.tick()  # Tuesday's clean-up: nothing is old enough
+    real = store.set_setting
+
+    def busy_for_the_wait(conn: sqlite3.Connection, key: str, value: str | None) -> None:
+        if key == "cleanup.not_before":
+            raise sqlite3.OperationalError("database is locked")
+        real(conn, key, value)
+
+    monkeypatch.setattr(store, "set_setting", busy_for_the_wait)
+    wrong = local(9) + timedelta(days=200)
+    clk.set(wrong)  # the clock is set wrong, and the wait cannot be written
+    s.tick()
+    clk.set(wrong + timedelta(hours=20))  # a new local day
+    s.tick()
+    assert kept(home, runs)
+
+
 def test_a_wait_far_ahead_of_the_clock_is_brought_back_to_a_day(home):
     clk = FakeClock(local(9))
+    scheduler_ran_until(home, local(8, 59))  # so the start itself notes no jump
     s = scheduler_with(home, clock=clk, spawn=fake_spawn)
     conn = db.connect(home)
     far = to_text(local(9) + timedelta(days=3))  # set before the clock was moved back
@@ -977,6 +1030,7 @@ def test_an_error_in_the_clean_up_does_not_stop_the_tick(home, monkeypatch):
 
     monkeypatch.setattr(store, "clean_up", broken)
     clk = FakeClock(local(8))
+    scheduler_ran_until(home, local(7, 59))
     s = scheduler_with(home, job("a", command="x", start=at("08:00")), clock=clk, spawn=fake_spawn)
     s.tick()
     clk.advance(seconds=5)
