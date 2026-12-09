@@ -513,6 +513,10 @@ def clean_up(conn: sqlite3.Connection, home: Path, now: datetime) -> None:
     # Outside the transaction: removing folders can be slow, and must not hold the database.
     gone = [row["id"] for row in old_output if _remove_output(home, row["id"])]
     with db.transaction(conn):
+        # `id < newest`: the newest run is never deleted. SQLite gives the next run MAX(id) + 1,
+        # so deleting the highest id would hand that id to a new run, and an unsent alert of the
+        # old run (alerts_once on kind and run_id) would silently swallow the new run's alert, and
+        # an old output folder of that id would be taken as the new run's.
         newest = conn.execute("SELECT MAX(id) FROM runs").fetchone()[0]
         conn.executemany(
             f"DELETE FROM runs WHERE id = ? AND id < ? AND ended_at < ? "

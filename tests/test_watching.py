@@ -564,10 +564,17 @@ def test_the_newest_run_is_kept_so_its_id_is_never_given_again(home):
     conn = db.connect(home)
     old = saved_run(home, ended=local(9) - timedelta(days=95))
     newest = saved_run(home, ended=local(9) - timedelta(days=91))
+    # Its failure alert was never sent (mail was never set up), so clean-up keeps the alert.
+    alerts.record(conn, "failed", newest.id, "build", "s", "b", local(9) - timedelta(days=91))
     store.clean_up(conn, home, local(9))
     assert store.get_run(conn, old.id) is None
     assert store.get_run(conn, newest.id) is not None  # its output is gone all the same
     assert not (home / "output" / str(newest.id)).exists()
+    # Had its row gone, SQLite would give the next run the same id, and that run's failure
+    # alert would be dropped as already recorded.
+    later = saved_run(home, ended=local(9))
+    assert later.id == newest.id + 1
+    assert alerts.record(conn, "failed", later.id, "build", "s", "b", local(9)) is True
     conn.close()
 
 
@@ -731,4 +738,5 @@ def test_restart_that_no_scheduler_answers_is_cancelled(home, monkeypatch):
         held.release()
     conn = db.connect(home)
     assert [r["state"] for r in conn.execute("SELECT state FROM requests")] == ["cancelled"]
+    assert store.pending_requests(conn) == []  # a scheduler that comes back does not obey it
     conn.close()
