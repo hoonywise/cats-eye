@@ -89,7 +89,7 @@ tests/
 
 `rules.tick(state, now, tz)` runs these phases in order, each on the result of the one before, and repeats the whole list until a full pass changes nothing (more than 100 passes raises `RuntimeError`). Then it sets `scheduled_through` to `now`, never moving it back.
 
-1. **Stops.** A run that is waiting (for a check, its turn or a retry) and has a stop request becomes stopped.
+1. **Stops, and runs of removed jobs.** A run that is waiting (for a check, its turn or a retry) and has a stop request becomes stopped. A run whose job was removed never waits: trying again becomes failed and waiting becomes skipped, both with the reason `the job was removed`.
 2. **Interrupted.** A running run with no runner heartbeat for 60 seconds, once the scheduler itself has been awake for 60 seconds.
 3. **Due runs.** Times that came due since `scheduled_through`: moves, skips, one run at a time, catch-up.
 4. **The jobs after it.** Each ended run not yet handled: spec 6.9, the failure alert, the watcher's switch-off.
