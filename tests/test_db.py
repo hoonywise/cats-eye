@@ -1,16 +1,17 @@
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from cats_eye import db
+from cats_eye import db, paths
 
 
 def test_creates_the_tables_once(home):
     a = db.connect(home)
     b = db.connect(home)
-    assert a.execute("PRAGMA user_version").fetchone()[0] == 1
+    assert a.execute("PRAGMA user_version").fetchone()[0] == 2
     assert a.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert b.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     tables = {r[0] for r in a.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -89,4 +90,97 @@ def test_three_processes_share_the_file(home):
 def test_a_database_from_a_newer_cats_eye_is_refused(home):
     db.connect(home).execute("PRAGMA user_version = 99")
     with pytest.raises(db.NewerDatabase):
+        db.connect(home)
+
+
+# ---------------------------------------------------------------- schema versions
+
+# The runs table exactly as part 1 shipped it in schema version 1: no `holds`.
+_PART_1_RUNS = """
+CREATE TABLE runs (
+  id INTEGER PRIMARY KEY, job_key TEXT NOT NULL, origin TEXT NOT NULL, slot TEXT,
+  due_at TEXT NOT NULL,
+  state TEXT NOT NULL, reason TEXT, parent_run_id INTEGER,
+  with_followers INTEGER NOT NULL DEFAULT 1, followers_done INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL, started_at TEXT, ended_at TEXT, tries_used INTEGER NOT NULL DEFAULT 0,
+  check_next_at TEXT, check_deadline TEXT, retry_at TEXT,
+  stop_requested INTEGER NOT NULL DEFAULT 0, late_alerted INTEGER NOT NULL DEFAULT 0,
+  rerun_after_interrupt INTEGER NOT NULL DEFAULT 0, beat_at TEXT)
+"""
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> list[str]:
+    return [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+
+
+def _part_1_database(home: Path) -> None:
+    """A database as part 1 left it: version 1 (its runs table without `holds`), one run."""
+    conn = sqlite3.connect(paths.db_file(home))
+    conn.executescript(db._SCHEMA_V1)
+    assert "holds" not in _columns(conn, "runs")
+    conn.execute(
+        "INSERT INTO runs (job_key, origin, due_at, state, created_at, tries_used)"
+        " VALUES ('j', 'schedule', 't', 'succeeded', 't', 1)"
+    )
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    conn.close()
+
+
+def test_version_1_is_the_schema_part_1_shipped():
+    """The first step makes the runs table exactly as part 1 made it; later columns come from
+    later steps, so an upgraded database and a new one agree."""
+    shipped, first_step = sqlite3.connect(":memory:"), sqlite3.connect(":memory:")
+    shipped.execute(_PART_1_RUNS)
+    first_step.executescript(db._SCHEMA_V1)
+    assert _columns(first_step, "runs") == _columns(shipped, "runs")
+
+
+def test_a_new_database_is_at_the_latest_version_with_every_column(home):
+    conn = db.connect(home)
+    assert db.SCHEMA_VERSION == 2
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert _columns(conn, "runs")[-1] == "holds"
+
+
+def test_a_version_1_database_is_brought_up_to_date_and_keeps_its_runs(home):
+    _part_1_database(home)
+    conn = db.connect(home)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    rows = conn.execute("SELECT job_key, state, tries_used, holds FROM runs").fetchall()
+    assert [tuple(row) for row in rows] == [("j", "succeeded", 1, "[]")]
+
+
+def test_an_upgraded_database_matches_a_new_one(home, tmp_path):
+    _part_1_database(home)
+    upgraded = db.connect(home)
+    new = db.connect(tmp_path / "new")
+    for table in ("jobs", "shared", "runs", "tries", "changes", "requests", "heartbeats"):
+        assert _columns(upgraded, table) == _columns(new, table), table
+
+
+def test_connecting_again_changes_nothing(home):
+    _part_1_database(home)
+    db.connect(home).close()
+    conn = db.connect(home)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert _columns(conn, "runs").count("holds") == 1
+    assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
+
+
+def test_a_step_that_fails_leaves_the_database_at_its_old_version(home, monkeypatch):
+    _part_1_database(home)
+    monkeypatch.setattr(db, "_STEPS", (*db._STEPS, "ALTER TABLE nowhere ADD COLUMN x TEXT"))
+    monkeypatch.setattr(db, "SCHEMA_VERSION", 3)
+    with pytest.raises(sqlite3.OperationalError):
+        db.connect(home)
+    conn = sqlite3.connect(paths.db_file(home))
+    # The step to 2 was taken and kept; the failed step to 3 left nothing behind.
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert "holds" in _columns(conn, "runs")
+
+
+def test_a_version_3_database_is_refused(home):
+    db.connect(home).execute("PRAGMA user_version = 3")
+    with pytest.raises(db.NewerDatabase, match="version 3"):
         db.connect(home)
