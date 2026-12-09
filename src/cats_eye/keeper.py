@@ -27,7 +27,8 @@ def run(
     max_passes: int | None = None,
 ) -> int:
     """One pass, then exit, unless the scheduler could not leave this process's group: then keep
-    passing every STAY_EVERY_S seconds (max_passes ends that, for tests)."""
+    passing every STAY_EVERY_S seconds (max_passes ends that, for tests). While it stays, a pass
+    that fails is logged and the next one follows: ending would end the scheduler with it."""
     home.mkdir(parents=True, exist_ok=True)
     log = logs.setup(home, "keeper")
     conn = db.connect(home)
@@ -35,9 +36,14 @@ def run(
         passes = 0
         stays = False
         while True:
-            if _pass(home, clock, conn, spawn, sleep, log):
-                stays = True
-                store.set_setting(conn, "keeper.mode", "stays")
+            try:
+                if _pass(home, clock, conn, spawn, sleep, log):
+                    stays = True
+                    store.set_setting(conn, "keeper.mode", "stays")
+            except Exception:
+                if not stays:
+                    raise
+                log.exception("a pass failed; the next one is in %d seconds", STAY_EVERY_S)
             passes += 1
             if not stays:
                 store.set_setting(conn, "keeper.mode", "exits")
