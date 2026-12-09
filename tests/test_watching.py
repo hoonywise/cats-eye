@@ -1177,6 +1177,36 @@ def test_a_wait_that_cannot_be_saved_still_holds_in_the_scheduler(home, monkeypa
     assert kept(home, runs)
 
 
+def test_a_wait_that_could_not_be_saved_is_saved_later_and_holds_after_a_restart(home, monkeypatch):
+    runs = history(home)
+    clk = FakeClock(local(9))
+    scheduler_ran_until(home, local(8, 59))
+    s = scheduler_with(home, clock=clk, spawn=fake_spawn)
+    s.tick()  # Tuesday's clean-up: nothing is old enough
+    real = store.set_setting
+    busy = True
+
+    def busy_for_the_wait(conn: sqlite3.Connection, key: str, value: str | None) -> None:
+        if key == "cleanup.not_before" and busy:
+            raise sqlite3.OperationalError("database is locked")
+        real(conn, key, value)
+
+    monkeypatch.setattr(store, "set_setting", busy_for_the_wait)
+    wrong = local(9) + timedelta(days=200)
+    clk.set(wrong)  # the clock is set wrong, and the wait cannot be written at this tick
+    s.tick()
+    busy = False
+    clk.advance(seconds=5)
+    s.tick()
+    conn = db.connect(home)
+    assert store.get_setting(conn, "cleanup.not_before") == to_text(wrong + timedelta(days=1))
+    conn.close()
+    s.close()  # the process ends, its heartbeat stays
+    clk.set(wrong + timedelta(hours=20))  # a new local day, and the clock is still wrong
+    scheduler_again(home, clock=clk, spawn=fake_spawn).tick()
+    assert kept(home, runs)
+
+
 def test_a_wait_far_ahead_of_the_clock_is_brought_back_to_a_day(home):
     clk = FakeClock(local(9))
     scheduler_ran_until(home, local(8, 59))  # so the start itself notes no jump

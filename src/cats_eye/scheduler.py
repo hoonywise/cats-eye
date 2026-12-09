@@ -199,6 +199,7 @@ class Scheduler:
         self._down_late: list[tuple[Job, Run]] = []
         self._cleaned_day: str | None = None  # the local day this process last cleaned up for
         self._cleanup_hold: datetime | None = None  # the clean-up's wait, also here (_note_jump)
+        self._hold_saved = False  # whether that wait is saved in `cleanup.not_before`
         self.shutdown_asked = False  # a tick accepted a shutdown request: the loop ends
         # A shutdown request is for the scheduler that was running when it was made: one left
         # waiting (its command was ended mid-wait) must not stop this one.
@@ -220,6 +221,8 @@ class Scheduler:
             self._lived_through_gap(previous, now)
         with self._step("note a jump in time"):
             self._note_jump(previous if previous is not None else self._last_alive, now)
+        with self._step("save the clean-up's wait"):
+            self._save_hold(now)
         self._last_tick = now
         work: list[StartTry | AskCheck] = []
         failure: Exception | None = None
@@ -669,15 +672,15 @@ class Scheduler:
         with no moment before it waits too when there is history (`store.has_history`): that
         moment was lost, so the clock cannot be checked. Only the very first start needs no wait.
 
-        The wait is kept in this process before it is saved, so it holds here even when it
-        cannot be saved."""
+        The wait is kept in this process, so it holds here even when it cannot be saved; the
+        tick's next step saves it (`_save_hold`)."""
         if before is not None and abs(now - before) <= TIME_JUMP:
             return
         self._cleanup_hold = now + CLEANUP_WAIT  # first: it holds even if what follows fails
+        self._hold_saved = False
         if before is None and not store.has_history(self.conn):
             self._cleanup_hold = None
             return
-        store.set_setting(self.conn, CLEANUP_NOT_BEFORE, to_text(self._cleanup_hold))
         if before is None:
             self.log.warning("the scheduler's last moment is not known: the clean-up waits a day")
         else:
@@ -686,6 +689,16 @@ class Scheduler:
                 to_text(before),
                 to_text(now),
             )
+
+    def _save_hold(self, now: datetime) -> None:
+        """Save the clean-up's wait held in this process, while it is in force and not saved yet,
+        so a save that fails is tried again at each tick: a scheduler started after this one, with
+        the clock still wrong, finds a recent heartbeat and so notes no jump itself; only the
+        saved wait stops it cleaning up by that clock."""
+        if self._cleanup_hold is None or self._hold_saved or now >= self._cleanup_hold:
+            return
+        store.set_setting(self.conn, CLEANUP_NOT_BEFORE, to_text(self._cleanup_hold))
+        self._hold_saved = True
 
     def _clean_up(self, now: datetime) -> None:
         """Once per local day: at the day's first tick, and at the first tick after a start when
