@@ -89,3 +89,16 @@ def test_the_setup_command_prints_it(
         assert out == setup_cmd.text(sys.executable, home, r"OFFICE\pat") + "\n"
     else:  # how to start the scheduler by hand
         assert f"{sys.executable} -m cats_eye scheduler" in out
+
+
+def test_a_relative_data_folder_is_given_to_the_task_as_a_full_path(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("USERDOMAIN", "OFFICE")
+    monkeypatch.setenv("USERNAME", "pat")
+    assert cli.main(["--home", "data", "setup"]) == 0
+    full = str(Path.cwd() / "data")
+    out = capsys.readouterr().out
+    assert f"""--home "{full}" keeper'""" in out and f"-WorkingDirectory '{full}'" in out

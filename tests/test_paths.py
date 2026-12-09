@@ -38,3 +38,23 @@ def test_files_inside_the_data_folder():
 def test_windows_without_localappdata_is_refused():
     with pytest.raises(RuntimeError):
         paths.default_home("win32", {}, Path("/x"))
+
+
+def test_a_relative_folder_comes_back_as_a_full_path(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    got = paths.home("data")
+    assert got.is_absolute() and got.samefile(tmp_path / "data")
+    monkeypatch.setenv("CATS_EYE_HOME", "from-env")
+    got = paths.home()
+    assert got.is_absolute() and got.samefile(tmp_path / "from-env")
+
+
+def test_a_full_path_does_not_resolve_links(tmp_path: Path, monkeypatch):
+    real = tmp_path / "real"
+    real.mkdir()
+    try:
+        (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    except OSError:  # Windows lets only some accounts make links
+        pytest.skip("this account cannot make a link")
+    monkeypatch.chdir(tmp_path)
+    assert paths.home("link") == Path.cwd() / "link"
