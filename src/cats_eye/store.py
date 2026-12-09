@@ -127,6 +127,7 @@ _MOMENTS = frozenset(
 _FLAGS = frozenset(
     {"with_followers", "followers_done", "stop_requested", "late_alerted", "rerun_after_interrupt"}
 )
+_NEVER_OFF = frozenset({"stop_requested", "late_alerted"})
 _RUN_COLUMNS = tuple(f.name for f in fields(Run) if f.name != "id")
 
 
@@ -171,7 +172,11 @@ def save_run(conn: sqlite3.Connection, run: Run, *, only_if_try: int | None = No
 
     With `only_if_try`, write only while the stored run is still running that try. A runner that
     stalled, was judged gone and comes back must not overwrite a run that has moved on."""
-    sets = ", ".join(f"{column} = ?" for column in _RUN_COLUMNS)
+    # A stop request and a late alert, once made, are never written off by a stale copy.
+    sets = ", ".join(
+        f"{column} = ({column} OR ?)" if column in _NEVER_OFF else f"{column} = ?"
+        for column in _RUN_COLUMNS
+    )
     values = [_run_value(run, column, lambda parent: parent) for column in _RUN_COLUMNS]
     where = "id = ?"
     values.append(run.id)
@@ -403,8 +408,9 @@ def save_state(
 ) -> dict[int, int]:
     """Write what differs between `before` and `after`; the caller holds the transaction.
 
-    Returns the real id of each run and change that came with a negative one. A run is never
-    deleted. A job that is only in `before` is marked removed, and keeps its row for its history.
+    Returns the real id of each run that came with a negative one (a change is never referred
+    to by its temporary id). A run is never deleted.
+    A job that is only in `before` is marked removed, and keeps its row for its history.
     """
     for key, job in after.jobs.items():
         if before.jobs.get(key) != job:
@@ -439,13 +445,11 @@ def save_state(
     old_changes = {change.id: change for change in before.changes}
     for change in after.changes:
         if change.id < 0:
-            done = conn.execute(
+            conn.execute(
                 "INSERT INTO changes (job_key, kind, slot, new_due_at, expires_at, used) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 _change_values(change),
             )
-            assert done.lastrowid is not None
-            ids[change.id] = done.lastrowid
         elif old_changes.get(change.id) != change:
             conn.execute(
                 "UPDATE changes SET job_key = ?, kind = ?, slot = ?, new_due_at = ?, "

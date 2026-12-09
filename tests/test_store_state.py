@@ -394,3 +394,45 @@ def test_a_moment_survives_the_database_as_text(home: Path):
     rid = save_one(conn, a_run())
     text = conn.execute("SELECT due_at FROM runs WHERE id = ?", (rid,)).fetchone()[0]
     assert from_text(text) == local(8, 45)
+
+
+def test_the_id_map_has_runs_only_and_points_at_the_right_rows(home):
+    conn = db.connect(home)
+    for n in (1, 2):  # two runs already stored, and no change yet
+        save_one(conn, a_run(id=-1, slot=local(6 + n), due_at=local(6 + n)))
+    state = a_state()
+    with db.transaction(conn):
+        ids = store.save_state(conn, EMPTY, state, NOW)
+    assert set(ids) == {-1, -2}
+    parent = store.get_run(conn, ids[-1])
+    child = store.get_run(conn, ids[-2])
+    assert parent is not None and parent.state is RunState.SUCCEEDED
+    assert child is not None and child.parent_run_id == ids[-1]
+    assert ids[-1] != store.load_state(conn, NOW).changes[0].id
+
+
+def test_a_stop_request_set_after_the_copy_was_taken_survives_save_run(home):
+    conn, other = db.connect(home), db.connect(home)
+    for only_if_try in (None, 1):
+        rid = save_one(
+            conn, a_run(state=RunState.RUNNING, tries_used=1, slot=local(5 + (only_if_try or 0)))
+        )
+        copy = store.get_run(conn, rid)
+        assert copy is not None
+        with db.transaction(other):
+            other.execute(
+                "UPDATE runs SET stop_requested = 1, late_alerted = 1 WHERE id = ?", (rid,)
+            )
+        retrying = replace(copy, state=RunState.RETRYING, retry_at=local(9, 5))
+        assert store.save_run(conn, retrying, only_if_try=only_if_try) is True
+        stored = store.get_run(conn, rid)
+        assert stored is not None and stored.state is RunState.RETRYING
+        assert stored.stop_requested is True and stored.late_alerted is True
+
+
+def test_save_run_can_still_turn_a_flag_on(home):
+    conn = db.connect(home)
+    rid = save_one(conn, a_run())
+    assert store.save_run(conn, a_run(id=rid, stop_requested=True, late_alerted=True))
+    stored = store.get_run(conn, rid)
+    assert stored is not None and stored.stop_requested and stored.late_alerted
