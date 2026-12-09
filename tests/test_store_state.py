@@ -2,8 +2,6 @@ import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
-import pytest
-
 from cats_eye import db, paths, store
 from cats_eye.clock import from_text, to_text
 from cats_eye.model import Change, Request, Run, RunState, State
@@ -96,11 +94,24 @@ def test_nothing_is_written_when_nothing_changed(home):
 
 
 def test_one_run_per_job_and_rule_time(home):
+    """A new run for a rule time that already has a run is left unsaved, with the runs made
+    after it, rather than failing the save: the rest of what changed is still written."""
     conn = db.connect(home)
     state = a_state()
+    with db.transaction(conn):
+        store.save_state(conn, EMPTY, state, NOW)
+    loaded = store.load_state(conn, NOW)
     twin = replace(state.runs[0], id=-3)
-    with pytest.raises(sqlite3.IntegrityError), db.transaction(conn):
-        store.save_state(conn, EMPTY, replace(state, runs=(*state.runs, twin)), NOW)
+    twins_follower = replace(state.runs[1], id=-4, parent_run_id=-3)
+    other = a_run(id=-5, slot=local(9, 45), due_at=local(9, 45))
+    used = tuple(replace(c, used=True) for c in loaded.changes)
+    after = replace(loaded, runs=(*loaded.runs, twin, twins_follower, other), changes=used)
+    with db.transaction(conn):
+        ids = store.save_state(conn, loaded, after, NOW)
+    assert set(ids) == {-5}
+    assert len(store.recent_runs(conn, "build", 10)) == 2
+    assert len(store.recent_runs(conn, "load", 10)) == 1
+    assert [c.used for c in store.load_state(conn, NOW).changes] == [True]
 
 
 def test_a_removed_job_keeps_its_row_for_its_history(home):
@@ -145,6 +156,27 @@ def test_only_live_runs_are_loaded(home):
         ids = store.save_state(conn, EMPTY, state, NOW)
     loaded = store.load_state(conn, NOW)
     assert {r.id for r in loaded.runs} == {ids[-2], ids[-3], ids[-4]}
+
+
+def test_after_the_clock_was_set_back_the_runs_planned_ahead_of_it_are_loaded(home):
+    """The rules planned up to 09:30 and the clock now reads 08:30: a run whose rule time is
+    between the two is given to the rules, or they would take its time as still to come."""
+    conn = db.connect(home)
+    ran = a_run(
+        id=-1,
+        state=RunState.SUCCEEDED,
+        slot=local(9),
+        due_at=local(9),
+        ended_at=local(9, 10),
+        followers_done=True,
+    )
+    with db.transaction(conn):
+        ids = store.save_state(
+            conn, EMPTY, replace(EMPTY, runs=(ran,), scheduled_through=local(9, 30)), NOW
+        )
+    assert store.load_state(conn, local(9, 30)).runs == ()
+    assert [r.id for r in store.load_state(conn, local(8), now=local(8, 30)).runs] == [ids[-1]]
+    assert [r.id for r in store.load_state(conn, local(8, 30)).runs] == [ids[-1]]
 
 
 def test_scheduled_through_is_saved_and_an_empty_database_starts_at_awake_since(home):

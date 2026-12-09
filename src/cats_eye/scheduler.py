@@ -180,7 +180,7 @@ class Scheduler:
         Returns the runners and checks to start, every run id a real one, and the first error
         the rules raised, if any (`_settled`)."""
         with db.transaction(self.conn):
-            before = store.load_state(self.conn, self.awake_since)
+            before = store.load_state(self.conn, self.awake_since, now=now)
             state, effects, failure = _settled(before, now, self.tz)
             for request_id, req in store.pending_requests(self.conn):
                 state, accepted = _answer(
@@ -191,11 +191,34 @@ class Scheduler:
                     effects += made
                     failure = failure or failed
             ids = store.save_state(self.conn, before, state, now)
-            effects = [replace(e, run_id=ids.get(e.run_id, e.run_id)) for e in effects]
+            unsaved = self._unsaved(state, ids)
+            effects = [
+                replace(e, run_id=ids.get(e.run_id, e.run_id))
+                for e in effects
+                if e.run_id not in unsaved
+            ]
             for effect in effects:
                 if isinstance(effect, Alert):
                     self._record_alert(effect, now)
         return [e for e in effects if not isinstance(e, Alert)], failure
+
+    def _unsaved(self, state: State, ids: dict[int, int]) -> set[int]:
+        """The temporary ids of the new runs `store.save_state` left unsaved, because their job
+        already had a run for that slot, with the runs made after them. Each is logged; nothing
+        is carried out or told for it."""
+        unsaved = [run for run in state.runs if run.id < 0 and run.id not in ids]
+        for run in unsaved:
+            if run.slot is not None:
+                self.log.warning(
+                    "a run of %s for %s was not saved: that time already has a run",
+                    run.job_key,
+                    to_text(run.slot),
+                )
+            else:
+                self.log.warning(
+                    "a run of %s was not saved: the run it follows was not saved", run.job_key
+                )
+        return {run.id for run in unsaved}
 
     def _note_problem(self, failure: Exception | None, now: datetime) -> None:
         """Make a scheduler that cannot decide visible: the setting `scheduler.problem`, and one
@@ -305,7 +328,7 @@ class Scheduler:
         if code is not None:
             if code == 0:
                 with db.transaction(self.conn):
-                    before = store.load_state(self.conn, self.awake_since)
+                    before = store.load_state(self.conn, self.awake_since, now=now)
                     after = rules.check_result(before, run_id, True, now)
                     store.save_state(self.conn, before, after, now)
             self.log.info("run %s: its check ended with code %s", run_id, code)
