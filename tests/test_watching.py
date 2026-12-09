@@ -27,7 +27,7 @@ from cats_eye import (
     today,
 )
 from cats_eye.clock import FakeClock, SystemClock, to_text
-from cats_eye.model import Request, Run, RunState, State
+from cats_eye.model import Job, Request, Run, RunState, State
 from tests.builders import LA, WED, at, every, job, local
 from tests.cli_helpers import a_scheduler, run_cli
 from tests.conftest import FakeKeyring
@@ -779,24 +779,62 @@ def test_after_a_restart_the_downtime_email_still_comes(home):
     conn.close()
 
 
-def test_a_restart_the_keeper_brings_back_within_five_minutes_sends_nothing(home):
-    clk = FakeClock(local(5))
-    s = scheduler_with(home, job("a", command="x", start=at("08:45")), clock=clk, spawn=fake_spawn)
+def stopped_for_a_restart(home: Path, clk: FakeClock, *jobs: Job) -> None:
+    """A scheduler for these jobs that accepts a shutdown request at its first tick and stops,
+    as `restart` makes it."""
+    s = scheduler_with(home, *jobs, clock=clk, spawn=fake_spawn)
     conn = db.connect(home)
     store.add_request(conn, Request("shutdown"), clk.now())
+    conn.close()
     s.tick()
+    assert s.shutdown_asked
     s.close()
-    clk.set(local(5, 4, 30))  # the keep-alive's next pass
+
+
+def test_a_restart_the_keeper_brings_back_after_five_minutes_sends_nothing(home):
+    clk = FakeClock(local(5))
+    stopped_for_a_restart(home, clk, job("a", command="x", start=at("08:45")))
+    clk.set(local(5, 5))  # the keep-alive's next pass, five minutes later
 
     def brings_it_back(args: list[str], log: Path) -> proc.Spawned:
         scheduler_again(home, clock=clk, spawn=fake_spawn).tick()  # the scheduler it starts
         return proc.Spawned(4242, True)
 
     keeper.run(home, clk, spawn=brings_it_back, sleep=advance(clk), send=lambda *a: None)
+    conn = db.connect(home)
     assert store.get_setting(conn, "keeper.problem") is None
     assert alert_texts(home, "was_down") == []
     assert store.get_setting(conn, "scheduler.stopped_at") is None
     conn.close()
+
+
+def test_a_restart_that_takes_sixteen_minutes_is_told(home):
+    clk = FakeClock(local(5))
+    stopped_for_a_restart(home, clk, job("a", command="x", start=at("08:45")))
+    clk.set(local(5, 16))  # the keep-alive did not do its part
+    scheduler_again(home, clock=clk, spawn=fake_spawn).tick()
+    assert alert_texts(home, "was_down") == [
+        (
+            "cats-eye was not running for 16m",
+            "cats-eye was not running from Tue Dec 8, 5:00 AM to Tue Dec 8, 5:16 AM.\n",
+        )
+    ]
+
+
+def test_a_short_restart_that_missed_a_run_is_told(home):
+    clk = FakeClock(local(5))
+    stopped_for_a_restart(
+        home, clk, job("a", name="Vendor load", command="x", start=at("05:01"), if_missed_s=60)
+    )
+    clk.set(local(5, 3))  # due at 5:01, and 2 minutes is past its catch-up time
+    scheduler_again(home, clock=clk, spawn=fake_spawn).tick()
+    assert alert_texts(home, "was_down") == [
+        (
+            "cats-eye was not running for 3m",
+            "cats-eye was not running from Tue Dec 8, 5:00 AM to Tue Dec 8, 5:03 AM.\n"
+            "Missed: Vendor load (due 5:01 AM)\n",
+        )
+    ]
 
 
 def test_the_scheduler_ends_after_the_tick_that_accepts_a_shutdown(home):

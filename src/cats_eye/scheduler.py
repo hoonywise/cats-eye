@@ -40,6 +40,9 @@ PROBLEM = "scheduler.problem"  # the setting that says the scheduler cannot deci
 ERROR_ALERTED_AT = "scheduler.alerted_at"  # the moment of the last scheduler_error alert
 ERROR_ALERT_EVERY = timedelta(hours=1)  # a scheduler_error alert at most this often
 DOWN_AFTER_S = 300  # a gap between heartbeats this long is told even when nothing was missed
+# The same after a restart the owner asked for: they were told the keep-alive brings it back
+# within 5 minutes, so only a gap this long, the keep-alive not doing its part, is told.
+RESTART_DOWN_AFTER_S = 900
 LATE_AFTER_S = 60  # a run made this long after its due time started late
 KEEPALIVE_QUIET_S = 1200  # the keep-alive is told about after this long without a heartbeat
 KEEPALIVE_PROBLEM = "keepalive.problem"  # set while the keep-alive has stopped checking in
@@ -150,10 +153,12 @@ class Scheduler:
         # None the first time cats-eye ever runs. Looked at once, by the first tick whose
         # decisions are saved (`_record_downtime`), which also clears `scheduler.stopped_at`.
         beat = store.heartbeat(self.conn, "scheduler")
-        stopped = store.get_setting(self.conn, STOPPED_AT)
-        alive = [beat.beat_at] if beat is not None else []
-        alive += [from_text(stopped)] if stopped is not None else []
+        text = store.get_setting(self.conn, STOPPED_AT)
+        stopped = None if text is None else from_text(text)
+        alive = [m for m in (None if beat is None else beat.beat_at, stopped) if m is not None]
         self._last_alive = max(alive, default=None)
+        # It stopped on purpose (`restart`) when the moment it stopped is the latest one.
+        self._stopped_on_purpose = stopped is not None and stopped == self._last_alive
         self._downtime_looked = False
         self._cleaned_day: str | None = None  # the local day this process last cleaned up for
         self.shutdown_asked = False  # a tick accepted a shutdown request: the loop ends
@@ -242,9 +247,10 @@ class Scheduler:
 
     def _record_downtime(self, after: State, ids: dict[int, int], now: datetime) -> None:
         """Inside the first saved tick's transaction: one alert when the scheduler was not
-        running for DOWN_AFTER_S or more, or when that tick made runs that were missed or that
-        start LATE_AFTER_S or more after their due time. Nothing the first time cats-eye ever
-        runs. A run skipped as it was made did not start, so it is in neither list."""
+        running for DOWN_AFTER_S or more (RESTART_DOWN_AFTER_S after a restart the owner asked
+        for), or when that tick made runs that were missed or that start LATE_AFTER_S or more
+        after their due time. Nothing the first time cats-eye ever runs. A run skipped as it was
+        made did not start, so it is in neither list."""
         last_alive = self._last_alive
         if last_alive is None:
             return
@@ -255,7 +261,8 @@ class Scheduler:
             for run in made
             if run.state in ACTIVE and now - run.due_at >= timedelta(seconds=LATE_AFTER_S)
         ]
-        if now - last_alive < timedelta(seconds=DOWN_AFTER_S) and not missed and not late:
+        gap = RESTART_DOWN_AFTER_S if self._stopped_on_purpose else DOWN_AFTER_S
+        if now - last_alive < timedelta(seconds=gap) and not missed and not late:
             return
 
         def with_job(runs: list[Run]) -> list[tuple[Job, Run]]:
