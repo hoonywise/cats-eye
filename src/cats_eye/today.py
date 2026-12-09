@@ -7,11 +7,11 @@ from datetime import UTC, datetime, time, timedelta, tzinfo
 from cats_eye import alerts, durations, forecast, store, times
 from cats_eye.clock import show, show_time
 from cats_eye.jobsfile import DAY_NAMES
+from cats_eye.keeper import PROBLEM as KEEPER_PROBLEM
 from cats_eye.model import ACTIVE, ALL_DAYS, WORDS, After, At, Every, Job, Run, RunState
 from cats_eye.scheduler import CLOCK_PROBLEM, KEEPALIVE_PROBLEM, heartbeat_is_fresh
 from cats_eye.scheduler import PROBLEM as SCHEDULER_PROBLEM
 
-KEEPER_PROBLEM = "keeper.problem"
 NO_ESTIMATE = "no estimate yet"
 
 _WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")

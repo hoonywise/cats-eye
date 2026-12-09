@@ -457,7 +457,8 @@ def save_state(
     """Write what differs between `before` and `after`; the caller holds the transaction.
 
     Returns the real id of each run that came with a negative one and was saved (a change is
-    never referred to by its temporary id). A run is never deleted.
+    never referred to by its temporary id). It deletes no run: one that is only in `before` keeps
+    its row (only `clean_up` deletes runs, those that ended long ago).
     A job that is only in `before` is marked removed, and keeps its row for its history.
 
     A new run whose job already has a run for its slot is left unsaved, and so is each new run

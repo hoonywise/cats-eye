@@ -229,7 +229,9 @@ def _finish(
                 store.end_try(conn, try_id, now, None, RunState.INTERRUPTED.value)
                 return "the run had moved on, so the try was ended as interrupted"
             fresh = store.get_run(conn, run_id)
-            assert fresh is not None  # runs are never deleted
+            # It was still running this try at its last beat, and the clean-up deletes only runs
+            # that ended long ago.
+            assert fresh is not None
             job = store.get_job(conn, fresh.job_key)
             assert job is not None  # a removed job keeps its row
             ended = rules.finish_try(

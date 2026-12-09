@@ -34,7 +34,14 @@ from cats_eye.model import Effect, Job, Request, Run, RunState, State
 from tests.builders import LA, WED, at, every, job, local
 from tests.cli_helpers import a_scheduler, run_cli
 from tests.conftest import FakeKeyring
-from tests.helpers import fake_spawn, load, scheduler_again, scheduler_with, wait_until
+from tests.helpers import (
+    fake_spawn,
+    latest,
+    load,
+    scheduler_again,
+    scheduler_with,
+    wait_until,
+)
 from tests.test_keeper import started
 
 RESTARTING = "The scheduler is stopping. The keep-alive starts it again within 5 minutes.\n"
@@ -369,13 +376,26 @@ def test_a_three_minute_gap_with_nothing_due_sends_nothing(home):
     assert alert_texts(home, "was_down") == []
 
 
-def test_a_clock_set_back_arms_nothing(home):
+def test_a_clock_set_back_arms_nothing(home, monkeypatch):
+    # Armed by the step back, the downtime check would be told at the first tick whose rules do
+    # not fail. They fail until a run has come due after 9:00, so that tick makes it late, and a
+    # late run is told however short the gap: nothing told shows nothing was armed.
     clk = FakeClock(local(9))
-    s = scheduler_with(home, job("a", command="x", start=at("08:45")), clock=clk, spawn=fake_spawn)
+    s = scheduler_with(
+        home,
+        job("a", name="Vendor load", command="x", start=at("09:01")),
+        clock=clk,
+        spawn=fake_spawn,
+    )
     s.tick()
+    broken = FailingRules(monkeypatch)
     clk.set(local(8))  # an hour back
     s.tick()
-    awake_until(s, clk, local(8, 1))
+    awake_until(s, clk, local(9, 2))
+    broken.failing = False
+    awake_until(s, clk, local(9, 2, 10))
+    made = latest(home, "a")
+    assert (made.due_at, made.started_at) == (local(9, 1), local(9, 2, 10))  # 70 seconds late
     assert alert_texts(home, "was_down") == []
 
 
@@ -391,6 +411,21 @@ def rules_fail_for(monkeypatch: pytest.MonkeyPatch, ticks: int) -> None:
         return real(state, now, tz)
 
     monkeypatch.setattr(rules, "tick", failing_at_first)
+
+
+class FailingRules:
+    """The rules raise while `failing` is true, as it is at first."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.failing = True
+        real = rules.tick
+
+        def tick(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]]:
+            if self.failing:
+                raise RuntimeError("a rules bug")
+            return real(state, now, tz)
+
+        monkeypatch.setattr(rules, "tick", tick)
 
 
 def test_a_gap_whose_first_tick_cannot_decide_is_told_when_the_rules_recover(home, monkeypatch):
@@ -696,7 +731,7 @@ def test_the_keepers_email_says_what_and_when(home, monkeypatch):
     keeper.run(
         home, clk, spawn=started(home, clk, beats=False), sleep=advance(clk), send=send, tz=LA
     )
-    store.beat(db.connect(home), "scheduler", 1, clk.now())
+    scheduler_ran_until(home, clk.now())
     keeper.run(home, clk, spawn=started(home, clk), send=send)  # healthy: told again next time
 
     def unreadable():
@@ -800,21 +835,6 @@ def test_a_scheduler_error_that_comes_and_goes_is_told_at_most_once_an_hour(home
     s.tick()
     assert len(alert_texts(home, "scheduler_error")) == 2
     conn.close()
-
-
-class FailingRules:
-    """The rules raise while `failing` is true, as it is at first."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.failing = True
-        real = rules.tick
-
-        def tick(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]]:
-            if self.failing:
-                raise RuntimeError("a rules bug")
-            return real(state, now, tz)
-
-        monkeypatch.setattr(rules, "tick", tick)
 
 
 def test_a_problem_that_returns_within_the_hour_is_told_once_the_hour_has_passed(home, monkeypatch):
