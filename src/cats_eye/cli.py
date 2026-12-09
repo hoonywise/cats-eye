@@ -4,7 +4,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from cats_eye import __version__, doctor, keeper, paths, scheduler, setup_cmd
+from cats_eye import __version__, doctor, keeper, paths, runner, scheduler, setup_cmd
 from cats_eye.clock import Clock, SystemClock
 
 
@@ -14,6 +14,10 @@ def _scheduler(args: argparse.Namespace) -> int:
 
 def _keeper(args: argparse.Namespace) -> int:
     return keeper.run(paths.home(str(args.home) if args.home else None), args.clock)
+
+
+def _run(args: argparse.Namespace) -> int:
+    return runner.run(paths.home(str(args.home) if args.home else None), args.run_id, args.clock)
 
 
 def _setup(args: argparse.Namespace) -> int:
@@ -44,6 +48,9 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("keeper", help="start the scheduler if it is not running").set_defaults(
         func=_keeper
     )
+    run = commands.add_parser("run", help="run one try of a run (the scheduler starts this)")
+    run.add_argument("run_id", type=int)
+    run.set_defaults(func=_run)
     commands.add_parser("setup", help="print the keep-alive registration for Windows").set_defaults(
         func=_setup
     )

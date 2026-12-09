@@ -1,0 +1,247 @@
+import sqlite3
+import threading
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from cats_eye import db, runner, store
+from cats_eye.clock import SystemClock
+from cats_eye.model import Job, Run, RunState, State
+from tests.builders import job
+from tests.helpers import is_alive, script, wait_until
+
+NOW = SystemClock().now()
+EMPTY = State({}, (), (), NOW, NOW)
+
+
+def save(home: Path, a_job: Job, **fields) -> int:
+    """Save the job and a running run of it (try 1 under way); the run's id."""
+    base = Run(
+        -1,
+        a_job.key,
+        "manual",
+        NOW,
+        RunState.RUNNING,
+        NOW,
+        started_at=NOW,
+        beat_at=NOW,
+        tries_used=1,
+    )
+    state = replace(EMPTY, jobs={a_job.key: a_job}, runs=(replace(base, **fields),))
+    conn = db.connect(home)
+    try:
+        with db.transaction(conn):
+            ids = store.save_state(conn, EMPTY, state, NOW)
+    finally:
+        conn.close()
+    return ids[-1]
+
+
+def later(home: Path, seconds: float, act) -> threading.Thread:
+    """Call act(conn), on a connection of its own, after `seconds`, from another thread."""
+
+    def work() -> None:
+        time.sleep(seconds)
+        conn = db.connect(home)
+        try:
+            act(conn)
+        finally:
+            conn.close()
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    return thread
+
+
+def ran(
+    home: Path,
+    a_job: Job,
+    *,
+    stop_after: float | None = None,
+    interrupt_after: float | None = None,
+    beat_every: float | None = None,
+) -> Run:
+    run_id = save(home, a_job)
+    threads = []
+    if stop_after is not None:
+
+        def stop(conn: sqlite3.Connection) -> None:
+            conn.execute("UPDATE runs SET stop_requested = 1 WHERE id = ?", (run_id,))
+
+        threads.append(later(home, stop_after, stop))
+    if interrupt_after is not None:
+
+        def interrupt(conn: sqlite3.Connection) -> None:
+            run = store.get_run(conn, run_id)
+            assert run is not None
+            store.save_run(
+                conn, replace(run, state=RunState.INTERRUPTED, ended_at=SystemClock().now())
+            )
+
+        threads.append(later(home, interrupt_after, interrupt))
+    code = runner.run(
+        home,
+        run_id,
+        SystemClock(),
+        poll_every=0.05,
+        beat_every=5.0 if beat_every is None else beat_every,
+    )
+    for thread in threads:
+        thread.join()
+    assert code == 0
+    conn = db.connect(home)
+    try:
+        run = store.get_run(conn, run_id)
+    finally:
+        conn.close()
+    assert run is not None
+    return run
+
+
+def tries_of(home: Path, run_id: int):
+    conn = db.connect(home)
+    try:
+        return store.tries(conn, run_id)
+    finally:
+        conn.close()
+
+
+def output_of(home: Path, run: Run, number: int = 1) -> bytes:
+    return (home / "output" / str(run.id) / f"try-{number}.log").read_bytes()
+
+
+def test_exit_code_0_succeeds(home):
+    run = ran(home, job("a", command=script("exit_with.py", 0)))
+    (one,) = tries_of(home, run.id)
+    assert run.state == "succeeded" and run.ended_at is not None
+    assert (one.number, one.exit_code, one.result, one.output) == (
+        1,
+        0,
+        "succeeded",
+        f"output/{run.id}/try-1.log",
+    )
+    assert one.ended_at is not None
+
+
+def test_another_code_fails(home):
+    assert ran(home, job("a", command=script("exit_with.py", 3))).state == "failed"
+
+
+def test_a_not_yet_code(home):
+    run = ran(home, job("a", command=script("exit_with.py", 75), not_yet=frozenset({75})))
+    assert run.state == "not_yet"
+
+
+def test_a_failure_with_a_try_left_waits_to_try_again(home):
+    run = ran(home, job("a", command=script("exit_with.py", 1), tries=1, retry_wait_s=300))
+    (one,) = tries_of(home, run.id)
+    assert run.state == "retrying" and run.retry_at is not None and run.ended_at is None
+    assert one.result == "failed" and one.exit_code == 1
+
+
+def test_output_and_errors_are_kept_as_they_came(home):
+    run = ran(home, job("a", command=script("noisy.py")))
+    data = output_of(home, run)
+    assert b"out" in data and b"err" in data and b"\xff\xfe" in data
+
+
+def test_plain_values_are_added_to_the_environment(home):
+    run = ran(home, job("a", command=script("print_env.py", "REGION"), env={"REGION": "west"}))
+    assert b"west" in output_of(home, run)
+
+
+def test_too_long_stops_the_whole_tree(home, tmp_path):
+    pidfile = tmp_path / "grandchild.pid"
+    run = ran(home, job("a", command=script("grandchild.py", pidfile), too_long_s=1))
+    (one,) = tries_of(home, run.id)
+    assert run.state == "timed_out" and one.result == "timed_out"
+    wait_until(lambda: pidfile.exists())
+    assert not is_alive(int(pidfile.read_text()))
+
+
+def test_a_stop_request_stops_it(home):
+    run = ran(home, job("a", command=script("sleep_then_exit.py", 60, 0)), stop_after=0.3)
+    (one,) = tries_of(home, run.id)
+    assert run.state == "stopped" and run.stop_requested and one.result == "stopped"
+
+
+def test_a_stop_request_made_as_the_command_ends_is_kept_and_does_not_change_the_result(home):
+    run_id = save(home, job("a", command=script("sleep_then_exit.py", 0.3, 0)))
+    asked = []
+
+    def sleep(seconds: float) -> None:
+        if not asked:  # the first pause: the command ends, and only then the request comes
+            time.sleep(0.8)
+            conn = db.connect(home)
+            conn.execute("UPDATE runs SET stop_requested = 1 WHERE id = ?", (run_id,))
+            conn.close()
+            asked.append(True)
+
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05, sleep=sleep) == 0
+    conn = db.connect(home)
+    run = store.get_run(conn, run_id)
+    conn.close()
+    assert run is not None and run.state == "succeeded" and run.stop_requested
+
+
+def test_a_missing_folder_fails_with_a_plain_reason(home):
+    run = ran(home, job("a", command="anything", folder=str(home / "nowhere")))
+    (one,) = tries_of(home, run.id)
+    assert run.state == "failed" and one.exit_code is None
+    assert b"the folder does not exist" in output_of(home, run)
+
+
+def test_a_command_that_does_not_exist_fails_and_says_so(home):
+    run = ran(home, job("a", command="no-such-program-here"))
+    assert run.state == "failed"
+    assert (home / "output" / str(run.id) / "try-1.log").stat().st_size > 0
+
+
+def test_it_keeps_checking_in_while_the_job_runs(home):
+    run = ran(home, job("a", command=script("sleep_then_exit.py", 2, 0)), beat_every=0.1)
+    assert run.beat_at is not None and run.started_at is not None
+    assert run.beat_at > run.started_at
+
+
+def test_a_run_already_called_interrupted_keeps_that_but_the_try_is_recorded(home):
+    run = ran(home, job("a", command=script("sleep_then_exit.py", 1, 0)), interrupt_after=0.3)
+    (one,) = tries_of(home, run.id)
+    assert run.state == "interrupted"
+    assert (one.exit_code, one.result) == (0, "succeeded") and one.ended_at is not None
+
+
+def test_a_run_that_is_not_running_is_left_alone(home):
+    run_id = save(home, job("a", command=script("exit_with.py", 0)), state=RunState.SUCCEEDED)
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 1
+    assert tries_of(home, run_id) == []
+
+
+def test_a_run_that_does_not_exist_is_left_alone(home):
+    assert runner.run(home, 999, SystemClock(), poll_every=0.05) == 1
+
+
+def test_a_second_runner_for_the_same_try_starts_nothing(home, tmp_path):
+    marker = tmp_path / "ran.txt"
+    command = script("write_later.py", marker, 0)
+    run_id = save(home, job("a", command=command))
+    conn = db.connect(home)
+    store.add_try(conn, run_id, 1, NOW, f"output/{run_id}/try-1.log")
+    conn.close()
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 1
+    assert not marker.exists()
+
+
+def test_an_unexpected_error_ends_the_command_before_it_leaves(home, tmp_path, monkeypatch):
+    pidfile = tmp_path / "grandchild.pid"
+    run_id = save(home, job("a", command=script("grandchild.py", pidfile)))
+
+    def broken(*args, **kwargs):
+        wait_until(lambda: pidfile.exists())
+        raise RuntimeError("the database went away")
+
+    monkeypatch.setattr(store, "stop_requested", broken)
+    with pytest.raises(RuntimeError, match="database went away"):
+        runner.run(home, run_id, SystemClock(), poll_every=0.05)
+    assert not is_alive(int(pidfile.read_text()))
