@@ -91,12 +91,14 @@ tests/
 
 1. **Stops, and runs of removed jobs.** A run that is waiting (for a check, its turn or a retry) and has a stop request becomes stopped. A run whose job was removed never waits: trying again becomes failed and waiting becomes skipped, both with the reason `the job was removed`.
 2. **Interrupted.** A running run with no runner heartbeat for 60 seconds, once the scheduler itself has been awake for 60 seconds.
-3. **Due runs.** Times that came due since `scheduled_through`: moves, skips, one run at a time, catch-up.
-4. **The jobs after it.** Each ended run not yet handled: spec 6.9, the failure alert, the watcher's switch-off.
+3. **The jobs after it.** Each ended run not yet handled: spec 6.9, the failure alert, the watcher's switch-off.
+4. **Due runs.** Times that came due since `scheduled_through`: moves, skips, one run at a time, catch-up.
 5. **Checks.** Ask, or act when the time is up.
 6. **Retries.** A retry whose wait is over waits its turn again.
 7. **Turns.** Runs waiting their turn, in order of due time then job name, start if everything they share is free.
 8. **Late starts.** One alert per run still not started when its late-start time passes.
+
+The jobs after it (3) and due runs (4) changed places during Task 11's review, so that an ended run is handled, a watcher's switch-off included, before any new run of that tick is made. Tasks 9 to 11 below were written with the old numbers: there "phase 3" is due runs and "phase 4" is the jobs after it.
 
 ## Pull requests and owner checkpoints
 
