@@ -24,6 +24,7 @@ STALE_AFTER_S = 60
 BEAT_EVERY_S = 5
 SELFCHECK_EVERY = timedelta(hours=1)
 CHECK_LIMIT_S = 60  # a check still going after this long is ended, and counts as "not yet"
+PROBLEM = "scheduler.problem"  # the setting that says the scheduler cannot decide; else unset
 # A clock further than this from the last tick means the PC slept or the clock was set: runners
 # get time to check in again before any is judged gone.
 AWAKE_GAP = timedelta(seconds=10)
@@ -51,7 +52,7 @@ def handle_requests(conn: sqlite3.Connection, now: datetime, tz: tzinfo, *, live
         state = before
         pending = store.pending_requests(conn)
         for request_id, req in pending:
-            state, _ = _answer(conn, state, request_id, req, now, tz, live=live, settle=False)
+            state, _ = _answer(conn, state, request_id, req, now, tz, live=live)
         store.save_state(conn, before, state, now)
     return len(pending)
 
@@ -65,26 +66,33 @@ def _answer(
     tz: tzinfo,
     *,
     live: bool,
-    settle: bool,
-) -> tuple[State, list[Effect]]:
-    """Apply one request and answer it, inside the caller's transaction. With `settle`, an
-    accepted request is followed by a tick of the rules, so the next request is read against a
-    settled state; its effects are returned. A request the rules fail on is refused and changes
-    nothing, so one bad request cannot hold up the others for ever."""
-    effects: list[Effect] = []
+) -> tuple[State, bool]:
+    """Apply one request and answer it, inside the caller's transaction; the state after it,
+    and whether it was accepted. A request the rules fail on is refused and changes nothing, so
+    one bad request cannot hold up the others for ever."""
     try:
         after, refusal = rules.request(state, req, now, tz, live=live)
-        if refusal is None and settle:
-            after, effects = rules.tick(after, now, tz)
     except Exception:
         _log.exception("request %s (%s) could not be carried out", request_id, req.kind)
-        after, refusal, effects = state, REQUEST_FAILED, []
+        after, refusal = state, REQUEST_FAILED
     if refusal is None and req.kind == "load_jobs":
         loaded = jobsfile.from_dict(req.args["file"])  # the rules accepted it, so it reads
         store.replace_shared(conn, dict(loaded.shared))
     store.finish_request(conn, request_id, refusal, now)
     _log.info("request %s (%s): %s", request_id, req.kind, refusal or "done")
-    return after, effects
+    return after, refusal is None
+
+
+def _settled(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect], str | None]:
+    """`rules.tick`, guarded: the state it gives and its effects, and no failure. If the rules
+    raise, the traceback is logged and it gives the state it was given, no effects, and the
+    error's class name, so the tick still reads the requests that could put things right."""
+    try:
+        after, effects = rules.tick(state, now, tz)
+    except Exception as error:
+        _log.exception("the rules could not work out what to start")
+        return state, [], type(error).__name__
+    return after, effects, None
 
 
 @dataclass(frozen=True)
@@ -120,10 +128,16 @@ class Scheduler:
         if self._last_tick is None or abs(now - self._last_tick) > AWAKE_GAP:
             self.awake_since = now
         self._last_tick = now
-        effects: list[Effect] = []
-        with self._step("decide what to do"):
-            effects = self._decide(now)
-        for effect in effects:
+        work: list[StartTry | AskCheck] = []
+        failure: str | None = None
+        try:
+            work, failure = self._decide(now)
+        except Exception as error:  # rolled back: nothing of this tick is carried out
+            self.log.exception("could not decide what to do")
+            failure = type(error).__name__
+        with self._step("note whether the scheduler could decide"):
+            self._note_problem(failure, now)
+        for effect in work:
             with self._step(f"carry out {effect}"):
                 self._carry_out(effect, now)
         for run_id in list(self._checks):
@@ -131,7 +145,7 @@ class Scheduler:
                 self._settle_check(run_id, now)
         with self._step("send the alerts"):
             # Outside any transaction: a rollback would make an alert that was sent look unsent.
-            alerts.send_pending(self.conn, now)
+            alerts.send_pending(self.conn, now, clock=self.clock)
         with self._step("write the heartbeat"):
             if _due(now, self._last_beat, timedelta(seconds=BEAT_EVERY_S)):
                 store.beat(self.conn, "scheduler", os.getpid(), now)
@@ -150,28 +164,55 @@ class Scheduler:
 
     # ------------------------------------------------------------ the rules and the requests
 
-    def _decide(self, now: datetime) -> list[Effect]:
+    def _decide(self, now: datetime) -> tuple[list[StartTry | AskCheck], str | None]:
         """In one transaction: the rules, then each pending request, oldest first, each read
-        against the state the rules settled after the one before. Returns the effects, every
-        run id a real one."""
+        against the state the rules settled after the one before; the state saved; and each
+        alert recorded, so an event is never marked handled without its alert.
+
+        Returns the runners and checks to start, every run id a real one, and the class name of
+        an error the rules raised, if any (`_settled`)."""
         with db.transaction(self.conn):
             before = store.load_state(self.conn, self.awake_since)
-            state, effects = rules.tick(before, now, self.tz)
+            state, effects, failure = _settled(before, now, self.tz)
             for request_id, req in store.pending_requests(self.conn):
-                state, made = _answer(
-                    self.conn, state, request_id, req, now, self.tz, live=True, settle=True
+                state, accepted = _answer(
+                    self.conn, state, request_id, req, now, self.tz, live=True
                 )
-                effects += made
+                if accepted:
+                    state, made, failed = _settled(state, now, self.tz)
+                    effects += made
+                    failure = failure or failed
             ids = store.save_state(self.conn, before, state, now)
-        return [replace(effect, run_id=ids.get(effect.run_id, effect.run_id)) for effect in effects]
+            effects = [replace(e, run_id=ids.get(e.run_id, e.run_id)) for e in effects]
+            for effect in effects:
+                if isinstance(effect, Alert):
+                    self._record_alert(effect, now)
+        return [e for e in effects if not isinstance(e, Alert)], failure
 
-    def _carry_out(self, effect: Effect, now: datetime) -> None:
+    def _note_problem(self, failure: str | None, now: datetime) -> None:
+        """Make a scheduler that cannot decide visible: the setting `scheduler.problem`, and one
+        alert per episode, not again while the setting is set. A tick that decided without a
+        failure clears it. Its own transaction, since the tick's may have rolled back, and only
+        when something changes (only the scheduler writes the setting)."""
+        noted = store.get_setting(self.conn, PROBLEM)
+        if failure is None:
+            if noted is not None:
+                store.set_setting(self.conn, PROBLEM, None)
+            return
+        problem = f"the scheduler could not work out what to start ({failure})"
+        if noted == problem:
+            return
+        with db.transaction(self.conn):
+            store.set_setting(self.conn, PROBLEM, problem)
+            if noted is None:
+                subject, body = alerts.scheduler_error(now, self.tz)
+                alerts.record(self.conn, "scheduler_error", None, None, subject, body, now)
+
+    def _carry_out(self, effect: StartTry | AskCheck, now: datetime) -> None:
         if isinstance(effect, StartTry):
             self._start_runner(effect.run_id, now)
-        elif isinstance(effect, AskCheck):
-            self._ask_check(effect.run_id, now)
         else:
-            self._record_alert(effect, now)
+            self._ask_check(effect.run_id, now)
 
     # ------------------------------------------------------------ runners
 
@@ -266,21 +307,31 @@ class Scheduler:
     # ------------------------------------------------------------ alerts
 
     def _record_alert(self, effect: Alert, now: datetime) -> None:
+        """Compose and record one alert, inside the tick's transaction. If it cannot be composed,
+        or its job or run cannot be found, a plain one is recorded instead, so it is not lost."""
+        # A database error here is not caught: the tick rolls back, and the alert comes again.
         run = store.get_run(self.conn, effect.run_id)
         job = store.get_job(self.conn, effect.job_key)
-        if run is None or job is None:
-            self.log.error("no run %s of job %s to alert about", effect.run_id, effect.job_key)
-            return
-        subject, body = alerts.compose(
-            effect.kind,
-            job,
-            run,
-            store.tries(self.conn, run.id),
-            self.tz,
-            not_run_after=effect.not_run_after,
-            when=now if effect.kind in ("rerun", "late") else None,  # those runs have not ended
-        )
-        alerts.record(self.conn, effect.kind, run.id, job.key, subject, body, now)
+        tries = store.tries(self.conn, effect.run_id)
+        try:
+            if run is None or job is None:
+                raise LookupError(f"no run {effect.run_id} of job {effect.job_key}")
+            subject, body = alerts.compose(
+                effect.kind,
+                job,
+                run,
+                tries,
+                self.tz,
+                not_run_after=effect.not_run_after,
+                when=now if effect.kind in ("rerun", "late") else None,  # those have not ended
+            )
+        except Exception:
+            self.log.exception(
+                "the %s alert for run %s is sent plainly", effect.kind, effect.run_id
+            )
+            name = job.name if job is not None else effect.job_key
+            subject, body = alerts.fallback(effect.kind, effect.job_key, name, now, self.tz)
+        alerts.record(self.conn, effect.kind, effect.run_id, effect.job_key, subject, body, now)
 
     # ------------------------------------------------------------ the self-check
 

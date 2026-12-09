@@ -2,6 +2,7 @@
 runners on the system clock, and a pretend clock with `fake_spawn`."""
 
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -13,7 +14,7 @@ from zoneinfo import ZoneInfoNotFoundError
 import pytest
 
 from cats_eye import alerts, db, jobsfile, proc, rules, scheduler, store
-from cats_eye.clock import FakeClock
+from cats_eye.clock import FakeClock, to_text
 from cats_eye.model import Check, JobsFile, Request, Run, RunState, State
 from tests.builders import LA, after, at, job, local
 from tests.conftest import FakeKeyring
@@ -36,6 +37,23 @@ def _alerts(home: Path) -> list[tuple[str, str]]:
     conn = db.connect(home)
     try:
         return [(row["kind"], row["subject"]) for row in conn.execute("SELECT * FROM alerts")]
+    finally:
+        conn.close()
+
+
+def alerts_in_full(home: Path) -> list[tuple[str, int | None, str, str]]:
+    conn = db.connect(home)
+    try:
+        rows = conn.execute("SELECT kind, run_id, subject, body FROM alerts ORDER BY id")
+        return [(row["kind"], row["run_id"], row["subject"], row["body"]) for row in rows]
+    finally:
+        conn.close()
+
+
+def setting(home: Path, key: str) -> str | None:
+    conn = db.connect(home)
+    try:
+        return store.get_setting(conn, key)
     finally:
         conn.close()
 
@@ -109,6 +127,16 @@ def scheduler_process(home: Path) -> Iterator[subprocess.Popen[bytes]]:
         started.wait()
 
 
+def tries_started(home: Path, job_key: str) -> int:
+    """How many tries the job's latest run has: a runner adds one as it starts."""
+    conn = db.connect(home)
+    try:
+        runs = store.recent_runs(conn, job_key, 1)
+        return len(store.tries(conn, runs[0].id)) if runs else 0
+    finally:
+        conn.close()
+
+
 def scheduler_beat(home: Path) -> store.Heartbeat | None:
     conn = db.connect(home)
     try:
@@ -138,7 +166,10 @@ def test_jobs_that_share_something_never_overlap(home, tmp_path):
         home,
         *(
             job(
-                k, command=script("mark_start_and_end.py", log, k, 1), start=at_now(), shares=("t",)
+                k,
+                command=script("mark_start_and_end.py", log, k, 0.3),
+                start=at_now(),
+                shares=("t",),
             )
             for k in "ab"
         ),
@@ -185,16 +216,20 @@ def test_a_check_that_hangs_counts_as_not_yet(home, tmp_path, monkeypatch):
     s = scheduler_with(
         home, job("a", command=script("exit_with.py", 0), start=at_now(), waits_for=check)
     )
+
+    def check_ended() -> bool:
+        return pidfile.exists() and not is_alive(int(pidfile.read_text()))
+
     longest = 0.0
-    end = time.monotonic() + 3
-    while time.monotonic() < end:
+    deadline = time.monotonic() + 5
+    while not check_ended():  # only a tick ends it, once it is older than the limit
+        assert time.monotonic() < deadline, "the check was still going after 5 seconds"
         began = time.monotonic()
         s.tick()
         longest = max(longest, time.monotonic() - began)
         time.sleep(0.1)
-    assert state_of(home, "a") == "waiting_check"
-    assert pidfile.exists()
-    wait_until(lambda: not is_alive(int(pidfile.read_text())), seconds=2)
+    s.tick()
+    assert state_of(home, "a") == "waiting_check"  # it counted as not yet
     assert longest < 1
 
 
@@ -248,7 +283,7 @@ def test_requests_are_carried_out_and_answered(home):
 
 
 def test_a_removed_job_that_is_running_still_gets_its_result(home):
-    s = scheduler_with(home, job("a", command=script("sleep_then_exit.py", 1, 0), start=at_now()))
+    s = scheduler_with(home, job("a", command=script("sleep_then_exit.py", 0.5, 0), start=at_now()))
     ticking(s, lambda: state_of(home, "a") == "running")
     ask(home, Request("load_jobs", None, {"file": {"jobs": {}}}), s.clock.now())
     ticking(s, lambda: state_of(home, "a") == "succeeded")
@@ -274,11 +309,14 @@ def test_an_alert_is_recorded_once_and_a_mail_error_does_not_stop_the_tick(
 def test_a_killed_scheduler_loses_nothing(home):  # spec 14, "Restarts"
     load(
         home,
-        job("a", command=script("sleep_then_exit.py", 3, 0), start=at_now()),
+        job("a", command=script("sleep_then_exit.py", 1, 0), start=at_now()),
         job("b", command=script("exit_with.py", 0), start=after("a")),
     )
     with scheduler_process(home) as first:
-        wait_until(lambda: state_of(home, "a") == "running")
+        # Running is saved just before the runner is started: wait for its try, so the kill
+        # cannot fall between the two.
+        wait_until(lambda: tries_started(home, "a") == 1)
+        assert state_of(home, "a") == "running"
         first.kill()
         first.wait()
     wait_until(lambda: state_of(home, "a") == "succeeded", seconds=10)  # the runner finished
@@ -515,14 +553,35 @@ def test_a_runner_that_could_not_start_is_handled_by_the_rules(home, fake_keyrin
     assert (b.state, b.reason) == ("skipped", "A failed")
 
 
-def test_one_effect_that_fails_does_not_stop_the_others(
+def test_one_effect_that_fails_does_not_stop_the_others(home, monkeypatch):
+    clk = FakeClock(local(8))
+    started: list[int] = []
+    s = scheduler_with(
+        home,
+        job("a", command="x", start=at("08:00"), waits_for=Check("anything")),
+        job("b", command="x", start=at("08:00")),
+        clock=clk,
+        spawn=recording_spawn(started),
+    )
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("the check broke")
+
+    monkeypatch.setattr(proc.Child, "start", broken)
+    s.tick()  # a's check is asked first and fails; b's runner is started all the same
+    assert state_of(home, "a") == "waiting_check" and started == [latest(home, "b").id]
+    log = log_of(home)
+    assert "the check broke" in log and "Traceback" in log
+
+
+def test_an_alert_that_cannot_be_worded_is_told_plainly_and_the_tick_goes_on(
     home, fake_keyring: FakeKeyring, monkeypatch
 ):
     clk = FakeClock(local(8))
     started: list[int] = []
     s = scheduler_with(
         home,
-        job("a", command="x", start=at("08:00")),
+        job("a", name="Dashboard refresh", command="x", start=at("08:00")),
         job("b", command="x", start=at("08:01")),
         clock=clk,
         spawn=recording_spawn(started),
@@ -534,29 +593,152 @@ def test_one_effect_that_fails_does_not_stop_the_others(
         raise RuntimeError("compose broke")
 
     monkeypatch.setattr(alerts, "compose", broken)
-    pass_time(s, clk, 5)  # 08:01: a's runner is called gone (its alert fails), then b starts
-    assert state_of(home, "a") == "interrupted" and alert_kinds(home) == []
-    assert started == [latest(home, "a").id, latest(home, "b").id]
+    pass_time(s, clk, 5)  # 08:01: a's runner is called gone (its alert cannot be worded), b starts
+    a = latest(home, "a")
+    assert a.state == "interrupted" and alerts_in_full(home) == [
+        (
+            "interrupted",
+            a.id,
+            "cats-eye: Dashboard refresh needs attention",
+            "Something happened to Dashboard refresh (interrupted) at Tue Dec 8, 8:01 AM, "
+            "but cats-eye could not describe it.\nRun: python -m cats_eye runs a\n",
+        )
+    ]
+    assert started == [a.id, latest(home, "b").id]
     log = log_of(home)
     assert "compose broke" in log and "Traceback" in log
 
 
-def test_a_tick_that_fails_is_logged_and_the_next_one_goes_on(home, monkeypatch):
+def test_an_alert_about_a_job_that_cannot_be_found_is_told_by_its_key(
+    home, fake_keyring: FakeKeyring, monkeypatch
+):
     clk = FakeClock(local(8))
     s = scheduler_with(home, job("a", command="x", start=at("08:00")), clock=clk, spawn=fake_spawn)
+    s.tick()
+    pass_time(s, clk, 55)
+    monkeypatch.setattr(store, "get_job", lambda conn, key: None)
+    pass_time(s, clk, 5)
+    assert alert_subjects(home) == ["cats-eye: a needs attention"]
+
+
+def test_an_alert_is_recorded_with_its_event_even_if_recording_fails_once(
+    home, fake_keyring: FakeKeyring, monkeypatch
+):
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, job("a", command="x", start=at("08:00")), clock=clk, spawn=fake_spawn)
+    real = alerts.record
+    calls: list[str] = []
+
+    def busy_once(*args, **kwargs):
+        calls.append(args[1])
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(alerts, "record", busy_once)
+    s.tick()
+    pass_time(s, clk, 150)  # called gone at 08:01; that tick cannot record, so it is undone
+    assert state_of(home, "a") == "interrupted"
+    assert alert_kinds(home) == ["scheduler_error", "interrupted"]
+    assert setting(home, "scheduler.problem") is None  # the ticks after it went cleanly
+
+
+def test_a_job_that_breaks_the_rules_cannot_stop_the_others_silently(
+    home, fake_keyring: FakeKeyring, monkeypatch
+):
+    clk = FakeClock(local(8))
+    s = scheduler_with(
+        home,
+        job("bad", command="x", start=at("09:00")),
+        job("good", command="x", start=at("08:00")),
+        clock=clk,
+        spawn=fake_spawn,
+    )
     real = rules.tick
 
-    def broken(*args, **kwargs):
-        raise RuntimeError("the rules broke")
+    def breaks_while_bad_is_on(state, now, tz):
+        if "bad" in state.jobs and state.jobs["bad"].on:
+            raise RuntimeError("a rules bug")
+        return real(state, now, tz)
 
-    monkeypatch.setattr(rules, "tick", broken)
+    monkeypatch.setattr(rules, "tick", breaks_while_bad_is_on)
     s.tick()
-    assert state_of(home, "a") is None and scheduler_beat(home) is not None
-    log = log_of(home)
-    assert "the rules broke" in log and "Traceback" in log
-    monkeypatch.setattr(rules, "tick", real)
+    pass_time(s, clk, 10)
+    assert state_of(home, "good") is None
+    assert setting(home, "scheduler.problem") == (
+        "the scheduler could not work out what to start (RuntimeError)"
+    )
+    assert alerts_in_full(home) == [
+        (
+            "scheduler_error",
+            None,
+            "cats-eye: the scheduler hit an error",
+            "The scheduler could not work out what to start at Tue Dec 8, 8:00 AM. "
+            "Jobs may not start until this is fixed.\nRun: python -m cats_eye doctor\n",
+        )
+    ]
+    asked = ask(home, Request("off", "bad"), clk.now())
+    pass_time(s, clk, 5)  # the request is still read, and once bad is off the rules work again
+    assert answer(home, asked) == ("done", None) and state_of(home, "good") == "running"
     pass_time(s, clk, 5)
-    assert state_of(home, "a") == "running"
+    assert setting(home, "scheduler.problem") is None
+    assert alert_kinds(home) == ["scheduler_error"]
+    log = log_of(home)
+    assert "a rules bug" in log and "Traceback" in log
+
+
+def test_a_tick_that_cannot_decide_is_made_visible_and_the_next_one_goes_on(
+    home, fake_keyring: FakeKeyring, monkeypatch
+):
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, job("a", command="x", start=at("08:00")), clock=clk, spawn=fake_spawn)
+    real = store.load_state
+
+    def broken(*args, **kwargs):
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    monkeypatch.setattr(store, "load_state", broken)
+    s.tick()
+    pass_time(s, clk, 5)
+    assert state_of(home, "a") is None and scheduler_beat(home) is not None
+    assert setting(home, "scheduler.problem") == (
+        "the scheduler could not work out what to start (DatabaseError)"
+    )
+    assert alert_kinds(home) == ["scheduler_error"]
+    log = log_of(home)
+    assert "malformed" in log and "Traceback" in log
+    monkeypatch.setattr(store, "load_state", real)
+    pass_time(s, clk, 5)
+    assert state_of(home, "a") == "running" and setting(home, "scheduler.problem") is None
+    assert alert_kinds(home) == ["scheduler_error"]
+
+
+def test_mail_that_fails_slowly_costs_one_try_every_five_minutes(home, monkeypatch):
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, clock=clk, spawn=fake_spawn)
+    conn = db.connect(home)
+    for n in range(10):
+        alerts.record(conn, "failed", None, f"old{n}", f"subject {n}", "body", clk.now())
+    tried: list[str] = []
+
+    def dropped(c, subject, body):
+        tried.append(subject)
+        clk.advance(seconds=30)  # a mail server whose packets are dropped: the 30 s timeout
+        raise TimeoutError("timed out")
+
+    real = alerts.send_pending
+    monkeypatch.setattr(
+        alerts, "send_pending", lambda c, now, **kw: real(c, now, send=dropped, **kw)
+    )
+    s.tick()
+    assert tried == ["subject 0"]
+    next_tries = {row[0] for row in conn.execute("SELECT next_try_at FROM alerts")}
+    assert next_tries == {to_text(local(8, 5, 30))}  # five minutes after the failure
+    pass_time(s, clk, 295)
+    assert tried == ["subject 0"]
+    pass_time(s, clk, 5)
+    assert tried == ["subject 0", "subject 0"]
+    conn.close()
 
 
 def test_a_request_that_breaks_the_rules_is_refused_and_the_others_go_on(home, monkeypatch):

@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from cats_eye import alerts, db
+from cats_eye.clock import FakeClock
 from cats_eye.model import Run, RunState, Try
 from tests.builders import LA, job, local
 from tests.conftest import FakeKeyring
@@ -183,19 +184,61 @@ def test_a_sent_alert_is_never_sent_again(home: Path):
     assert sent == ["s"]
 
 
-def test_alerts_go_oldest_first_and_one_failure_stops_nothing(home: Path):
+def next_tries(conn) -> list[str | None]:
+    return [
+        row["next_try_at"] for row in conn.execute("SELECT next_try_at FROM alerts ORDER BY id")
+    ]
+
+
+def test_alerts_go_oldest_first_and_the_first_failure_ends_the_pass(home: Path):
     conn = db.connect(home)
     for run_id, subject in [(1, "first"), (2, "second"), (3, "third")]:
         alerts.record(conn, "failed", run_id, "refresh", subject, "b", local(10, run_id))
-    sent: list[str] = []
+    tried: list[str] = []
 
     def send(c: object, subject: str, body: str) -> None:
+        tried.append(subject)
         if subject == "second":
             raise RuntimeError("rejected")
-        sent.append(subject)
 
-    assert alerts.send_pending(conn, local(11), send=send) == 2
-    assert sent == ["first", "third"] and alerts.waiting(conn) == (1, "rejected")
+    assert alerts.send_pending(conn, local(11), send=send) == 1
+    assert tried == ["first", "second"] and alerts.waiting(conn) == (2, "rejected")
+    assert next_tries(conn) == [None, "2026-12-08T19:05:00Z", "2026-12-08T19:05:00Z"]  # 11:05 AM
+
+
+def test_a_slow_failure_puts_every_waiting_alert_off_from_the_moment_it_failed(home: Path):
+    conn = db.connect(home)
+    for n in range(10):
+        alerts.record(conn, "failed", None, f"old{n}", f"subject {n}", "b", local(10))
+    clk = FakeClock(local(10))
+    tried: list[str] = []
+
+    def dropped(c: object, subject: str, body: str) -> None:
+        tried.append(subject)
+        clk.advance(seconds=30)  # a mail server whose packets are dropped: the timeout
+        raise TimeoutError("timed out")
+
+    assert alerts.send_pending(conn, local(10), send=dropped, clock=clk) == 0
+    assert tried == ["subject 0"]
+    assert set(next_tries(conn)) == {"2026-12-08T18:05:30Z"}  # 10:00:30 AM, plus 5 minutes
+    row = conn.execute("SELECT SUM(attempts) FROM alerts").fetchone()
+    assert row[0] == 1
+
+
+def test_what_the_fallback_and_scheduler_error_alerts_say():
+    subject, body = alerts.fallback("late", "refresh", "Dashboard\nrefresh", local(10, 2), LA)
+    assert subject == "cats-eye: Dashboard refresh needs attention"
+    assert body == (
+        "Something happened to Dashboard refresh (late) at Tue Dec 8, 10:02 AM, "
+        "but cats-eye could not describe it.\n"
+        "Run: python -m cats_eye runs refresh\n"
+    )
+    assert alerts.scheduler_error(local(10, 2), LA) == (
+        "cats-eye: the scheduler hit an error",
+        "The scheduler could not work out what to start at Tue Dec 8, 10:02 AM. "
+        "Jobs may not start until this is fixed.\n"
+        "Run: python -m cats_eye doctor\n",
+    )
 
 
 def test_the_last_error_is_always_a_line_of_text(home: Path):
