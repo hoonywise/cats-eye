@@ -132,11 +132,45 @@ def test_a_scheduler_that_holds_the_lock_but_does_not_beat_is_not_started_twice(
     held = proc.Lock.acquire(paths.lock_file(home))
     assert held is not None
     spawn = started(home, clk)
-    keeper.run(home, clk, spawn=spawn)
+    keeper.run(home, clk, spawn=spawn, sleep=no_sleep)
     assert spawn.calls == []
     problem = store.get_setting(db.connect(home), "keeper.problem")
     assert problem == "the scheduler is running but not responding"
     held.release()
+
+
+def test_a_lock_a_command_holds_for_a_moment_does_not_stop_the_start(home: Path):
+    clk = FakeClock(NOW)
+    held = proc.Lock.acquire(paths.lock_file(home))
+    assert held is not None
+    sleeps: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        if len(sleeps) == 3:
+            held.release()  # the command applied its request and let go
+
+    spawn = started(home, clk)
+    keeper.run(home, clk, spawn=spawn, sleep=sleep)
+    assert len(spawn.calls) == 1
+    assert store.get_setting(db.connect(home), "keeper.problem") is None
+    assert len(sleeps) == 3 and all(0 < s <= 0.5 for s in sleeps)
+
+
+def test_a_lock_held_throughout_is_a_scheduler_that_does_not_respond(home: Path):
+    clk = FakeClock(NOW)
+    held = proc.Lock.acquire(paths.lock_file(home))
+    assert held is not None
+    sleeps: list[float] = []
+    spawn = started(home, clk)
+    try:
+        keeper.run(home, clk, spawn=spawn, sleep=sleeps.append, send=lambda *a: None)
+    finally:
+        held.release()
+    assert spawn.calls == []
+    problem = store.get_setting(db.connect(home), "keeper.problem")
+    assert problem == "the scheduler is running but not responding"
+    assert sum(sleeps) == pytest.approx(5) and max(sleeps) <= 0.5
 
 
 def test_a_failure_to_start_is_a_problem_not_an_error(home: Path):

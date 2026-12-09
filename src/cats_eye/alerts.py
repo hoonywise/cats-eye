@@ -97,18 +97,29 @@ def compose_downtime(
     tz: tzinfo,
 ) -> tuple[str, str]:
     """The subject and body of the one alert after the scheduler was not running: how long, then
-    what was missed and what started late, each by due time. A list that is empty has no line. A
-    run due on another day than the one the scheduler came back on shows its day."""
+    what was missed and what started late. A list that is empty has no line. Each job is named
+    once, in order of its earliest due time: `<name> (due <time>)` for one run, `<name> (<N>
+    runs, last due <time>)` for several. A time on another day than the one the scheduler came
+    back on shows its day."""
     back_day = back_at.astimezone(tz).date()
 
-    def due(run: Run) -> str:
-        same_day = run.due_at.astimezone(tz).date() == back_day
-        return show_time(run.due_at, tz) if same_day else show(run.due_at, tz)
+    def due(moment: datetime) -> str:
+        same_day = moment.astimezone(tz).date() == back_day
+        return show_time(moment, tz) if same_day else show(moment, tz)
 
     def listed(pairs: Sequence[tuple[Job, Run]]) -> str:
-        ordered = sorted(pairs, key=lambda pair: (pair[1].due_at, pair[0].name))
-        # Each name on one line, so a name cannot add mail headers.
-        return ", ".join(f"{' '.join(job.name.split())} (due {due(run)})" for job, run in ordered)
+        by_job: dict[str, tuple[Job, list[datetime]]] = {}
+        for job, run in pairs:
+            by_job.setdefault(job.key, (job, []))[1].append(run.due_at)
+        ordered = sorted(by_job.values(), key=lambda entry: (min(entry[1]), entry[0].name))
+        parts = []
+        for job, dues in ordered:
+            name = " ".join(job.name.split())  # one line, so a name cannot add mail headers
+            if len(dues) == 1:
+                parts.append(f"{name} (due {due(dues[0])})")
+            else:
+                parts.append(f"{name} ({len(dues)} runs, last due {due(max(dues))})")
+        return ", ".join(parts)
 
     lines = [f"cats-eye was not running from {show(down_from, tz)} to {show(back_at, tz)}."]
     if missed:

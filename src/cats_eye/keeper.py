@@ -11,7 +11,7 @@ from pathlib import Path
 
 from cats_eye import db, logs, mail, paths, proc, secrets, store
 from cats_eye.clock import Clock, local_zone, show, to_text
-from cats_eye.scheduler import STALE_AFTER_S
+from cats_eye.scheduler import LOCK_TRY_EVERY_S, LOCK_WAIT_S, STALE_AFTER_S
 
 START_WAIT_S = 30
 STAY_EVERY_S = 60
@@ -75,7 +75,9 @@ def _pass(
     if scheduler is not None and (clock.now() - scheduler.beat_at).total_seconds() < STALE_AFTER_S:
         log.info("the scheduler is running")
         return None, False
-    lock = proc.Lock.acquire(paths.lock_file(home))
+    # A command holds the lock for a moment when it carries out a request with no scheduler
+    # running: that is not a scheduler that has stopped responding.
+    lock = proc.Lock.acquire_within(paths.lock_file(home), LOCK_WAIT_S, LOCK_TRY_EVERY_S, sleep)
     if lock is None:
         log.warning("the scheduler holds its lock but does not beat; not starting another")
         return NOT_RESPONDING, False

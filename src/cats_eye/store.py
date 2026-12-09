@@ -53,6 +53,12 @@ def beat(conn: sqlite3.Connection, part: str, pid: int, now: datetime) -> None:
         )
 
 
+def clear_heartbeat(conn: sqlite3.Connection, part: str) -> None:
+    """Forget a part's heartbeat, so a part that stopped on purpose no longer looks alive."""
+    with db.transaction(conn):
+        conn.execute("DELETE FROM heartbeats WHERE part = ?", (part,))
+
+
 def heartbeat(conn: sqlite3.Connection, part: str) -> Heartbeat | None:
     row = conn.execute("SELECT * FROM heartbeats WHERE part = ?", (part,)).fetchone()
     if row is None:

@@ -44,7 +44,8 @@ LATE_AFTER_S = 60  # a run made this long after its due time started late
 KEEPALIVE_QUIET_S = 1200  # the keep-alive is told about after this long without a heartbeat
 KEEPALIVE_PROBLEM = "keepalive.problem"  # set while the keep-alive has stopped checking in
 CLEANED_DAY = "cleanup.day"  # the local day of the last clean-up
-LOCK_WAIT_S = 5  # how long a starting scheduler waits for a command to let go of the lock
+STOPPED_AT = "scheduler.stopped_at"  # when a scheduler last stopped for a shutdown request
+LOCK_WAIT_S = 5  # how long a starting scheduler, or the keeper, waits for a command's lock
 LOCK_TRY_EVERY_S = 0.2
 # A clock further than this from the last tick means the PC slept or the clock was set: runners
 # get time to check in again before any is judged gone.
@@ -144,10 +145,15 @@ class Scheduler:
         self._last_selfcheck: datetime | None = None
         self._checks: dict[int, _CheckGoing] = {}  # by run id
         self._problem_logged_at: datetime | None = None  # while the scheduler cannot decide
-        # The last heartbeat of the scheduler before this one, read before this one writes its
-        # own: None the first time cats-eye ever runs. Looked at once, by the first tick whose
+        # When the scheduler before this one was last alive, read before this one beats: its
+        # last heartbeat or, when it stopped for a restart and removed it, the moment it stopped;
+        # None the first time cats-eye ever runs. Looked at once, by the first tick whose
         # decisions are saved (`_record_downtime`).
-        self._previous_beat = store.heartbeat(self.conn, "scheduler")
+        beat = store.heartbeat(self.conn, "scheduler")
+        stopped = store.get_setting(self.conn, STOPPED_AT)
+        alive = [beat.beat_at] if beat is not None else []
+        alive += [from_text(stopped)] if stopped is not None else []
+        self._last_alive = max(alive, default=None)
         self._downtime_looked = False
         self._cleaned_day: str | None = None  # the local day this process last cleaned up for
         self.shutdown_asked = False  # a tick accepted a shutdown request: the loop ends
@@ -238,8 +244,8 @@ class Scheduler:
         running for DOWN_AFTER_S or more, or when that tick made runs that were missed or that
         start LATE_AFTER_S or more after their due time. Nothing the first time cats-eye ever
         runs. A run skipped as it was made did not start, so it is in neither list."""
-        previous = self._previous_beat
-        if previous is None:
+        last_alive = self._last_alive
+        if last_alive is None:
             return
         made = [replace(run, id=ids[run.id]) for run in after.runs if run.id in ids]
         missed = [run for run in made if run.state is RunState.MISSED]
@@ -248,7 +254,7 @@ class Scheduler:
             for run in made
             if run.state in ACTIVE and now - run.due_at >= timedelta(seconds=LATE_AFTER_S)
         ]
-        if now - previous.beat_at < timedelta(seconds=DOWN_AFTER_S) and not missed and not late:
+        if now - last_alive < timedelta(seconds=DOWN_AFTER_S) and not missed and not late:
             return
 
         def with_job(runs: list[Run]) -> list[tuple[Job, Run]]:
@@ -265,7 +271,7 @@ class Scheduler:
 
         try:
             subject, body = alerts.compose_downtime(
-                previous.beat_at, now, with_job(missed), with_job(late), self.tz
+                last_alive, now, with_job(missed), with_job(late), self.tz
             )
         except Exception:
             self.log.exception("the downtime alert is sent plainly")
@@ -499,10 +505,19 @@ class Scheduler:
         return "ok"
 
     def close(self) -> None:
-        """End every check still going, and close the database."""
+        """End every check still going, and close the database.
+
+        A scheduler that stops for a shutdown request removes its heartbeat, so the keep-alive's
+        next pass sees no scheduler and starts one; it keeps the moment it stopped in
+        `scheduler.stopped_at`, so the next one can still tell how long it was down. One ended
+        by a signal keeps its heartbeat."""
         for going in self._checks.values():
             going.child.kill_tree()
         self._checks.clear()
+        if self.shutdown_asked:
+            with self._step("remove the heartbeat"), db.transaction(self.conn):
+                store.clear_heartbeat(self.conn, "scheduler")
+                store.set_setting(self.conn, STOPPED_AT, to_text(self.clock.now()))
         self.conn.close()
 
 
@@ -524,12 +539,7 @@ def run(
     except Exception:  # tzlocal raises several kinds of error
         print(NO_ZONE)
         return 4
-    lock = proc.Lock.acquire(paths.lock_file(home))
-    for _ in range(round(LOCK_WAIT_S / LOCK_TRY_EVERY_S)):
-        if lock is not None:
-            break
-        sleep(LOCK_TRY_EVERY_S)
-        lock = proc.Lock.acquire(paths.lock_file(home))
+    lock = proc.Lock.acquire_within(paths.lock_file(home), LOCK_WAIT_S, LOCK_TRY_EVERY_S, sleep)
     if lock is None:
         print("The scheduler is already running.")
         return 3

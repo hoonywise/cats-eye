@@ -3,6 +3,7 @@ keeper's own email, the daily clean-up of old runs and old output, and `restart`
 
 import logging
 import os
+import signal
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import replace
@@ -25,9 +26,9 @@ from cats_eye import (
     store,
     today,
 )
-from cats_eye.clock import FakeClock, to_text
+from cats_eye.clock import FakeClock, SystemClock, to_text
 from cats_eye.model import Request, Run, RunState, State
-from tests.builders import LA, WED, at, job, local
+from tests.builders import LA, WED, at, every, job, local
 from tests.cli_helpers import a_scheduler, run_cli
 from tests.conftest import FakeKeyring
 from tests.helpers import fake_spawn, load, scheduler_again, scheduler_with
@@ -234,6 +235,32 @@ def test_the_lists_go_by_due_time_and_a_skipped_run_is_in_neither(home):
         "cats-eye was not running from Tue Dec 8, 5:00 AM to Tue Dec 8, 9:10 AM.\n"
         "Missed: Warehouse build (due 5:30 AM), Vendor download (due 6:00 AM)\n"
         "Started late: Weekly publish (due 8:30 AM), Dashboard refresh (due 8:45 AM)\n"
+    )
+
+
+def test_a_job_with_several_runs_is_listed_once_with_its_count(home):
+    clk = FakeClock(local(5))
+    s = scheduler_with(
+        home,
+        job(
+            "vendor",
+            name="Vendor download",
+            command="x",
+            start=every("15m", start="05:15"),
+            if_missed_s=300,
+        ),
+        job("build", name="Warehouse build", command="x", start=at("05:30"), if_missed_s=3600),
+        clock=clk,
+        spawn=fake_spawn,
+    )
+    s.tick()
+    s.close()
+    clk.set(local(8, 10))  # every 15 minutes from 5:15 to 8:00: 12 runs, all missed
+    scheduler_again(home, clock=clk, spawn=fake_spawn).tick()
+    ((_, body),) = alert_texts(home, "was_down")
+    assert body == (
+        "cats-eye was not running from Tue Dec 8, 5:00 AM to Tue Dec 8, 8:10 AM.\n"
+        "Missed: Vendor download (12 runs, last due 8:00 AM), Warehouse build (due 5:30 AM)\n"
     )
 
 
@@ -700,6 +727,57 @@ def test_restart_stops_the_scheduler_and_says_what_happens_next(home):
     assert (code, out) == (0, RESTARTING)
 
 
+def test_after_restart_there_is_no_heartbeat_so_the_keeper_starts_the_scheduler_at_once(home):
+    with a_scheduler(home) as running:
+        assert run_cli(home, "restart") == (0, RESTARTING)
+        assert running.wait(timeout=10) == 0
+    conn = db.connect(home)
+    assert store.heartbeat(conn, "scheduler") is None
+    conn.close()
+    clk = FakeClock(SystemClock().now())
+    spawn = started(home, clk)
+    keeper.run(home, clk, spawn=spawn, sleep=advance(clk), send=lambda *a: None)
+    assert len(spawn.calls) == 1
+    conn = db.connect(home)
+    assert store.get_setting(conn, "keeper.problem") is None
+    conn.close()
+
+
+def test_a_scheduler_ended_by_a_signal_keeps_its_heartbeat(home):
+    def sleep(seconds: float) -> None:
+        signal.raise_signal(signal.SIGTERM)
+
+    assert scheduler.run(home, FakeClock(local(8)), sleep=sleep) == 0
+    conn = db.connect(home)
+    assert store.heartbeat(conn, "scheduler") is not None
+    conn.close()
+
+
+def test_after_a_restart_the_downtime_email_still_comes(home):
+    clk = FakeClock(local(5))
+    s = scheduler_with(
+        home,
+        job("build", name="Warehouse build", command="x", start=at("05:30"), if_missed_s=600),
+        clock=clk,
+        spawn=fake_spawn,
+    )
+    conn = db.connect(home)
+    store.add_request(conn, Request("shutdown"), clk.now())
+    s.tick()
+    s.close()
+    assert store.heartbeat(conn, "scheduler") is None
+    conn.close()
+    clk.set(local(7))  # the keep-alive did not bring it back for two hours
+    scheduler_again(home, clock=clk, spawn=fake_spawn).tick()
+    assert alert_texts(home, "was_down") == [
+        (
+            "cats-eye was not running for 2h",
+            "cats-eye was not running from Tue Dec 8, 5:00 AM to Tue Dec 8, 7:00 AM.\n"
+            "Missed: Warehouse build (due 5:30 AM)\n",
+        )
+    ]
+
+
 def test_the_scheduler_ends_after_the_tick_that_accepts_a_shutdown(home):
     clk = FakeClock(local(8))
     conn = db.connect(home)
@@ -708,7 +786,8 @@ def test_the_scheduler_ends_after_the_tick_that_accepts_a_shutdown(home):
     assert scheduler.run(home, clk, sleep=sleeps.append, max_ticks=10) == 0
     assert sleeps == []  # one tick, then it ended
     assert store.request_result(conn, asked) == ("done", None)
-    assert store.heartbeat(conn, "scheduler") is not None
+    assert store.heartbeat(conn, "scheduler") is None  # removed as it stopped for the restart
+    assert store.get_setting(conn, "scheduler.stopped_at") == to_text(local(8))
     conn.close()
     again = proc.Lock.acquire(paths.lock_file(home))
     assert again is not None
