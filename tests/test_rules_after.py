@@ -801,6 +801,69 @@ def test_turning_a_job_off_skips_a_run_waiting_for_its_check_or_to_try_again():
     assert w.states() == {"a": "skipped", "b": "skipped"} and alerts(w) == []
 
 
+def _a_ended_at_8_30_while_cats_eye_was_down(ending: str, *, b_on_at: tuple[int, int] | None):
+    """A's 8:00 run ended at 8:30 (its runner recorded it) while cats-eye was down. B starts
+    after A; it was off, and turned on at `b_on_at` if given, while A's run was still going.
+    cats-eye is back at 10:00 and has not ticked yet."""
+    w = World(job("a", start=at("08:00")), job("b", start=after("a"), on=False), start=local(7))
+    w.to(local(8))
+    if b_on_at is not None:
+        w.now = local(*b_on_at)
+        assert w.request("on", "b") is None
+    how = {"exit_code": 0, **ENDINGS[ending]}
+    w._put(rules.finish_try(w.run("a"), w.state.jobs["a"], local(8, 30), **how))
+    w.now = local(10)
+    w.state = replace(w.state, awake_since=local(10))
+    return w
+
+
+@pytest.mark.parametrize("ending", ["succeeded", "failed"])
+@pytest.mark.parametrize("turned_on_by", ["on", "reload"])
+def test_a_job_turned_on_after_the_run_before_it_ended_gets_no_run_for_it(ending, turned_on_by):
+    w = _a_ended_at_8_30_while_cats_eye_was_down(ending, b_on_at=None)
+    if turned_on_by == "on":  # the request is read just before the tick at 10:00
+        assert w.request("on", "b") is None
+    else:
+        jobs = (job("a", start=at("08:00")), job("b", start=after("a")))
+        assert w.load(*jobs, says_on=("b",)) is None
+    assert w.state.jobs["b"].on and w.run("a").followers_done
+    assert w.runs("b") == []  # as for a job that is off: no start, and no skipped run either
+    if ending == "failed":
+        assert alerts(w) == [Alert("failed", w.run("a").id, "a", not_run_after=0)]
+    w.to(local(8, day=WED))  # spec 6.2: it first runs at its next due time
+    w.finish("a")
+    assert [(r.due_at, r.state) for r in w.runs("b")] == [(local(8, day=WED), "running")]
+
+
+@pytest.mark.parametrize("ending, state", [("succeeded", "running"), ("failed", "skipped")])
+def test_a_job_turned_on_before_the_run_before_it_ended_follows_it(ending, state):
+    w = _a_ended_at_8_30_while_cats_eye_was_down(ending, b_on_at=(8, 10))
+    w.down_until(local(10))
+    assert [(r.due_at, r.state) for r in w.runs("b")] == [(local(8, 30), state)]
+    if ending == "failed":
+        assert alerts(w) == [Alert("failed", w.run("a").id, "a", not_run_after=1)]
+
+
+def test_further_down_the_chain_a_job_counts_from_when_the_run_before_it_was_skipped():
+    w = World(
+        job("a", start=at("08:00")),
+        job("b", start=after("a")),
+        job("c", start=after("b"), on=False),
+        start=local(7),
+    )
+    w.to(local(8))
+    w._put(rules.finish_try(w.run("a"), w.state.jobs["a"], local(8, 30), exit_code=1))
+    # cats-eye is down; at 9:00 the command line turns c on itself
+    w.state, refused = rules.request(w.state, Request("on", "c"), local(9), LA, live=False)
+    assert refused is None
+    w.down_until(local(10))  # b is skipped at 10:00, when c was on
+    assert [(r.job_key, r.state, r.reason) for r in (w.run("b"), w.run("c"))] == [
+        ("b", "skipped", "A failed"),
+        ("c", "skipped", "B was skipped"),
+    ]
+    assert alerts(w) == [Alert("failed", w.run("a").id, "a", not_run_after=2)]
+
+
 def test_turning_a_job_off_leaves_the_jobs_after_it_alone():  # spec 6.9: they wait for it
     w = World(
         job("a", start=at("08:00"), shares=("t",)),

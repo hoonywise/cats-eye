@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from cats_eye import db, store
+from cats_eye import db, paths, store
 from cats_eye.clock import from_text, to_text
 from cats_eye.model import Change, Request, Run, RunState, State
 from tests.builders import WED, after, at, job, local
@@ -219,6 +219,18 @@ def test_a_run_keeps_every_field_and_the_things_it_holds(home):
     )
     assert store.get_run(conn, save_one(conn, full)) == replace(full, id=1)
     assert store.get_run(conn, 99) is None
+
+
+def test_a_database_part_1_made_takes_a_run_that_holds_things(home):
+    """Part 1 made its database at schema version 1, with no `holds`: opening it upgrades it."""
+    part_1 = sqlite3.connect(paths.db_file(home))
+    part_1.executescript(db._SCHEMA_V1)
+    part_1.execute("PRAGMA user_version = 1")
+    assert "holds" not in [row[1] for row in part_1.execute("PRAGMA table_info(runs)")]
+    part_1.close()
+    conn = db.connect(home)
+    running = a_run(state=RunState.RUNNING, tries_used=1, holds=("t",))
+    assert store.get_run(conn, save_one(conn, running)) == replace(running, id=1)
 
 
 def test_the_columns_win_over_the_spec_for_on_and_on_since(home):

@@ -328,6 +328,64 @@ def test_tries_counts_the_tries_after_the_first():
     assert w.effects.count(StartTry(r.id)) == 3
 
 
+def _interrupted_and_started_again(tries: int) -> World:
+    """The 8:00 run's first try is interrupted, and the run is started again at 8:01."""
+    w = World(
+        job("a", start=at("08:00"), tries=tries, retry_wait_s=300, if_interrupted="run_again"),
+        start=local(7),
+    )
+    w.to(local(8))
+    w.runner_dies("a")
+    w.to(local(8, 1))
+    assert (w.run("a").state, w.run("a").tries_used) == ("running", 2)
+    return w
+
+
+def test_an_interrupted_try_does_not_use_up_a_retry():
+    w = _interrupted_and_started_again(tries=1)
+    w.finish("a", exit_code=1)  # the first failure: its one retry is still there
+    assert (w.run("a").state, w.run("a").retry_at) == ("retrying", local(8, 6))
+    w.to(local(8, 6))
+    assert (w.run("a").state, w.run("a").tries_used) == ("running", 3)
+    w.finish("a", exit_code=1)
+    r = w.run("a")
+    assert (r.state, r.tries_used, r.ended_at) == ("failed", 3, local(8, 6))
+    assert alerts(w) == [Alert("rerun", r.id, "a"), Alert("failed", r.id, "a")]
+
+
+def test_with_no_retries_a_run_started_again_after_an_interruption_fails_at_once():
+    w = _interrupted_and_started_again(tries=0)
+    w.finish("a", exit_code=1)
+    r = w.run("a")
+    assert (r.state, r.tries_used, r.retry_at) == ("failed", 2, None)
+
+
+@pytest.mark.parametrize(
+    "tries, tries_used, rerun_after_interrupt, state",
+    [
+        (1, 1, False, "retrying"),  # no interruption: tries used are failures
+        (1, 2, False, "failed"),
+        (0, 1, False, "failed"),
+        (1, 2, True, "retrying"),  # one of the tries used was interrupted, not failed
+        (1, 3, True, "failed"),  # a retry interrupted and started again counts once
+        (0, 2, True, "failed"),
+    ],
+)
+def test_only_failed_tries_use_up_the_retries(tries, tries_used, rerun_after_interrupt, state):
+    running = Run(
+        1,
+        "a",
+        "schedule",
+        local(8),
+        RunState.RUNNING,
+        local(8),
+        tries_used=tries_used,
+        rerun_after_interrupt=rerun_after_interrupt,
+    )
+    done = rules.finish_try(running, job("a", tries=tries, retry_wait_s=300), local(9), exit_code=1)
+    assert done.state == state
+
+
 def test_a_retry_whose_wait_is_over_still_waits_its_turn():
     w = World(
         job("a", start=at("08:45"), shares=("token",), tries=1, retry_wait_s=300),
