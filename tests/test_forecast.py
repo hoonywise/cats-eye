@@ -1,0 +1,352 @@
+from collections.abc import Mapping
+from dataclasses import replace
+from datetime import datetime, timedelta
+
+import pytest
+
+from cats_eye import forecast, rules
+from cats_eye.model import ACTIVE, Check, Every, Job, Run, RunState
+from tests.builders import LA, World, after, at, every, job, local
+
+# ---------------------------------------------------------------- usual length
+
+
+@pytest.mark.parametrize(
+    "lengths, estimate, usual",
+    [
+        ([100, 300, 200], None, 200),  # the middle value
+        ([100, 200, 300, 400], None, 250),
+        ([60] * 10 + [9000], None, 60),  # only the newest 10 count; the list is newest first
+        ([], 2400, 2400),  # the owner's estimate until there is history
+        ([120], 2400, 120),
+        ([], None, None),
+        ([100, 201], None, 150),  # the mean of the two middle values, in whole seconds
+    ],
+)
+def test_usual_length(lengths, estimate, usual):
+    assert forecast.usual_length(lengths, estimate) == usual
+
+
+# ---------------------------------------------------------------- the plan, from the brief
+
+MIN = 60
+JOBS = (
+    job("build", start=at("05:30")),
+    job("refresh", start=at("08:45"), shares=("bi-token",)),
+    job("publish", start=at("09:00"), shares=("bi-token",)),
+    job("download", start=every("6h", until_success=True), not_yet=frozenset({75})),
+    job("load", start=after("download")),
+    job("report", start=after("publish")),
+)
+USUAL = {
+    "build": 42 * MIN,
+    "refresh": 77 * MIN,
+    "publish": 2 * MIN,
+    "download": 1 * MIN,
+    "load": 5 * MIN,
+    "report": None,
+}
+
+
+def morning() -> World:
+    """9:30: build is done, refresh is running, publish waits its turn."""
+    w = World(*JOBS, start=local(5))
+    w.to(local(6, 1))
+    w.finish("download", exit_code=75)  # looked at 6:00 for a minute: not yet
+    w.to(local(6, 12))
+    w.finish("build")  # 5:30 to 6:12
+    w.to(local(9, 30))
+    return w
+
+
+def test_the_plan_for_the_rest_of_the_day():
+    w = morning()
+    plan = {
+        (i.job_key, i.start): i
+        for i in forecast.plan(w.state, local(9, 30), local(23, 59), LA, USUAL)
+    }
+    refresh, publish = plan["refresh", local(8, 45)], plan["publish", local(10, 2)]
+    assert (refresh.state, refresh.end, refresh.note) == ("running", local(10, 2), "")
+    assert (publish.state, publish.end, publish.note) == ("planned", local(10, 4), "waits its turn")
+    assert [(i.state, i.end) for k, i in plan.items() if k[0] == "download"] == [
+        ("planned", local(12, 1)),
+        ("planned", local(18, 1)),
+    ]
+    assert plan["load", None].note == "after Download"  # a watcher is assumed to say "not yet"
+    assert (plan["report", local(10, 4)].end, plan["report", local(10, 4)].note) == (
+        None,
+        "no estimate yet",
+    )
+
+
+def test_running_longer_than_usual():
+    w = morning()
+    (refresh,) = [
+        i
+        for i in forecast.plan(w.state, local(10, 30), local(23, 59), LA, USUAL)
+        if i.job_key == "refresh"
+    ]
+    assert (refresh.end, refresh.note) == (local(10, 31), "running longer than usual")
+
+
+def test_a_job_with_no_estimate_hides_the_times_of_what_waits_on_it():
+    w = World(
+        job("a", start=at("08:00"), shares=("t",)),
+        job("b", start=at("08:05"), shares=("t",)),
+        job("c", start=after("a")),
+        start=local(7),
+    )
+    plan = {
+        i.job_key: i
+        for i in forecast.plan(w.state, local(7), local(23, 59), LA, {"a": None, "b": 60, "c": 60})
+    }
+    assert (plan["a"].start, plan["a"].end, plan["a"].note) == (local(8), None, "no estimate yet")
+    assert (plan["b"].start, plan["b"].note) == (None, "waits its turn") and (
+        plan["c"].start,
+        plan["c"].note,
+    ) == (None, "after A")
+
+
+def test_a_job_waiting_on_a_check_is_planned_at_its_due_time():
+    w = World(job("a", start=at("08:45"), waits_for=Check("ready")), start=local(7))
+    (item,) = forecast.plan(w.state, local(7), local(23, 59), LA, {"a": 600})
+    assert (item.start, item.end, item.state) == (local(8, 45), local(8, 55), "planned")
+
+
+def test_the_plan_does_not_change_the_state_it_is_given():
+    w = morning()
+    before = w.state
+    forecast.plan(w.state, local(9, 30), local(23, 59), LA, USUAL)
+    assert w.state == before
+
+
+def test_the_day_goes_the_way_the_plan_said():
+    # the anti-goal: a plan the scheduler would not follow
+    usual = {**USUAL, "report": 3 * MIN}
+    w = World(*JOBS, start=local(5))
+    planned = [
+        (i.job_key, i.start, i.end)
+        for i in forecast.plan(w.state, local(5), local(23, 59), LA, usual)
+        if i.start
+    ]
+    # end each run after exactly its usual length; watchers say "not yet"
+    happened = live_the_day(w, usual, until=local(23, 59))
+    assert planned == happened
+
+
+# ---------------------------------------------------------------- the plan, more cases
+
+
+def test_the_day_goes_the_way_the_plan_said_with_a_chain_a_shared_thing_and_a_move():
+    jobs = (
+        job("extract", start=at("07:00")),
+        job("transform", start=after("extract"), shares=("db",)),
+        job("backup", start=at("07:40", "13:00"), shares=("db",)),
+        job("mail", start=at("09:00")),
+    )
+    usual = {"extract": 30 * MIN, "transform": 20 * MIN, "backup": 15 * MIN, "mail": 5 * MIN}
+    w = World(*jobs, start=local(6))
+    assert w.request("move", "mail", to="10:15") is None
+    items = forecast.plan(w.state, local(6), local(23, 59), LA, usual)
+    assert [(i.job_key, i.start, i.end, i.note) for i in items] == [
+        ("extract", local(7), local(7, 30), ""),
+        ("transform", local(7, 30), local(7, 50), ""),  # after extract
+        ("backup", local(7, 50), local(8, 5), "waits its turn"),  # due 7:40; transform has db
+        ("mail", local(10, 15), local(10, 20), ""),  # moved from 9:00
+        ("backup", local(13), local(13, 15), ""),
+    ]
+    planned = [(i.job_key, i.start, i.end) for i in items if i.start]
+    assert planned == live_the_day(w, usual, until=local(23, 59))
+
+
+def test_a_run_that_ends_at_a_due_time_ends_before_that_moments_tick():
+    jobs = (
+        job("extract", start=at("07:00")),
+        job("copy", start=after("extract"), shares=("db",)),
+        job("export", start=at("07:30"), shares=("db",)),
+    )
+    usual = {"extract": 30 * MIN, "copy": 10 * MIN, "export": 10 * MIN}
+    w = World(*jobs, start=local(6))
+    items = forecast.plan(w.state, local(6), local(23, 59), LA, usual)
+    # Both are due at 7:30, so Copy goes first by name. Had the 7:30 tick come before extract
+    # ended, Export would have started alone at 7:30.
+    assert [(i.job_key, i.start, i.note) for i in items] == [
+        ("extract", local(7), ""),
+        ("copy", local(7, 30), ""),
+        ("export", local(7, 40), "waits its turn"),
+    ]
+    planned = [(i.job_key, i.start, i.end) for i in items]
+    assert planned == live_the_day(w, usual, until=local(23, 59))
+
+
+def test_the_plan_for_a_state_with_nothing_in_it_is_empty():
+    assert forecast.plan(World(start=local(7)).state, local(7), local(23, 59), LA, {}) == []
+
+
+def test_a_job_that_is_off_has_no_item():
+    w = World(
+        job("a", start=at("10:00"), on=False),
+        job("b", start=after("a"), on=False),
+        job("c", start=at("11:00")),
+        start=local(7),
+    )
+    items = forecast.plan(w.state, local(7), local(23, 59), LA, {"a": 60, "b": 60, "c": 60})
+    assert [i.job_key for i in items] == ["c"]
+
+
+def test_a_move_and_a_skip_made_for_today_show_in_the_plan():
+    w = World(
+        job("build", start=at("08:45")), job("publish", start=at("09:00", "15:00")), start=local(7)
+    )
+    assert w.request("move", "build", to="10:30") is None
+    assert w.request("skip", "publish") is None  # the 9:00 run
+    items = forecast.plan(w.state, local(7), local(23, 59), LA, {"build": 60, "publish": 60})
+    assert [(i.job_key, i.state, i.start, i.end, i.note) for i in items] == [
+        ("build", "planned", local(10, 30), local(10, 31), ""),
+        ("publish", "planned", local(15), local(15, 1), ""),
+        ("publish", "skipped", None, None, ""),  # the 9:00 run never starts
+    ]
+
+
+def test_a_run_waiting_for_its_check_starts_when_the_check_is_next_asked():
+    w = World(job("a", start=at("08:45"), waits_for=Check("ready")), start=local(8))
+    w.to(local(8, 47))  # asked at 8:45; asked again at 8:50
+    assert w.run("a").state == "waiting_check"
+    (item,) = forecast.plan(w.state, local(8, 47), local(23, 59), LA, {"a": 600})
+    assert (item.state, item.start, item.end, item.note) == ("planned", local(8, 50), local(9), "")
+
+
+def test_a_run_trying_again_is_planned_to_try_again():
+    w = World(job("refresh", start=at("08:45"), tries=1, retry_wait_s=600), start=local(8))
+    w.to(local(8, 50))
+    w.finish("refresh", exit_code=1)  # the first try failed; it tries again at 9:00
+    assert w.run("refresh").state == "retrying"
+    (item,) = forecast.plan(w.state, local(8, 55), local(23, 59), LA, {"refresh": 600})
+    assert (item.state, item.start, item.end, item.note) == (
+        "retrying",
+        local(8, 45),  # when the run started
+        local(9, 10),  # its next try, 9:00, plus its usual length
+        "",
+    )
+
+
+def test_a_running_try_is_counted_from_its_own_start():
+    w = World(job("refresh", start=at("08:45"), tries=1, retry_wait_s=600), start=local(8))
+    w.to(local(8, 50))
+    w.finish("refresh", exit_code=1)
+    w.to(local(9, 5))  # the second try started at 9:00
+    run = w.run("refresh")
+    assert (run.state, run.started_at) == ("running", local(8, 45))
+    usual = {"refresh": 600}
+
+    since = {run.id: local(9)}
+    (item,) = forecast.plan(w.state, local(9, 5), local(23, 59), LA, usual, running_since=since)
+    assert (item.state, item.start, item.end, item.note) == (
+        "running",
+        local(8, 45),
+        local(9, 10),
+        "",
+    )
+
+    (item,) = forecast.plan(w.state, local(9, 5), local(23, 59), LA, usual)  # from 8:45
+    assert (item.end, item.note) == (local(9, 6), "running longer than usual")
+
+
+def test_ties_and_items_with_no_start_go_by_job_name():
+    w = World(
+        job("first", name="Zebra", start=at("09:00")),
+        job("second", name="Apple", start=at("09:00")),
+        job("third", name="Mango", start=after("first")),
+        job("fourth", name="Kiwi", start=after("first")),
+        start=local(7),
+    )
+    usual = {"second": 60, "third": 60, "fourth": 60}  # Zebra has no estimate, so it never ends
+    items = forecast.plan(w.state, local(7), local(23, 59), LA, usual)
+    assert [(i.job_key, i.start) for i in items] == [
+        ("second", local(9)),
+        ("first", local(9)),
+        ("fourth", None),
+        ("third", None),
+    ]
+
+
+def test_no_estimate_yet_comes_before_waits_its_turn_and_after():
+    w = World(
+        job("a", start=at("08:00"), shares=("t",)),
+        job("b", start=at("08:05"), shares=("t",)),
+        job("c", start=after("a")),
+        start=local(7),
+    )
+    plan = {i.job_key: i for i in forecast.plan(w.state, local(7), local(23, 59), LA, {})}
+    assert (plan["b"].start, plan["b"].note) == (None, "no estimate yet")  # it also waits its turn
+    assert (plan["c"].start, plan["c"].note) == (None, "no estimate yet")  # it also comes after A
+
+
+def test_the_plan_stops_after_its_step_limit(monkeypatch):
+    monkeypatch.setattr(forecast, "_MAX_STEPS", 10)
+    w = World(job("often", start=every("15m")), start=local(7))
+    with pytest.raises(RuntimeError):
+        forecast.plan(w.state, local(7), local(23, 59), LA, {"often": 60})
+
+
+# ---------------------------------------------------------------- living the day
+
+
+def live_the_day(
+    w: World, usual: Mapping[str, int | None], *, until: datetime
+) -> list[tuple[str, datetime, datetime | None]]:
+    """Drive the World through the day the way the plan expects it to go.
+
+    Each run ends exactly its usual length after it started; a watcher (a repeat "until it
+    succeeds" with "not yet" codes) ends with its lowest "not yet" code. A run with no usual
+    length never ends. Runs that end at the same moment end together, before the tick at that
+    moment. Returns the (job_key, start, end) of each run that started, in the plan's order.
+    """
+    while True:
+        ends = sorted(
+            (r.started_at + timedelta(seconds=length), r.id)
+            for r in w.state.runs
+            if r.state is RunState.RUNNING
+            and r.started_at is not None
+            and (length := usual.get(r.job_key)) is not None
+        )
+        moment = rules.next_time(w.state, w.now, w.tz)
+        soonest = ends[0][0] if ends else None
+        if soonest is not None and soonest <= until and (moment is None or soonest <= moment):
+            ending = {run_id for end, run_id in ends if end == soonest}
+            runs = tuple(
+                rules.finish_try(
+                    r,
+                    w.state.jobs[r.job_key],
+                    soonest,
+                    exit_code=_exit_code(w.state.jobs[r.job_key]),
+                )
+                if r.id in ending
+                else r
+                for r in w.state.runs
+            )
+            w.state = replace(w.state, runs=runs)
+            w.to(soonest)
+        elif moment is not None and moment <= until:
+            w.to(moment)
+        else:
+            break
+
+    def end(r: Run, start: datetime) -> datetime | None:
+        """When it ended; for one still running at `until`, when it is due to end."""
+        if r.state not in ACTIVE:
+            return r.ended_at
+        length = usual.get(r.job_key)
+        return None if length is None else start + timedelta(seconds=length)
+
+    started = sorted(
+        ((r.started_at, w.state.jobs[r.job_key].name, r) for r in w.state.runs if r.started_at),
+        key=lambda found: found[:2],
+    )
+    return [(r.job_key, start, end(r, start)) for start, _, r in started]
+
+
+def _exit_code(j: Job) -> int:
+    if isinstance(j.start, Every) and j.start.until_success and j.not_yet:
+        return min(j.not_yet)
+    return 0

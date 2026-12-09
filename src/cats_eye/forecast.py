@@ -1,0 +1,261 @@
+"""A job's usual length, and the plan for the rest of the day (spec 8).
+
+The plan plays the scheduler's own rules forward on a copy of the state: `rules.tick` at each
+moment `rules.next_time` names and at each moment a run is expected to end. Nothing here decides
+when a run starts, so the plan is the one the scheduler follows when the day goes as expected
+(spec 8, "One set of rule code"). What the plan cannot know, it assumes:
+
+- A run ends its job's usual length after its try started, with exit code 0. A watcher (a repeat
+  "until it succeeds" with "not yet" codes) ends with its lowest "not yet" code instead: it is
+  assumed to keep saying "not yet". A run with no usual length never ends.
+- A check passes the moment it is asked.
+- No runner vanishes: in the copy, every running run's heartbeat is beyond the end of the plan,
+  so the rules never call it interrupted and `rules.next_time` does not step once a minute.
+
+Runs that end at one moment all end before the tick at that moment, as a scheduler tick just
+after it would see them.
+"""
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, tzinfo
+
+from cats_eye import rules
+from cats_eye.model import (
+    ACTIVE,
+    After,
+    AskCheck,
+    Effect,
+    Every,
+    Job,
+    Run,
+    RunState,
+    StartTry,
+    State,
+)
+
+PLANNED = "planned"
+LONGER_THAN_USUAL = "running longer than usual"
+NO_ESTIMATE = "no estimate yet"
+WAITS_ITS_TURN = "waits its turn"
+
+_HISTORY = 10  # a usual length is worked out from the newest lengths only
+_MAX_STEPS = 20_000  # ticks; a plan that needs more raises instead of looping
+_PAST_ITS_END = timedelta(seconds=60)  # how soon a run past its expected end is expected to end
+_ALIVE_PAST_THE_PLAN = timedelta(days=1)
+
+
+@dataclass(frozen=True)
+class PlanItem:
+    job_key: str
+    # Its state when the plan was made if it had started by then (running, trying again); how it
+    # ends if it ends without starting (skipped, missed); else "planned".
+    state: str
+    start: datetime | None  # when the run started, in fact or in the plan; None if it never does
+    end: datetime | None  # when it ends in the plan; None if it never starts or has no estimate
+    note: str
+
+
+def usual_length(lengths: Sequence[int], estimate_s: int | None) -> int | None:
+    """The middle value of the newest 10 lengths (the list is newest first). With an even count,
+    the mean of the two middle values, in whole seconds. Until there is one, the owner's estimate.
+    """
+    newest = sorted(lengths[:_HISTORY])
+    if not newest:
+        return estimate_s
+    half = len(newest) // 2
+    if len(newest) % 2:
+        return newest[half]
+    return (newest[half - 1] + newest[half]) // 2
+
+
+def plan(
+    state: State,
+    now: datetime,
+    until: datetime,
+    tz: tzinfo,
+    usual: Mapping[str, int | None],
+    *,
+    running_since: Mapping[int, datetime] | None = None,
+) -> list[PlanItem]:
+    """The plan from `now` to `until`: one item for each run waiting or running at `now` and each
+    run the rules make on the way, and one item with no start for each job that is on, starts
+    after another job and gets no run. Ordered by start, then job name; the items with no start
+    last, by job name. `state` is not changed.
+
+    `usual` maps a job's key to its usual length in seconds. `running_since` maps a running run's
+    id to the start of its current try; without an entry, the run's own start is used.
+    """
+    day = _Day(state, now, tz, usual, alive_until=until + _ALIVE_PAST_THE_PLAN)
+    since = running_since or {}
+    for run in state.runs:
+        if run.state is RunState.RUNNING:
+            day.expect_end(run, since.get(run.id) or run.started_at or now)
+    moment: datetime | None = now
+    while moment is not None and moment <= until:
+        day.play(moment)
+        moment = day.next_moment(moment)
+    return day.items()
+
+
+class _Day:
+    """The copy of the state the plan plays forward, and what was seen on the way."""
+
+    def __init__(
+        self,
+        given: State,
+        now: datetime,
+        tz: tzinfo,
+        usual: Mapping[str, int | None],
+        *,
+        alive_until: datetime,
+    ) -> None:
+        self.given = given
+        self.now = now
+        self.tz = tz
+        self.usual = usual
+        self.alive_until = alive_until
+        self.state = self._kept_alive(replace(given, awake_since=now))
+        self.ends: dict[int, datetime] = {}  # run id -> the moment it ends in the plan
+        self.longer: set[int] = set()  # runs already past their expected end at `now`
+        self.waited: set[int] = set()  # runs seen waiting their turn once a tick had settled
+        self.ticks = 0
+
+    # ------------------------------------------------------------ playing
+
+    def expect_end(self, run: Run, since: datetime) -> None:
+        """A running run ends its usual length after `since`, or just ahead of now once past it."""
+        length = self._length(run.job_key)
+        if length is None:
+            return
+        end = since + length
+        if end < self.now:
+            end = self.now + _PAST_ITS_END
+            self.longer.add(run.id)
+        self.ends[run.id] = end
+
+    def play(self, moment: datetime) -> None:
+        """The runs expected to end by `moment` end, then the rules tick; each check they ask
+        passes at once, and the rules tick again."""
+        self.state = replace(
+            self.state, runs=tuple(self._ended(r, moment) for r in self.state.runs)
+        )
+        effects = self._tick(moment)
+        while asked := [e.run_id for e in effects if isinstance(e, AskCheck)]:
+            for run_id in asked:
+                self.state = rules.check_result(self.state, run_id, True, moment)
+            effects = self._tick(moment)
+
+    def next_moment(self, moment: datetime) -> datetime | None:
+        """The earliest moment the rules name, or at which a running run is expected to end."""
+        found = [
+            self.ends[r.id]
+            for r in self.state.runs
+            if r.state is RunState.RUNNING and r.id in self.ends
+        ]
+        if (named := rules.next_time(self.state, moment, self.tz)) is not None:
+            found.append(named)
+        return min(found, default=None)
+
+    def _ended(self, run: Run, moment: datetime) -> Run:
+        end = self.ends.get(run.id)
+        if run.state is not RunState.RUNNING or end is None or end > moment:
+            return run
+        job = self.state.jobs[run.job_key]  # a run with an expected end has a job (`_length`)
+        return rules.finish_try(run, job, moment, exit_code=_exit_code(job))
+
+    def _tick(self, moment: datetime) -> list[Effect]:
+        self.ticks += 1
+        if self.ticks > _MAX_STEPS:
+            raise RuntimeError(f"the plan did not end within {_MAX_STEPS} steps, at {moment}")
+        self.state, effects = rules.tick(self.state, moment, self.tz)
+        started = {e.run_id for e in effects if isinstance(e, StartTry)}
+        for run in self.state.runs:
+            if run.id in started and (length := self._length(run.job_key)) is not None:
+                self.ends[run.id] = moment + length
+            if run.state is RunState.WAITING_TURN:
+                # A settled tick starts every run whose shared things are free, so a run still
+                # waiting its turn is waiting for something shared.
+                self.waited.add(run.id)
+        self.state = self._kept_alive(self.state)
+        return effects
+
+    def _kept_alive(self, state: State) -> State:
+        runs = tuple(
+            replace(r, beat_at=self.alive_until) if r.state is RunState.RUNNING else r
+            for r in state.runs
+        )
+        return replace(state, runs=runs)
+
+    # ------------------------------------------------------------ the items
+
+    def items(self) -> list[PlanItem]:
+        given = {r.id: r for r in self.given.runs}
+        found: list[PlanItem] = []
+        for run in self.state.runs:
+            before = given.get(run.id)
+            if before is not None and before.state not in ACTIVE:
+                continue  # it had ended when the plan was made
+            state = self._state(run, before)
+            found.append(
+                PlanItem(run.job_key, state, run.started_at, self.ends.get(run.id), self._note(run))
+            )
+        with_items = {item.job_key for item in found}
+        for key, job in self.given.jobs.items():
+            if job.on and isinstance(job.start, After) and key not in with_items:
+                note = (
+                    NO_ESTIMATE
+                    if self._length(key) is None
+                    else f"after {self._name(job.start.job)}"
+                )
+                found.append(PlanItem(key, PLANNED, None, None, note))
+        return sorted(
+            found, key=lambda i: (i.start is None, i.start or self.now, self._name(i.job_key))
+        )
+
+    def _state(self, run: Run, before: Run | None) -> str:
+        """Its state when the plan was made if it had started by then (running, trying again).
+        One that ends in the plan without starting (skipped, missed) shows how it ends. Any
+        other run has not started yet: planned."""
+        if before is not None and before.started_at is not None:
+            return before.state.value
+        if _never_runs(run):
+            return run.state.value
+        return PLANNED
+
+    def _note(self, run: Run) -> str:
+        """The first that applies: running longer than usual, no estimate yet, waits its turn."""
+        if run.id in self.longer:
+            return LONGER_THAN_USUAL
+        if _never_runs(run):
+            return ""
+        if self._length(run.job_key) is None:
+            return NO_ESTIMATE
+        if run.id in self.waited:
+            return WAITS_ITS_TURN
+        return ""
+
+    # ------------------------------------------------------------ small helpers
+
+    def _length(self, job_key: str) -> timedelta | None:
+        """The job's usual length; None when it has none, or the job is gone."""
+        seconds = self.usual.get(job_key)
+        if seconds is None or job_key not in self.given.jobs:
+            return None
+        return timedelta(seconds=seconds)
+
+    def _name(self, job_key: str) -> str:
+        job = self.given.jobs.get(job_key)
+        return job_key if job is None else job.name
+
+
+def _never_runs(run: Run) -> bool:
+    """It ended without a try ever starting: skipped or missed."""
+    return run.started_at is None and run.state not in ACTIVE
+
+
+def _exit_code(job: Job) -> int:
+    """0, or for a watcher its lowest "not yet" code: it is assumed to keep saying "not yet"."""
+    if isinstance(job.start, Every) and job.start.until_success and job.not_yet:
+        return min(job.not_yet)
+    return 0
