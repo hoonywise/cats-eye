@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 
 import pytest
@@ -77,6 +78,14 @@ def test_elsewhere_it_says_to_start_the_scheduler_yourself():
     )
 
 
-def test_the_setup_command_prints_it(capsys: pytest.CaptureFixture[str], home: Path):
+def test_the_setup_command_prints_it(
+    capsys: pytest.CaptureFixture[str], home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("USERDOMAIN", "OFFICE")
+    monkeypatch.setenv("USERNAME", "pat")
     assert cli.main(["setup"]) == 0
-    assert "-m cats_eye scheduler" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    if sys.platform == "win32":  # the registration block, for this Python and data folder
+        assert out == setup_cmd.text(sys.executable, home, r"OFFICE\pat") + "\n"
+    else:  # how to start the scheduler by hand
+        assert f"{sys.executable} -m cats_eye scheduler" in out
