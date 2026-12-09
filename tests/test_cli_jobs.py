@@ -114,8 +114,8 @@ def test_an_unknown_job(home: Path, tmp_path: Path):
 
 
 def test_skip_and_move_say_what_will_happen(home: Path, tmp_path: Path):
-    loaded(home, tmp_path)
     clk = FakeClock(local(8))
+    loaded(home, tmp_path, clk=clk)
     assert (
         run_cli(home, "skip", "warehouse-build", clk=clk)[1]
         == "The next run of Warehouse build will be skipped (Wed Dec 9, 5:30 AM).\n"
@@ -127,34 +127,37 @@ def test_skip_and_move_say_what_will_happen(home: Path, tmp_path: Path):
 
 
 def test_skipping_a_job_that_starts_after_another_shows_no_time(home: Path, tmp_path: Path):
-    loaded(home, tmp_path)
-    out = run_cli(home, "skip", "vendor-load", clk=FakeClock(local(8)))[1]
+    clk = FakeClock(local(8))
+    loaded(home, tmp_path, clk=clk)
+    out = run_cli(home, "skip", "vendor-load", clk=clk)[1]
     assert out == "The next run of Vendor load will be skipped.\n"
 
 
 def test_skipping_a_run_that_was_moved_shows_the_moved_time(home: Path, tmp_path: Path):
-    loaded(home, tmp_path)
     clk = FakeClock(local(8))
+    loaded(home, tmp_path, clk=clk)
     run_cli(home, "move", "dashboard-refresh", "--to", "10:30", clk=clk)
     out = run_cli(home, "skip", "dashboard-refresh", clk=clk)[1]
     assert out == "The next run of Dashboard refresh will be skipped (Tue Dec 8, 10:30 AM).\n"
 
 
 def test_a_move_that_is_refused_says_why(home: Path, tmp_path: Path):
-    loaded(home, tmp_path)
-    code, out = run_cli(home, "move", "dashboard-refresh", "--to", "07:00", clk=FakeClock(local(8)))
+    clk = FakeClock(local(8))
+    loaded(home, tmp_path, clk=clk)
+    code, out = run_cli(home, "move", "dashboard-refresh", "--to", "07:00", clk=clk)
     assert (code, out) == (1, "Not done: that time has already passed.\n")
 
 
 def test_stopping_a_run_that_is_waiting(home: Path, tmp_path: Path):
-    loaded(home, tmp_path)
+    clk = FakeClock(local(8))
+    loaded(home, tmp_path, clk=clk)
     conn = db.connect(home)
     run = Run(-1, "vendor-load", "manual", local(8), RunState.WAITING_TURN, local(8))
     before = store.load_state(conn, local(8))
     with db.transaction(conn):
         store.save_state(conn, before, replace(before, runs=(run,)), local(8))
-    assert run_cli(home, "stop", "vendor-load") == (0, "Vendor load is being stopped.\n")
-    assert run_cli(home, "stop", "warehouse-build") == (
+    assert run_cli(home, "stop", "vendor-load", clk=clk) == (0, "Vendor load is being stopped.\n")
+    assert run_cli(home, "stop", "warehouse-build", clk=clk) == (
         1,
         "Not done: it is not running or waiting.\n",
     )
