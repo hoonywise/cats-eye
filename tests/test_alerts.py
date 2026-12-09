@@ -244,6 +244,47 @@ def test_a_slow_failure_puts_every_waiting_alert_off_from_the_moment_it_failed(h
     assert row[0] == 1
 
 
+def test_an_alert_recorded_while_mail_is_down_waits_with_the_others(home: Path):
+    conn = db.connect(home)
+    alerts.record(conn, "failed", 1, "refresh", "first", "b", local(8))
+    clk = FakeClock(local(8))
+    tried: list[str] = []
+
+    def dropped(c: object, subject: str, body: str) -> None:
+        tried.append(subject)
+        clk.advance(seconds=30)  # the 30 s timeout of a server whose packets are dropped
+        raise TimeoutError("timed out")
+
+    assert alerts.send_pending(conn, local(8), send=dropped, clock=clk) == 0
+    assert tried == ["first"]  # tried again at 08:05:30
+    alerts.record(conn, "failed", 2, "export", "new", "b", local(8, 1))
+    clk.set(local(8, 1))
+    assert alerts.send_pending(conn, local(8, 1), send=dropped, clock=clk) == 0
+    clk.set(local(8, 5, 29))
+    assert alerts.send_pending(conn, local(8, 5, 29), send=dropped, clock=clk) == 0
+    assert tried == ["first"]  # not one more slow failure while the wait is in force
+    sent: list[str] = []
+    clk.set(local(8, 5, 30))
+    assert alerts.send_pending(conn, clk.now(), send=lambda c, s, b: sent.append(s)) == 2
+    assert sent == ["new", "first"]  # fewest tries first
+
+
+def test_a_wait_from_before_the_clock_was_set_back_holds_nothing_back(home: Path):
+    """A failure at 10:00 puts the alerts off to 10:05. Set back to 09:00, the clock would hold
+    them for an hour and five minutes: as when the clock steps back elsewhere, the wait is over."""
+    conn = db.connect(home)
+    alerts.record(conn, "failed", 1, "refresh", "old", "b", local(10))
+
+    def broken(c: object, subject: str, body: str) -> None:
+        raise OSError("no route to the mail server")
+
+    assert alerts.send_pending(conn, local(10), send=broken) == 0
+    alerts.record(conn, "failed", 2, "export", "new", "b", local(9))
+    sent: list[str] = []
+    assert alerts.send_pending(conn, local(9), send=lambda c, s, b: sent.append(s)) == 2
+    assert sent == ["new", "old"]
+
+
 def test_what_the_fallback_and_scheduler_error_alerts_say():
     subject, body = alerts.fallback("late", "refresh", "Dashboard\nrefresh", local(10, 2), LA)
     assert subject == "cats-eye: Dashboard refresh needs attention"
