@@ -45,6 +45,15 @@ def heartbeat_is_fresh(beat_at: datetime, now: datetime) -> bool:
     return abs(now - beat_at) < timedelta(seconds=STALE_AFTER_S)
 
 
+def _safe_why(error: Exception) -> str:
+    """Why something could not be started, in words safe to keep: an operating system error's
+    own description with its kind, else only its kind, since an error's text could hold a
+    secret."""
+    if isinstance(error, OSError) and error.strerror:
+        return f"{error.strerror} ({type(error).__name__})"
+    return type(error).__name__
+
+
 def _due(now: datetime, last: datetime | None, every: timedelta) -> bool:
     """True the first time, once `every` has passed, or when the clock stepped back."""
     return last is None or now < last or now - last >= every
@@ -260,32 +269,38 @@ class Scheduler:
     # ------------------------------------------------------------ runners
 
     def _start_runner(self, run_id: int, now: datetime) -> None:
-        """Start the runner of the run's try. One that cannot be started fails the run; the
-        rules send the failure alert and handle the jobs after it at the next tick."""
+        """Start the runner of the run's try. One that cannot be started ends the try as a
+        command that could not start (`_fail_unstarted`); the rules handle the rest at the next
+        tick."""
         args = [sys.executable, "-m", "cats_eye", "--home", str(self.home), "run", str(run_id)]
         try:
             spawned = self.spawn(args, paths.logs_dir(self.home) / "runner.out")
         except Exception as error:
-            self.log.error("run %s: its runner could not be started: %s", run_id, error)
-            self._fail_unstarted(run_id, str(error) or type(error).__name__, now)
+            why = _safe_why(error)
+            self.log.error("run %s: its runner could not be started: %s", run_id, why)
+            self._fail_unstarted(run_id, why, now)
             return
         self.log.info("run %s: started its runner (process %s)", run_id, spawned.pid)
         if not spawned.left_parent_group:
             self.log.warning("run %s: its runner could not leave the scheduler's group", run_id)
 
     def _fail_unstarted(self, run_id: int, why: str, now: datetime) -> None:
+        """End the try of a run whose runner could not be started as `rules.finish_try` ends a
+        command that could not start, so the job's tries apply; a run that ends gets the reason.
+        Only while the run is still on that try. A run whose job cannot be found is failed."""
+        reason = f"its runner could not be started: {why}"
         with db.transaction(self.conn):
             run = store.get_run(self.conn, run_id)
             if run is None:
                 return
-            failed = replace(
-                run,
-                state=RunState.FAILED,
-                ended_at=now,
-                holds=(),
-                reason=f"its runner could not be started: {why}",
-            )
-            store.save_run(self.conn, failed, only_if_try=run.tries_used)
+            job = store.get_job(self.conn, run.job_key)
+            if job is None:
+                ended = replace(run, state=RunState.FAILED, ended_at=now, holds=(), reason=reason)
+            else:
+                ended = rules.finish_try(run, job, now, exit_code=None)
+                if ended.state is not RunState.RETRYING:
+                    ended = replace(ended, reason=reason)
+            store.save_run(self.conn, ended, only_if_try=run.tries_used)
 
     # ------------------------------------------------------------ checks
 

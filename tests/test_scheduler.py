@@ -1,6 +1,7 @@
 """The scheduler's tick. Two kinds of test, never mixed in one test (see tests/helpers.py): real
 runners on the system clock, and a pretend clock with `fake_spawn`."""
 
+import errno
 import logging
 import os
 import sqlite3
@@ -262,12 +263,13 @@ def test_closing_the_scheduler_ends_its_checks(home, tmp_path):
 
 def test_a_runner_that_cannot_be_started_fails_the_run(home):
     def broken(args, log):
-        raise OSError("cannot start")
+        raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN))
 
     s = scheduler_with(home, job("a", command="x", start=at_now()), spawn=broken)
     s.tick()
     run = latest(home, "a")
-    assert (run.state, run.reason) == ("failed", "its runner could not be started: cannot start")
+    why = f"{os.strerror(errno.EAGAIN)} (BlockingIOError)"
+    assert (run.state, run.reason) == ("failed", f"its runner could not be started: {why}")
 
 
 def test_requests_are_carried_out_and_answered(home):
@@ -691,6 +693,90 @@ def test_a_runner_that_could_not_start_is_handled_by_the_rules(home, fake_keyrin
     b = latest(home, "b")
     assert alert_subjects(home) == ["cats-eye: A failed"]
     assert (b.state, b.reason) == ("skipped", "A failed")
+
+
+def test_a_runner_that_cannot_be_started_is_tried_again_while_tries_are_left(
+    home, fake_keyring: FakeKeyring
+):
+    """As a command that could not start: the job's tries apply. The reason is worded from the
+    error's kind, never its text."""
+    clk = FakeClock(local(8))
+
+    def broken(args, log):
+        raise RuntimeError("password=hunter2")
+
+    s = scheduler_with(
+        home,
+        job("a", command="x", start=at("08:00"), tries=2, retry_wait_s=300),
+        clock=clk,
+        spawn=broken,
+    )
+    s.tick()
+    run = latest(home, "a")
+    assert (run.state, run.retry_at, run.tries_used) == (RunState.RETRYING, local(8, 5), 1)
+    assert run.ended_at is None and run.holds == () and alert_kinds(home) == []
+    clk.set(local(8, 5))
+    s.tick()  # tried again, and again it cannot be started
+    run = latest(home, "a")
+    assert (run.state, run.retry_at, run.tries_used) == (RunState.RETRYING, local(8, 10), 2)
+    clk.set(local(8, 10))
+    s.tick()  # no tries left
+    run = latest(home, "a")
+    assert (run.state, run.tries_used, run.ended_at) == (RunState.FAILED, 3, local(8, 10))
+    assert run.reason == "its runner could not be started: RuntimeError"
+    pass_time(s, clk, 5)
+    assert alert_subjects(home) == ["cats-eye: A failed"]
+    assert "hunter2" not in log_of(home)
+
+
+def test_a_runner_that_cannot_be_started_for_a_job_that_cannot_be_found_fails_the_run(
+    home, monkeypatch
+):
+    clk = FakeClock(local(8))
+
+    def broken(args, log):
+        raise RuntimeError("no")
+
+    s = scheduler_with(
+        home,
+        job("a", command="x", start=at("08:00"), tries=2, retry_wait_s=300),
+        clock=clk,
+        spawn=broken,
+    )
+    monkeypatch.setattr(store, "get_job", lambda conn, key: None)
+    s.tick()
+    run = latest(home, "a")
+    assert (run.state, run.ended_at) == (RunState.FAILED, local(8))
+    assert run.reason == "its runner could not be started: RuntimeError"
+
+
+def test_a_runner_that_cannot_be_started_with_no_tries_left_tells_who_did_not_run(
+    home, fake_keyring: FakeKeyring
+):
+    clk = FakeClock(local(8))
+
+    def broken(args, log):
+        raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN))
+
+    s = scheduler_with(
+        home,
+        job("a", command="x", start=at("08:00")),
+        job("b", command="x", start=after("a")),
+        job("c", command="x", start=after("b")),
+        clock=clk,
+        spawn=broken,
+    )
+    s.tick()
+    assert state_of(home, "a") == "failed"
+    pass_time(s, clk, 5)
+    assert [(kind, subject, body) for kind, _, subject, body in alerts_in_full(home)] == [
+        (
+            "failed",
+            "cats-eye: A failed",
+            "A failed.\nWhen: Tue Dec 8, 8:00 AM\n2 jobs after it did not run.\n",
+        )
+    ]
+    assert (state_of(home, "b"), state_of(home, "c")) == ("skipped", "skipped")
 
 
 def test_one_effect_that_fails_does_not_stop_the_others(home, monkeypatch):
