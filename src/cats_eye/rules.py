@@ -913,12 +913,17 @@ def _runs_to_come_today(
     its unused moves that will still make a run: the new time is later than now (the rule time may
     have passed), or it came due and counts, so the next tick makes the run. A move whose new time
     passed while it could not count (the job was off) never makes a run, so its slot is left out.
+    So is a move that has expired: it was for an earlier day, and only no tick has dropped it yet
+    (a request applied with no scheduler running).
     """
     taken = _taken_slots(state.runs, job.key)
     moved = {
         c.slot: c.new_due_at
         for c in _unused(state.changes, job.key, "move")
-        if c.slot is not None and c.new_due_at is not None and c.slot not in taken
+        if c.slot is not None
+        and c.new_due_at is not None
+        and c.slot not in taken
+        and c.expires_at > now
     }
     to_come = {
         slot: slot
