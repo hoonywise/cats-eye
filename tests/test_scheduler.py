@@ -1,0 +1,627 @@
+"""The scheduler's tick. Two kinds of test, never mixed in one test (see tests/helpers.py): real
+runners on the system clock, and a pretend clock with `fake_spawn`."""
+
+import os
+import subprocess
+import sys
+import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
+from zoneinfo import ZoneInfoNotFoundError
+
+import pytest
+
+from cats_eye import alerts, db, jobsfile, proc, rules, scheduler, store
+from cats_eye.clock import FakeClock
+from cats_eye.model import Check, JobsFile, Request, Run, RunState, State
+from tests.builders import LA, after, at, job, local
+from tests.conftest import FakeKeyring
+from tests.helpers import (
+    at_now,
+    fake_spawn,
+    is_alive,
+    latest,
+    load,
+    pass_time,
+    scheduler_with,
+    script,
+    state_of,
+    ticking,
+    wait_until,
+)
+
+
+def _alerts(home: Path) -> list[tuple[str, str]]:
+    conn = db.connect(home)
+    try:
+        return [(row["kind"], row["subject"]) for row in conn.execute("SELECT * FROM alerts")]
+    finally:
+        conn.close()
+
+
+def alert_kinds(home: Path) -> list[str]:
+    return [kind for kind, _ in _alerts(home)]
+
+
+def alert_subjects(home: Path) -> list[str]:
+    return [subject for _, subject in _alerts(home)]
+
+
+def ask(home: Path, req: Request, now) -> int:
+    conn = db.connect(home)
+    try:
+        return store.add_request(conn, req, now)
+    finally:
+        conn.close()
+
+
+def answer(home: Path, request_id: int) -> tuple[str, str | None]:
+    conn = db.connect(home)
+    try:
+        return store.request_result(conn, request_id)
+    finally:
+        conn.close()
+
+
+def log_of(home: Path) -> str:
+    return (home / "logs" / "scheduler.log").read_text()
+
+
+def runner_ends(home: Path, job_key: str, now, exit_code: int = 0) -> None:
+    """Write what a runner writes when its try ends: a pretend clock has no runners."""
+    conn = db.connect(home)
+    try:
+        with db.transaction(conn):
+            (running,) = [
+                r for r in store.recent_runs(conn, job_key, 10) if r.state is RunState.RUNNING
+            ]
+            a_job = store.get_job(conn, job_key)
+            assert a_job is not None
+            ended = rules.finish_try(running, a_job, now, exit_code=exit_code)
+            assert store.save_run(conn, ended, only_if_try=running.tries_used)
+    finally:
+        conn.close()
+
+
+def recording_spawn(started: list[int]):
+    """A pretend spawn that keeps the id of each run it was asked to start a runner for."""
+
+    def spawn(args: Sequence[str], log: Path) -> proc.Spawned:
+        started.append(int(args[-1]))
+        return proc.Spawned(1, True)
+
+    return spawn
+
+
+@contextmanager
+def scheduler_process(home: Path) -> Iterator[subprocess.Popen[bytes]]:
+    """A real scheduler process, ended when the block ends, whatever happened in it."""
+    env = {**os.environ, "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"}
+    started = subprocess.Popen(
+        [sys.executable, "-m", "cats_eye", "--home", str(home), "scheduler"], env=env
+    )
+    try:
+        yield started
+    finally:
+        if started.poll() is None:
+            started.kill()
+        started.wait()
+
+
+def scheduler_beat(home: Path) -> store.Heartbeat | None:
+    conn = db.connect(home)
+    try:
+        return store.heartbeat(conn, "scheduler")
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------- real runners
+
+
+def test_a_chain_runs_from_start_to_finish(home):
+    s = scheduler_with(
+        home,
+        job("a", command=script("exit_with.py", 0), start=at_now()),
+        job("b", command=script("exit_with.py", 0), start=after("a")),
+    )
+    ticking(s, lambda: state_of(home, "b") == "succeeded")
+    a, b = latest(home, "a"), latest(home, "b")
+    assert a.state == "succeeded" and b.due_at == a.ended_at and b.parent_run_id == a.id
+    assert (home / "output" / str(b.id) / "try-1.log").exists()
+
+
+def test_jobs_that_share_something_never_overlap(home, tmp_path):
+    log = tmp_path / "times"
+    s = scheduler_with(
+        home,
+        *(
+            job(
+                k, command=script("mark_start_and_end.py", log, k, 1), start=at_now(), shares=("t",)
+            )
+            for k in "ab"
+        ),
+    )
+    ticking(s, lambda: state_of(home, "a") == state_of(home, "b") == "succeeded")
+    assert log.read_text().split() == ["a-start", "a-end", "b-start", "b-end"]
+
+
+def test_a_check_that_passes_lets_the_job_start(home, tmp_path):
+    flag = tmp_path / "ready"
+    s = scheduler_with(
+        home,
+        job(
+            "a",
+            command=script("exit_with.py", 0),
+            start=at_now(),
+            waits_for=Check(script("exit_0_if_exists.py", flag), every_s=1),
+        ),
+    )
+    ticking(s, lambda: state_of(home, "a") == "waiting_check", seconds=5)
+    flag.touch()
+    ticking(s, lambda: state_of(home, "a") == "succeeded")
+
+
+def test_a_check_that_passed_since_the_last_tick_still_counts(home):
+    """Ticks further apart than the check's interval: when it is time to ask again, the last
+    check has already passed, and that answer is read rather than lost to a new check."""
+    always = Check(script("exit_with.py", 0), every_s=1)
+    s = scheduler_with(
+        home, job("a", command=script("exit_with.py", 0), start=at_now(), waits_for=always)
+    )
+    for _ in range(4):
+        s.tick()
+        if state_of(home, "a") != "waiting_check":
+            break
+        time.sleep(1.2)
+    assert state_of(home, "a") == "waiting_turn"
+
+
+def test_a_check_that_hangs_counts_as_not_yet(home, tmp_path, monkeypatch):
+    monkeypatch.setattr(scheduler, "CHECK_LIMIT_S", 1)
+    pidfile = tmp_path / "check.pid"
+    check = Check(script("write_pid_then_sleep.py", pidfile, 3600))  # asked once: every 5 minutes
+    s = scheduler_with(
+        home, job("a", command=script("exit_with.py", 0), start=at_now(), waits_for=check)
+    )
+    longest = 0.0
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        began = time.monotonic()
+        s.tick()
+        longest = max(longest, time.monotonic() - began)
+        time.sleep(0.1)
+    assert state_of(home, "a") == "waiting_check"
+    assert pidfile.exists()
+    wait_until(lambda: not is_alive(int(pidfile.read_text())), seconds=2)
+    assert longest < 1
+
+
+def test_a_check_whose_run_stops_waiting_is_ended(home, tmp_path):
+    pidfile = tmp_path / "check.pid"
+    check = Check(script("write_pid_then_sleep.py", pidfile, 3600))
+    s = scheduler_with(
+        home, job("a", command=script("exit_with.py", 0), start=at_now(), waits_for=check)
+    )
+    ticking(s, pidfile.exists, seconds=10)
+    ask(home, Request("off", "a"), s.clock.now())
+    s.tick()
+    assert state_of(home, "a") == "skipped"
+    wait_until(lambda: not is_alive(int(pidfile.read_text())), seconds=2)
+
+
+def test_closing_the_scheduler_ends_its_checks(home, tmp_path):
+    pidfile = tmp_path / "check.pid"
+    check = Check(script("write_pid_then_sleep.py", pidfile, 3600))
+    s = scheduler_with(
+        home, job("a", command=script("exit_with.py", 0), start=at_now(), waits_for=check)
+    )
+    ticking(s, pidfile.exists, seconds=10)
+    s.close()
+    wait_until(lambda: not is_alive(int(pidfile.read_text())), seconds=2)
+
+
+def test_a_runner_that_cannot_be_started_fails_the_run(home):
+    def broken(args, log):
+        raise OSError("cannot start")
+
+    s = scheduler_with(home, job("a", command="x", start=at_now()), spawn=broken)
+    s.tick()
+    run = latest(home, "a")
+    assert (run.state, run.reason) == ("failed", "its runner could not be started: cannot start")
+
+
+def test_requests_are_carried_out_and_answered(home):
+    s = scheduler_with(home, job("a", command=script("sleep_then_exit.py", 5, 0)), spawn=fake_spawn)
+    conn = db.connect(home)
+    first = store.add_request(
+        conn, Request("run_now", "a", {"with_followers": False}), s.clock.now()
+    )
+    second = store.add_request(
+        conn, Request("run_now", "a", {"with_followers": False}), s.clock.now()
+    )
+    s.tick()
+    assert store.request_result(conn, first) == ("done", None)
+    assert store.request_result(conn, second) == ("refused", "it is already running or waiting")
+    conn.close()
+
+
+def test_a_removed_job_that_is_running_still_gets_its_result(home):
+    s = scheduler_with(home, job("a", command=script("sleep_then_exit.py", 1, 0), start=at_now()))
+    ticking(s, lambda: state_of(home, "a") == "running")
+    ask(home, Request("load_jobs", None, {"file": {"jobs": {}}}), s.clock.now())
+    ticking(s, lambda: state_of(home, "a") == "succeeded")
+
+
+def test_an_alert_is_recorded_once_and_a_mail_error_does_not_stop_the_tick(
+    home, fake_keyring: FakeKeyring
+):
+    s = scheduler_with(
+        home,
+        job("a", name="Dashboard refresh", command=script("exit_with.py", 3), start=at_now()),
+        job("b", command=script("exit_with.py", 0), start=at_now()),
+    )
+    ticking(s, lambda: state_of(home, "a") == "failed" and state_of(home, "b") == "succeeded")
+    s.tick()
+    s.tick()
+    assert alert_subjects(home) == ["cats-eye: Dashboard refresh failed"]
+    conn = db.connect(home)
+    assert alerts.waiting(conn) == (1, "mail is not set up")
+    conn.close()
+
+
+def test_a_killed_scheduler_loses_nothing(home):  # spec 14, "Restarts"
+    load(
+        home,
+        job("a", command=script("sleep_then_exit.py", 3, 0), start=at_now()),
+        job("b", command=script("exit_with.py", 0), start=after("a")),
+    )
+    with scheduler_process(home) as first:
+        wait_until(lambda: state_of(home, "a") == "running")
+        first.kill()
+        first.wait()
+    wait_until(lambda: state_of(home, "a") == "succeeded", seconds=10)  # the runner finished
+    with scheduler_process(home) as second:
+        wait_until(lambda: state_of(home, "b") == "succeeded", seconds=20)
+        second.terminate()
+        second.wait()
+
+
+def test_two_schedulers_at_once(home):
+    env = {**os.environ, "PYTHON_KEYRING_BACKEND": "keyring.backends.null.Keyring"}
+    with scheduler_process(home) as first:
+        wait_until(lambda: scheduler_beat(home) is not None)
+        second = subprocess.run(
+            [sys.executable, "-m", "cats_eye", "--home", str(home), "scheduler"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        first.terminate()
+        first.wait()
+    assert second.returncode == 3 and "already running" in second.stdout
+
+
+# ---------------------------------------------------------------- a pretend clock
+
+
+def test_a_vanished_runner_is_called_interrupted(home, fake_keyring: FakeKeyring):
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, job("a", command="x", start=at("08:00")), clock=clk, spawn=fake_spawn)
+    s.tick()
+    pass_time(s, clk, 55)
+    assert state_of(home, "a") == "running"
+    pass_time(s, clk, 5)  # 60 seconds with no runner checking in
+    assert state_of(home, "a") == "interrupted" and alert_kinds(home) == ["interrupted"]
+
+
+def test_waking_from_sleep_does_not_interrupt_a_running_job(home):  # Review Focus 4
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, job("a", command="x", start=at("08:00")), clock=clk, spawn=fake_spawn)
+    s.tick()
+    clk.advance(hours=3)
+    s.tick()  # everything slept: no tick for 3 hours
+    pass_time(s, clk, 55)
+    assert state_of(home, "a") == "running"  # the first minute after waking judges nothing
+    conn = db.connect(home)
+    store.beat_run(conn, latest(home, "a").id, clk.now())  # the runner woke up too
+    conn.close()
+    pass_time(s, clk, 30)
+    assert state_of(home, "a") == "running"
+
+
+def test_a_clock_set_back_gives_runners_time_again(home, fake_keyring: FakeKeyring):
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, job("a", command="x", start=at("08:00")), clock=clk, spawn=fake_spawn)
+    s.tick()
+    pass_time(s, clk, 50)
+    clk.set(local(8, 0, 35))  # set back 15 seconds
+    s.tick()
+    pass_time(s, clk, 55)  # the runner's last beat, at 08:00, is 90 seconds old
+    assert state_of(home, "a") == "running"
+    pass_time(s, clk, 5)  # a minute after the clock was set back
+    assert state_of(home, "a") == "interrupted"
+
+
+def test_a_clock_set_back_does_not_start_a_job_twice(home):  # Review Focus 4
+    clk = FakeClock(local(8, 45))
+    s = scheduler_with(home, job("a", command="x", start=at("08:45")), clock=clk, spawn=fake_spawn)
+    s.tick()
+    clk.set(local(8, 40))
+    s.tick()
+    clk.set(local(8, 45))
+    s.tick()
+    clk.advance(seconds=1)
+    s.tick()
+    conn = db.connect(home)
+    assert len(store.recent_runs(conn, "a", 10)) == 1
+    conn.close()
+
+
+def test_loading_jobs_replaces_the_shared_things_too(home):
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, clock=clk, spawn=fake_spawn)
+    conn = db.connect(home)
+    store.replace_shared(conn, {"old-thing": None})
+    file = {"shared": {"bi-token": {"name": "BI token"}}, "jobs": {}}
+    asked = store.add_request(conn, Request("load_jobs", None, {"file": file}), clk.now())
+    s.tick()
+    assert store.request_result(conn, asked) == ("done", None)
+    assert store.shared(conn) == {"bi-token": "BI token"}
+    conn.close()
+
+
+def test_a_request_is_read_after_the_runs_that_came_due(home):
+    """b starts after a. a ends, so b's run comes due; a skip of b asked at that same moment
+    skips b's next run, not the one starting now."""
+    clk = FakeClock(local(10))
+    s = scheduler_with(
+        home,
+        job("a", command="x", start=at("10:00", "11:00")),
+        job("b", command="x", start=after("a")),
+        clock=clk,
+        spawn=fake_spawn,
+    )
+    s.tick()
+    runner_ends(home, "a", clk.now())
+    asked = ask(home, Request("skip", "b"), clk.now())
+    s.tick()
+    first = latest(home, "b")
+    assert first.state == "running" and answer(home, asked) == ("done", None)
+    runner_ends(home, "b", clk.now())
+    clk.set(local(11))
+    s.tick()
+    runner_ends(home, "a", clk.now())
+    s.tick()
+    then = latest(home, "b")
+    assert then.id != first.id and (then.state, then.reason) == ("skipped", "skipped by the owner")
+
+
+def test_run_now_asked_as_a_run_comes_due_is_refused(home):
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, job("a", command="x", start=at("08:00")), clock=clk, spawn=fake_spawn)
+    asked = ask(home, Request("run_now", "a", {"with_followers": False}), clk.now())
+    s.tick()
+    run = latest(home, "a")
+    assert (run.origin, run.state) == ("schedule", "running")
+    assert answer(home, asked) == ("refused", "it is already running or waiting")
+
+
+def test_a_second_request_is_read_after_the_first(home):
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, job("a", command="x"), clock=clk, spawn=fake_spawn)
+    removal = ask(home, Request("load_jobs", None, {"file": {"jobs": {}}}), clk.now())
+    run_now = ask(home, Request("run_now", "a", {"with_followers": False}), clk.now())
+    s.tick()
+    assert answer(home, removal) == ("done", None)
+    assert answer(home, run_now) == ("refused", 'there is no job called "a"')
+
+
+def test_each_request_is_settled_before_the_next_is_read(home):
+    """Two Run nows on one shared thing: the one asked first takes it, though by name the other
+    would come first if both waited for one turn."""
+    clk = FakeClock(local(8))
+    s = scheduler_with(
+        home,
+        job("a", command="x", shares=("t",)),
+        job("b", command="x", shares=("t",)),
+        clock=clk,
+        spawn=fake_spawn,
+    )
+    ask(home, Request("run_now", "b", {"with_followers": False}), clk.now())
+    ask(home, Request("run_now", "a", {"with_followers": False}), clk.now())
+    s.tick()
+    assert (state_of(home, "b"), state_of(home, "a")) == ("running", "waiting_turn")
+
+
+def test_the_effects_of_a_tick_point_at_the_real_runs(home):
+    clk = FakeClock(local(8))
+    started: list[int] = []
+    s = scheduler_with(
+        home,
+        job("a", command="x", start=at("08:00")),
+        job("b", command="x"),
+        clock=clk,
+        spawn=recording_spawn(started),
+    )
+    # Three old runs take ids 1 to 3, so a new run's real id is not its temporary one turned round.
+    old = tuple(
+        Run(-n, "old", "manual", local(7), RunState.SUCCEEDED, local(7), followers_done=True)
+        for n in (1, 2, 3)
+    )
+    empty = State({}, (), (), local(7), local(7))
+    conn = db.connect(home)
+    with db.transaction(conn):
+        store.save_state(conn, empty, State({}, old, (), local(7), local(7)), local(7))
+    conn.close()
+    ask(home, Request("run_now", "b", {"with_followers": False}), clk.now())
+    s.tick()  # a's run comes from the first pass of the rules, b's from the pass after the request
+    a, b = latest(home, "a"), latest(home, "b")
+    assert (a.id, b.id) == (4, 5) and started == [4, 5]
+
+
+def test_alerts_are_sent_outside_the_ticks_transaction(home, monkeypatch):
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, job("a", command="x", start=at("08:00")), clock=clk, spawn=fake_spawn)
+    asked = ask(home, Request("on", "a"), clk.now())
+    in_transaction: list[bool] = []
+
+    def failing(conn, now, **kwargs):
+        in_transaction.append(conn.in_transaction)
+        raise RuntimeError("sending broke")
+
+    monkeypatch.setattr(alerts, "send_pending", failing)
+    s.tick()
+    assert in_transaction == [False]
+    assert state_of(home, "a") == "running" and answer(home, asked) == ("done", None)
+    assert "sending broke" in log_of(home) and scheduler_beat(home) is not None
+
+
+def test_a_check_that_cannot_start_counts_as_not_yet(home):
+    clk = FakeClock(local(8))
+    a = job(
+        "a",
+        command="x",
+        start=at("08:00"),
+        folder=str(home / "nowhere"),
+        waits_for=Check("anything", every_s=60),
+    )
+    s = scheduler_with(home, a, clock=clk, spawn=fake_spawn)
+    s.tick()
+    pass_time(s, clk, 60)  # asked again at 08:01
+    assert state_of(home, "a") == "waiting_check"
+    assert log_of(home).count("the folder does not exist") == 2
+
+
+def test_a_runner_that_could_not_start_is_handled_by_the_rules(home, fake_keyring: FakeKeyring):
+    clk = FakeClock(local(8))
+
+    def broken(args, log):
+        raise OSError("cannot start")
+
+    s = scheduler_with(
+        home,
+        job("a", command="x", start=at("08:00")),
+        job("b", command="x", start=after("a")),
+        clock=clk,
+        spawn=broken,
+    )
+    s.tick()
+    assert alert_kinds(home) == [] and not latest(home, "a").followers_done
+    pass_time(s, clk, 5)  # the next tick: the failure alert, and the job after it
+    b = latest(home, "b")
+    assert alert_subjects(home) == ["cats-eye: A failed"]
+    assert (b.state, b.reason) == ("skipped", "A failed")
+
+
+def test_one_effect_that_fails_does_not_stop_the_others(
+    home, fake_keyring: FakeKeyring, monkeypatch
+):
+    clk = FakeClock(local(8))
+    started: list[int] = []
+    s = scheduler_with(
+        home,
+        job("a", command="x", start=at("08:00")),
+        job("b", command="x", start=at("08:01")),
+        clock=clk,
+        spawn=recording_spawn(started),
+    )
+    s.tick()
+    pass_time(s, clk, 55)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("compose broke")
+
+    monkeypatch.setattr(alerts, "compose", broken)
+    pass_time(s, clk, 5)  # 08:01: a's runner is called gone (its alert fails), then b starts
+    assert state_of(home, "a") == "interrupted" and alert_kinds(home) == []
+    assert started == [latest(home, "a").id, latest(home, "b").id]
+    log = log_of(home)
+    assert "compose broke" in log and "Traceback" in log
+
+
+def test_a_tick_that_fails_is_logged_and_the_next_one_goes_on(home, monkeypatch):
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, job("a", command="x", start=at("08:00")), clock=clk, spawn=fake_spawn)
+    real = rules.tick
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("the rules broke")
+
+    monkeypatch.setattr(rules, "tick", broken)
+    s.tick()
+    assert state_of(home, "a") is None and scheduler_beat(home) is not None
+    log = log_of(home)
+    assert "the rules broke" in log and "Traceback" in log
+    monkeypatch.setattr(rules, "tick", real)
+    pass_time(s, clk, 5)
+    assert state_of(home, "a") == "running"
+
+
+def test_a_request_that_breaks_the_rules_is_refused_and_the_others_go_on(home, monkeypatch):
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, job("a", command="x"), clock=clk, spawn=fake_spawn)
+    real = rules.request
+
+    def broken(state, req, now, tz, *, live):
+        if req.kind == "skip":
+            raise RuntimeError("skip broke")
+        return real(state, req, now, tz, live=live)
+
+    monkeypatch.setattr(rules, "request", broken)
+    bad = ask(home, Request("skip", "a"), clk.now())
+    good = ask(home, Request("run_now", "a", {"with_followers": False}), clk.now())
+    s.tick()
+    assert answer(home, bad) == ("refused", scheduler.REQUEST_FAILED)
+    assert answer(home, good) == ("done", None) and state_of(home, "a") == "running"
+    assert "skip broke" in log_of(home)
+
+
+def test_a_shutdown_request_is_accepted(home):
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, clock=clk, spawn=fake_spawn)
+    asked = ask(home, Request("shutdown"), clk.now())
+    s.tick()
+    assert answer(home, asked) == ("done", None)
+
+
+# ---------------------------------------------------------------- with no scheduler running
+
+
+def test_requests_can_be_answered_with_no_scheduler_running(home):
+    now = local(8)
+    a = job("a", start=at("08:00"))
+    load(home, a, now=now)
+    file = jobsfile.to_dict(JobsFile({"a": a}, {"bi-token": "BI token"}))
+    conn = db.connect(home)
+    try:
+        skip = store.add_request(conn, Request("skip", "a"), now)
+        run_now = store.add_request(conn, Request("run_now", "a", {"with_followers": False}), now)
+        reload = store.add_request(conn, Request("load_jobs", None, {"file": file}), now)
+        assert scheduler.handle_requests(conn, now, LA, live=False) == 3
+        assert store.request_result(conn, skip) == ("done", None)
+        assert store.request_result(conn, run_now) == ("refused", "the scheduler is not running")
+        assert store.request_result(conn, reload) == ("done", None)
+        assert store.shared(conn) == {"bi-token": "BI token"}
+        assert [row["kind"] for row in conn.execute("SELECT kind FROM changes")] == ["skip"]
+        assert store.recent_runs(conn, "a", 5) == []  # no tick: its 08:00 run was not made
+        assert scheduler.handle_requests(conn, now, LA, live=False) == 0
+    finally:
+        conn.close()
+
+
+def test_a_time_zone_that_cannot_be_read_stops_the_scheduler(
+    home, monkeypatch, capsys: pytest.CaptureFixture[str]
+):
+    def unreadable():
+        raise ZoneInfoNotFoundError("no zone")
+
+    monkeypatch.setattr(scheduler, "local_zone", unreadable)
+    assert scheduler.run(home, FakeClock(local(8)), max_ticks=1) == 4
+    out, err = capsys.readouterr()
+    assert out == (
+        "The PC's time zone could not be read, so nothing can be scheduled. "
+        "Run: python -m cats_eye doctor\n"
+    )
+    assert err == ""

@@ -1,13 +1,20 @@
-"""Helpers for the tests that start real processes."""
+"""Helpers for the tests that start real processes, and for the tests that drive a scheduler."""
 
 import os
 import ssl
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import replace
+from datetime import datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
+
+from cats_eye import db, proc, scheduler, store
+from cats_eye.clock import Clock, FakeClock, SystemClock
+from cats_eye.model import At, Job, Run, State
+from tests.builders import LA, at
 
 SCRIPTS = Path(__file__).parent / "scripts"
 
@@ -84,3 +91,115 @@ class FakeSMTP:
 
     def quit(self) -> None:
         self.calls.append("quit")
+
+
+# ---------------------------------------------------------------- driving a scheduler
+#
+# Two kinds of scheduler test, never mixed in one test:
+# - real runners: the system clock, the PC's own zone, real runner processes and real checks;
+# - a pretend clock: a FakeClock, the zone LA and `fake_spawn`, which starts nothing.
+
+_made: list[scheduler.Scheduler] = []
+
+
+def fake_spawn(args: Sequence[str], log: Path) -> proc.Spawned:
+    """Starts nothing: a pretend clock's stand-in for starting a runner."""
+    return proc.Spawned(1, True)
+
+
+def load(home: Path, *jobs: Job, now: datetime | None = None) -> None:
+    """Save the jobs as if they were loaded an hour ago, with `scheduled_through` one minute ago,
+    so a job due this minute starts at the first tick."""
+    now = now or SystemClock().now()
+    an_hour_ago = now - timedelta(hours=1)
+    loaded = {
+        j.key: j if j.on_since is not None else replace(j, on_since=an_hour_ago) for j in jobs
+    }
+    empty = State({}, (), (), an_hour_ago, an_hour_ago)
+    conn = db.connect(home)
+    try:
+        with db.transaction(conn):
+            after = State(loaded, (), (), now - timedelta(minutes=1), an_hour_ago)
+            store.save_state(conn, empty, after, now)
+    finally:
+        conn.close()
+
+
+def scheduler_with(
+    home: Path,
+    *jobs: Job,
+    clock: Clock | None = None,
+    spawn: Callable[[Sequence[str], Path], proc.Spawned] | None = None,
+) -> scheduler.Scheduler:
+    """A scheduler for these jobs, saved as `load` saves them. Given a clock (a FakeClock), it
+    has the zone LA; without one, the system clock and the PC's own zone. The conftest closes it
+    after the test, ending any check it still has going."""
+    load(home, *jobs, now=(clock or SystemClock()).now())
+    made = scheduler.Scheduler(
+        home,
+        clock or SystemClock(),
+        tz=LA if clock is not None else None,
+        spawn=spawn if spawn is not None else proc.spawn_detached,
+    )
+    _made.append(made)
+    return made
+
+
+def close_schedulers() -> None:
+    """Close every scheduler `scheduler_with` made."""
+    while _made:
+        _made.pop().close()
+
+
+def at_now() -> At:
+    """A rule for this minute, local time. In a minute's last two seconds it waits for the next
+    minute, so the minute it names is still on when the scheduler is made."""
+    now = datetime.now()
+    if now.second >= 58:
+        time.sleep(60.05 - now.second - now.microsecond / 1_000_000)
+        now = datetime.now()
+    return at(now.strftime("%H:%M"))
+
+
+def ticking(s: scheduler.Scheduler, until: Callable[[], object], *, seconds: float = 20) -> None:
+    """Tick with short real sleeps until the condition holds; fail after `seconds`."""
+    deadline = time.monotonic() + seconds
+    while True:
+        s.tick()
+        if until():
+            return
+        if time.monotonic() > deadline:
+            raise AssertionError(f"still not true after {seconds} seconds")
+        time.sleep(0.1)
+
+
+def pass_time(s: scheduler.Scheduler, clk: FakeClock, seconds: int) -> None:
+    """Advance the clock 5 seconds at a time and tick after each step, as a live scheduler ticks
+    all along."""
+    left = seconds
+    while left > 0:
+        step = min(5, left)
+        clk.advance(seconds=step)
+        s.tick()
+        left -= step
+
+
+def latest(home: Path, job_key: str) -> Run:
+    """The job's run with the latest due time (ties go to the one made last)."""
+    conn = db.connect(home)
+    try:
+        runs = store.recent_runs(conn, job_key, 1)
+    finally:
+        conn.close()
+    assert runs, f'"{job_key}" has no runs'
+    return runs[0]
+
+
+def state_of(home: Path, job_key: str) -> str | None:
+    """The state of the job's latest run, or None when it has none."""
+    conn = db.connect(home)
+    try:
+        runs = store.recent_runs(conn, job_key, 1)
+    finally:
+        conn.close()
+    return runs[0].state.value if runs else None

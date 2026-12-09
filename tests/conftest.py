@@ -6,6 +6,16 @@ import keyring.backend
 import keyring.errors
 import pytest
 
+from tests import helpers
+
+
+@pytest.fixture(autouse=True)
+def _close_schedulers() -> Iterator[None]:
+    """Close every scheduler a test made with `scheduler_with`, so none leaves a check running or
+    its database connection open."""
+    yield
+    helpers.close_schedulers()
+
 
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
