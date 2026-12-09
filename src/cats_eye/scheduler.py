@@ -1,6 +1,7 @@
-"""The scheduler: one process, one lock, and a loop whose tick carries out requests, runs the
-rules, starts runners and checks, records and sends alerts, beats and checks itself, watches the
-keep-alive and cleans up once a day. After it was down, it tells what it missed."""
+"""The scheduler: one process, one lock, and a loop whose tick carries out requests and runs the
+rules (saved together with its heartbeat), starts runners and checks, records and sends alerts,
+checks itself, watches the keep-alive and cleans up once a day. After it was down, it tells what
+it missed."""
 
 import hashlib
 import logging
@@ -203,6 +204,12 @@ class Scheduler:
             work, failure = self._decide(now)
         except Exception as error:  # rolled back: nothing of this tick is carried out
             failure = error
+        with self._step("write the heartbeat"):
+            # A saved tick beat in its own transaction (`_decide`); this is for one that was rolled
+            # back, so a scheduler that cannot decide still shows it is alive. Before any slow step.
+            if self._beat_due(now):
+                store.beat(self.conn, "scheduler", os.getpid(), now)
+                self._last_beat = now
         with self._step("note whether the scheduler could decide"):
             self._note_problem(failure, now)
         for effect in work:
@@ -216,16 +223,15 @@ class Scheduler:
         with self._step("send the alerts"):
             # Outside any transaction: a rollback would make an alert that was sent look unsent.
             alerts.send_pending(self.conn, now, clock=self.clock)
-        with self._step("write the heartbeat"):
-            if _due(now, self._last_beat, timedelta(seconds=BEAT_EVERY_S)):
-                store.beat(self.conn, "scheduler", os.getpid(), now)
-                self._last_beat = now
         with self._step("check itself"):
             if _due(now, self._last_selfcheck, SELFCHECK_EVERY):
                 self._selfcheck(now)
                 self._last_selfcheck = now
         with self._step("clean up old runs and output"):
             self._clean_up(now)
+
+    def _beat_due(self, now: datetime) -> bool:
+        return _due(now, self._last_beat, timedelta(seconds=BEAT_EVERY_S))
 
     @contextmanager
     def _step(self, what: str) -> Iterator[None]:
@@ -245,10 +251,16 @@ class Scheduler:
         it at a tick whose rules did not fail (`_record_downtime`). An accepted shutdown request
         ends the loop once this is saved.
 
+        The scheduler's heartbeat is saved in the same transaction, every BEAT_EVERY_S and always
+        at the tick that tells the downtime and clears `stopped_at`: the next start reads from
+        them when this one was last alive, so no commit may leave neither, and no slow step
+        (runners, checks, mail) may come between a saved tick and its heartbeat.
+
         Returns the runners and checks to start, every run id a real one, and the first error
         the rules raised, if any (`_settled`)."""
         shutdown = False
         down: tuple[list[tuple[Job, Run]], list[tuple[Job, Run]]] | None = None
+        looked = False
         with db.transaction(self.conn):
             before = store.load_state(self.conn, self.awake_since)
             state, effects, failure = _settled(before, now, self.tz)
@@ -273,6 +285,12 @@ class Scheduler:
                         self._down_missed + down[0], self._down_late + down[1], now
                     )
                     store.set_setting(self.conn, STOPPED_AT, None)  # used: a later start reads anew
+                    looked = True
+            beats = looked or self._beat_due(now)
+            if beats:
+                store.beat(self.conn, "scheduler", os.getpid(), now)
+        if beats:
+            self._last_beat = now
         # Only once saved: a tick that rolled back made no runs, and is looked at again.
         if down is not None and failure is None:
             self._downtime_looked = True

@@ -1174,6 +1174,64 @@ def test_a_short_restart_that_missed_a_run_is_told(home):
     ]
 
 
+def test_a_start_that_dies_right_after_its_first_saved_tick_hides_nothing_missed_later(home):
+    clk = FakeClock(local(5))
+    stopped_for_a_restart(
+        home,
+        clk,
+        job("build", name="Warehouse build", command="x", start=at("07:00"), if_missed_s=3600),
+    )
+    clk.advance(minutes=1)
+    dying = scheduler_again(home, clock=clk, spawn=fake_spawn)
+    dying._decide(clk.now())  # the saved part of its first tick; then the process dies
+    clk.set(local(9, 10))
+    scheduler_again(home, clock=clk, spawn=fake_spawn).tick()
+    assert alert_texts(home, "was_down") == [
+        (
+            "cats-eye was not running for 4h 9m",
+            "cats-eye was not running from Tue Dec 8, 5:01 AM to Tue Dec 8, 9:10 AM.\n"
+            "Missed: Warehouse build (due 7:00 AM)\n",
+        )
+    ]
+
+
+def test_a_downtime_told_by_a_start_that_dies_is_not_told_again_by_the_next(home):
+    clk = FakeClock(local(5))
+    s = scheduler_with(
+        home,
+        job("build", name="Warehouse build", command="x", start=at("05:30"), if_missed_s=600),
+        clock=clk,
+        spawn=fake_spawn,
+    )
+    s.tick()
+    s.close()  # killed: its heartbeat stays
+    clk.set(local(9, 10))
+    dying = scheduler_again(home, clock=clk, spawn=fake_spawn)
+    dying._decide(clk.now())  # it tells the downtime, then the process dies
+    clk.advance(seconds=30)
+    scheduler_again(home, clock=clk, spawn=fake_spawn).tick()
+    assert [subject for subject, _ in alert_texts(home, "was_down")] == [
+        "cats-eye was not running for 4h 10m"
+    ]
+
+
+def test_the_heartbeat_is_saved_before_any_mail_is_sent(home, monkeypatch):
+    clk = FakeClock(local(5))
+    s = scheduler_with(home, clock=clk, spawn=fake_spawn)
+    seen: list[store.Heartbeat | None] = []
+
+    def sending(conn: sqlite3.Connection, now: datetime, **kwargs: object) -> int:
+        other = db.connect(home)  # what the keeper, `today` and `doctor` would read
+        seen.append(store.heartbeat(other, "scheduler"))
+        other.close()
+        return 0
+
+    monkeypatch.setattr(alerts, "send_pending", sending)
+    s.tick()
+    (beat,) = seen
+    assert beat is not None and beat.beat_at == local(5)
+
+
 def test_the_scheduler_ends_after_the_tick_that_accepts_a_shutdown(home):
     clk = FakeClock(local(8))
     conn = db.connect(home)
