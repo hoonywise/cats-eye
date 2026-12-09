@@ -1,0 +1,216 @@
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from cats_eye import alerts, db
+from cats_eye.model import Run, RunState, Try
+from tests.builders import LA, job, local
+from tests.conftest import FakeKeyring
+
+FAILED = Run(
+    7,
+    "refresh",
+    "schedule",
+    local(8, 45),
+    RunState.FAILED,
+    local(8, 45),
+    ended_at=local(10, 2),
+    tries_used=2,
+)
+REFRESH = job("refresh", name="Dashboard refresh")
+TRIES = [
+    Try(1, 7, 1, local(8, 45), local(9), 3, "failed", "x"),
+    Try(2, 7, 2, local(9, 5), local(10, 2), 3, "failed", "y"),
+]
+
+
+def test_what_a_failure_email_says():
+    subject, body = alerts.compose("failed", REFRESH, FAILED, TRIES, LA, not_run_after=2)
+    assert subject == "cats-eye: Dashboard refresh failed"
+    assert body == (
+        "Dashboard refresh failed.\n"
+        "When: Tue Dec 8, 10:02 AM\n"
+        "Exit code: 3\n"
+        "Tries: 2\n"
+        "2 jobs after it did not run.\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "kind, state, subject, first_line",
+    [
+        (
+            "failed",
+            RunState.TIMED_OUT,
+            "cats-eye: Dashboard refresh timed out",
+            "Dashboard refresh ran longer than its limit and was stopped.",
+        ),
+        (
+            "interrupted",
+            RunState.INTERRUPTED,
+            "cats-eye: Dashboard refresh was interrupted",
+            "Dashboard refresh was interrupted. Its result is unknown, and it was not run again.",
+        ),
+        (
+            "rerun",
+            RunState.WAITING_TURN,
+            "cats-eye: Dashboard refresh was interrupted",
+            "Dashboard refresh was interrupted. It is being run again.",
+        ),
+        (
+            "late",
+            RunState.WAITING_TURN,
+            "cats-eye: Dashboard refresh has not started",
+            "Dashboard refresh was due at 8:45 AM and is still waiting its turn.",
+        ),
+        (
+            "late",
+            RunState.WAITING_CHECK,
+            "cats-eye: Dashboard refresh has not started",
+            "Dashboard refresh was due at 8:45 AM and is still waiting for a check.",
+        ),
+        (
+            "check",
+            RunState.SKIPPED,
+            "cats-eye: Dashboard refresh was skipped",
+            "Dashboard refresh was skipped because its check did not pass in time.",
+        ),
+    ],
+)
+def test_what_the_other_emails_say(kind: str, state: RunState, subject: str, first_line: str):
+    got_subject, body = alerts.compose(kind, REFRESH, replace(FAILED, state=state), [], LA)
+    assert got_subject == subject and body.splitlines()[0] == first_line
+
+
+def test_the_jobs_after_it_line_is_in_the_right_emails_only():
+    def lines(kind: str, state: RunState, count: int) -> list[str]:
+        return alerts.compose(
+            kind, REFRESH, replace(FAILED, state=state), [], LA, not_run_after=count
+        )[1].splitlines()
+
+    assert "1 job after it did not run." in lines("failed", RunState.TIMED_OUT, 1)
+    assert "3 jobs after it did not run." in lines("interrupted", RunState.INTERRUPTED, 3)
+    assert "1 job after it did not run." in lines("check", RunState.SKIPPED, 1)
+    assert not any("after it" in line for line in lines("failed", RunState.FAILED, 0))
+    assert not any("after it" in line for line in lines("rerun", RunState.WAITING_TURN, 2))
+    assert not any("after it" in line for line in lines("late", RunState.WAITING_TURN, 2))
+
+
+def test_lines_that_do_not_apply_are_left_out():
+    one_try = replace(FAILED, tries_used=1)
+    _, body = alerts.compose("failed", REFRESH, one_try, TRIES[:1], LA)
+    assert body == "Dashboard refresh failed.\nWhen: Tue Dec 8, 10:02 AM\nExit code: 3\n"
+    no_code = [replace(TRIES[0], exit_code=None)]
+    _, body = alerts.compose("failed", REFRESH, one_try, no_code, LA)
+    assert "Exit code" not in body
+    not_ended = replace(FAILED, ended_at=None)
+    _, body = alerts.compose(
+        "rerun", REFRESH, replace(not_ended, state=RunState.WAITING_TURN), [], LA
+    )
+    assert body == "Dashboard refresh was interrupted. It is being run again.\n"
+
+
+def test_the_moment_of_the_event_can_be_given():
+    waiting = replace(FAILED, state=RunState.WAITING_TURN, ended_at=None)
+    _, body = alerts.compose("late", REFRESH, waiting, [], LA, when=local(9, 45))
+    assert body.splitlines()[1] == "When: Tue Dec 8, 9:45 AM"
+
+
+def test_an_email_never_carries_output():
+    noisy = [replace(t, output="secret rows") for t in TRIES]
+    subject, body = alerts.compose("failed", REFRESH, FAILED, noisy, LA)
+    assert "secret rows" not in subject + body
+
+
+def test_a_job_name_cannot_break_the_subject_line():
+    odd = job("refresh", name="Dashboard\r\nBcc: someone@example.com")
+    subject, _ = alerts.compose("failed", odd, FAILED, [], LA)
+    assert "\n" not in subject and "\r" not in subject
+
+
+def test_an_unknown_kind_is_refused():
+    with pytest.raises(ValueError):
+        alerts.compose("party", REFRESH, FAILED, [], LA)
+
+
+def test_one_email_per_event_for_one_run(home: Path):
+    conn = db.connect(home)
+    assert alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 2)) is True
+    assert alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 3)) is False
+    assert alerts.waiting(conn) == (1, None)
+
+
+def test_different_events_or_runs_are_each_recorded(home: Path):
+    conn = db.connect(home)
+    assert alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 2))
+    assert alerts.record(conn, "late", 7, "refresh", "s", "b", local(10, 2))
+    assert alerts.record(conn, "failed", 8, "refresh", "s", "b", local(10, 2))
+    assert alerts.waiting(conn) == (3, None)
+
+
+def test_alerts_with_no_run_are_always_recorded(home: Path):
+    conn = db.connect(home)
+    assert alerts.record(conn, "down", None, None, "s", "b", local(10, 2))
+    assert alerts.record(conn, "down", None, None, "s", "b", local(10, 3))
+    assert alerts.waiting(conn) == (2, None)
+
+
+def test_a_send_that_fails_is_tried_again_later(home: Path):
+    conn = db.connect(home)
+    alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 2))
+
+    def broken(conn: object, subject: str, body: str) -> None:
+        raise OSError("no route to the mail server")
+
+    assert alerts.send_pending(conn, local(10, 2), send=broken) == 0
+    assert alerts.waiting(conn) == (1, "no route to the mail server")
+    sent: list[str] = []
+    assert alerts.send_pending(conn, local(10, 6), send=lambda c, s, b: sent.append(s)) == 0
+    assert alerts.send_pending(conn, local(10, 7), send=lambda c, s, b: sent.append(s)) == 1
+    assert sent == ["s"] and alerts.waiting(conn) == (0, None)
+    row = conn.execute("SELECT attempts, sent_at FROM alerts").fetchone()
+    assert row["attempts"] == 1 and row["sent_at"] is not None
+
+
+def test_a_sent_alert_is_never_sent_again(home: Path):
+    conn = db.connect(home)
+    alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 2))
+    sent: list[str] = []
+    assert alerts.send_pending(conn, local(10, 2), send=lambda c, s, b: sent.append(s)) == 1
+    assert alerts.send_pending(conn, local(11), send=lambda c, s, b: sent.append(s)) == 0
+    assert alerts.record(conn, "failed", 7, "refresh", "s", "b", local(11)) is False
+    assert sent == ["s"]
+
+
+def test_alerts_go_oldest_first_and_one_failure_stops_nothing(home: Path):
+    conn = db.connect(home)
+    for run_id, subject in [(1, "first"), (2, "second"), (3, "third")]:
+        alerts.record(conn, "failed", run_id, "refresh", subject, "b", local(10, run_id))
+    sent: list[str] = []
+
+    def send(c: object, subject: str, body: str) -> None:
+        if subject == "second":
+            raise RuntimeError("rejected")
+        sent.append(subject)
+
+    assert alerts.send_pending(conn, local(11), send=send) == 2
+    assert sent == ["first", "third"] and alerts.waiting(conn) == (1, "rejected")
+
+
+def test_the_last_error_is_always_a_line_of_text(home: Path):
+    conn = db.connect(home)
+    alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 2))
+
+    def silent(c: object, subject: str, body: str) -> None:
+        raise RuntimeError()
+
+    alerts.send_pending(conn, local(10, 2), send=silent)
+    assert alerts.waiting(conn) == (1, "RuntimeError")
+
+
+def test_with_no_mail_settings_the_alert_is_kept(home: Path, fake_keyring: FakeKeyring):
+    conn = db.connect(home)
+    alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 2))
+    assert alerts.send_pending(conn, local(10, 2)) == 0
+    assert alerts.waiting(conn) == (1, "mail is not set up")

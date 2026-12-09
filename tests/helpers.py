@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from email.message import EmailMessage
 from pathlib import Path
 
 SCRIPTS = Path(__file__).parent / "scripts"
@@ -41,3 +42,36 @@ def is_alive(pid: int) -> bool:
     except PermissionError:
         return True  # it exists, but belongs to someone else
     return True
+
+
+class FakeSMTP:
+    """A stand-in for `smtplib.SMTP`. `factory` is called like the real class; it never opens a
+    connection. `calls` lists what was done, `sent` is the message, `login_error` makes the
+    sign-in fail."""
+
+    def __init__(self, login_error: Exception | None = None) -> None:
+        self.calls: list[str] = []
+        self.address: tuple[str, int] | None = None
+        self.timeout: float | None = None
+        self.sent: EmailMessage | None = None
+        self.login_error = login_error
+
+    def factory(self, server: str, port: int, timeout: float | None = None) -> "FakeSMTP":
+        self.address = (server, port)
+        self.timeout = timeout
+        return self
+
+    def starttls(self, *, context: object = None) -> None:
+        self.calls.append("starttls")
+
+    def login(self, user: str, password: str) -> None:
+        self.calls.append(f"login {user}")
+        if self.login_error is not None:
+            raise self.login_error
+
+    def send_message(self, message: EmailMessage) -> None:
+        self.calls.append("send_message")
+        self.sent = message
+
+    def quit(self) -> None:
+        self.calls.append("quit")
