@@ -115,6 +115,22 @@ def test_a_scheduler_not_seen_for_a_while_is_not_running(home: Path, fake_keyrin
     assert "not running" in scheduler.text and "7:50 AM" in scheduler.text
 
 
+def test_a_heartbeat_an_hour_ahead_is_not_a_running_scheduler(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    conn = db.connect(home)  # it beat while the clock ran an hour fast; the clock was set right
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 17))
+    results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
+    (scheduler,) = [r for r in results if r.text.startswith("Scheduler:")]
+    assert scheduler.level == "fail" and "not running" in scheduler.text
+
+
+def test_a_heartbeat_a_few_seconds_ahead_is_a_running_scheduler(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    conn = db.connect(home)
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 16, 0, 5))
+    results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
+    (scheduler,) = [r for r in results if r.text.startswith("Scheduler:")]
+    assert scheduler.level == "ok" and "running since" in scheduler.text
+
+
 def test_a_keeper_silent_for_20_minutes_fails(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
     conn = db.connect(home)
     store.beat(conn, "keeper", 8, utc(2026, 12, 8, 15, 40))

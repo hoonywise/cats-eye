@@ -21,6 +21,13 @@ SELFCHECK_EVERY = timedelta(hours=1)
 _Spawn = Callable[[Sequence[str], Path], proc.Spawned]
 
 
+def heartbeat_is_fresh(beat_at: datetime, now: datetime) -> bool:
+    """True when a scheduler heartbeat says it is running: less than STALE_AFTER_S seconds from
+    now, before or after. One further ahead was written before the clock was set back, so it
+    says nothing about now."""
+    return abs(now - beat_at) < timedelta(seconds=STALE_AFTER_S)
+
+
 def _due(now: datetime, last: datetime | None, every: timedelta) -> bool:
     """True the first time, once `every` has passed, or when the clock stepped back."""
     return last is None or now < last or now - last >= every

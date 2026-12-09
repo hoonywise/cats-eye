@@ -10,7 +10,7 @@ from pathlib import Path
 
 from cats_eye import db, logs, paths, proc, store
 from cats_eye.clock import Clock
-from cats_eye.scheduler import STALE_AFTER_S
+from cats_eye.scheduler import heartbeat_is_fresh
 
 START_WAIT_S = 30
 STAY_EVERY_S = 60
@@ -60,7 +60,7 @@ def _pass(
     """Do one pass. True when it started a scheduler that Windows would not let leave the group."""
     store.beat(conn, "keeper", os.getpid(), clock.now())
     scheduler = store.heartbeat(conn, "scheduler")
-    if scheduler is not None and (clock.now() - scheduler.beat_at).total_seconds() < STALE_AFTER_S:
+    if scheduler is not None and heartbeat_is_fresh(scheduler.beat_at, clock.now()):
         store.set_setting(conn, "keeper.problem", None)
         log.info("the scheduler is running")
         return False

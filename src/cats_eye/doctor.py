@@ -10,13 +10,13 @@ import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, timedelta, tzinfo
+from datetime import UTC, tzinfo
 from pathlib import Path
 from typing import Literal
 
 from cats_eye import db, durations, paths, secrets, store
 from cats_eye.clock import Clock, local_zone, show
-from cats_eye.scheduler import STALE_AFTER_S
+from cats_eye.scheduler import heartbeat_is_fresh
 from cats_eye.setup_cmd import TASK_NAME
 
 MINIMUM_PYTHON = (3, 12)
@@ -205,8 +205,7 @@ def _scheduler(conn: sqlite3.Connection, clock: Clock, tz: tzinfo) -> list[Resul
     beat = store.heartbeat(conn, "scheduler")
     if beat is None:
         return [_fail("Scheduler: not running, and it has never run")]
-    now = clock.now()
-    if (now - beat.beat_at) < timedelta(seconds=STALE_AFTER_S):
+    if heartbeat_is_fresh(beat.beat_at, clock.now()):
         return [_ok(f"Scheduler: running since {show(beat.started_at, tz)}")]
     return [_fail(f"Scheduler: not running; it was last seen {show(beat.beat_at, tz)}")]
 

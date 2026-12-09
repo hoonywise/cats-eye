@@ -75,6 +75,24 @@ def test_a_heartbeat_just_inside_the_limit_is_healthy(home: Path):
     assert spawn.calls == []
 
 
+def test_a_heartbeat_an_hour_ahead_is_not_a_running_scheduler(home: Path):
+    # The scheduler beat while the clock ran an hour fast, then died; the clock was set right.
+    clk = FakeClock(NOW)
+    store.beat(db.connect(home), "scheduler", 1, NOW + timedelta(hours=1))
+    spawn = started(home, clk)
+    keeper.run(home, clk, spawn=spawn, sleep=no_sleep)
+    assert len(spawn.calls) == 1
+    assert store.get_setting(db.connect(home), "keeper.problem") is None
+
+
+def test_a_heartbeat_a_few_seconds_ahead_is_still_a_running_scheduler(home: Path):
+    clk = FakeClock(NOW)  # a small correction set the clock back a few seconds
+    store.beat(db.connect(home), "scheduler", 1, NOW + timedelta(seconds=5))
+    spawn = started(home, clk)
+    keeper.run(home, clk, spawn=spawn, sleep=no_sleep)
+    assert spawn.calls == []
+
+
 def test_it_stays_when_windows_would_not_let_the_scheduler_leave(home: Path):
     clk = FakeClock(NOW)
     conn = db.connect(home)
