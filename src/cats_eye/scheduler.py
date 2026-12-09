@@ -564,13 +564,20 @@ class Scheduler:
 
     def _watch_clock(self, now: datetime) -> None:
         """A clock that was ahead and is set right again leaves `scheduled_through` ahead of it,
-        and no scheduled run starts until the clock passes that moment. While the clock is more
-        than TIME_JUMP behind it: the setting `clock.problem`, which names that moment, and one
-        alert, not again while the setting is set. The setting is cleared once the clock is no
-        longer that far behind. `scheduled_through` itself is never moved back here."""
+        and no scheduled run starts until the clock reaches that moment. Once the clock is found
+        more than TIME_JUMP behind it: the setting `clock.problem`, which names that moment, and
+        one alert, not again while the setting is set. The setting stays until the clock has
+        reached that moment, the last day included, since nothing scheduled starts before then.
+        `scheduled_through` itself is never moved back here."""
         through = store.scheduled_through(self.conn)
         noted = store.get_setting(self.conn, CLOCK_PROBLEM)
-        if through is None or through - now <= TIME_JUMP:
+        if through is None:
+            behind = False
+        elif noted is None:
+            behind = through - now > TIME_JUMP  # found only when far behind
+        else:
+            behind = through > now  # once told, until the clock reaches it
+        if through is None or not behind:
             if noted is not None:
                 store.set_setting(self.conn, CLOCK_PROBLEM, None)
                 self.log.info("the clock has passed what was planned: scheduled jobs start again")

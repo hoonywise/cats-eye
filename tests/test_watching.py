@@ -591,6 +591,10 @@ def test_a_clock_that_was_ahead_is_told_until_it_passes_what_was_planned(home, f
     s.tick()
     assert store.get_setting(conn, "clock.problem") == CLOCK_PROBLEM
     assert len(alert_texts(home, "clock")) == 1
+    clk.set(wrong - timedelta(hours=12))  # under a day behind, but still nothing starts
+    s.tick()
+    assert store.get_setting(conn, "clock.problem") == CLOCK_PROBLEM
+    assert len(alert_texts(home, "clock")) == 1
     clk.set(wrong + timedelta(seconds=5))  # past what was planned
     s.tick()
     assert store.get_setting(conn, "clock.problem") is None
