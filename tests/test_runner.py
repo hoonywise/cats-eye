@@ -17,6 +17,13 @@ NOW = SystemClock().now()
 EMPTY = State({}, (), (), NOW, NOW)
 
 
+def gone_soon(pidfile: Path) -> None:
+    """The process whose id is in pidfile is gone, or the test fails. It is waited for, up to 5
+    seconds: on Windows the process list has shown one for a moment after the kill returned. One
+    that really outlived the kill stays listed, and the test still fails."""
+    wait_until(lambda: not is_alive(int(pidfile.read_text())), seconds=5)
+
+
 def save(home: Path, a_job: Job, **fields) -> int:
     """Save the job and a running run of it (try 1 under way); the run's id."""
     base = Run(
@@ -192,7 +199,7 @@ def test_too_long_stops_the_whole_tree(home, tmp_path):
     (one,) = tries_of(home, run.id)
     assert run.state == "timed_out" and one.result == "timed_out"
     wait_until(lambda: pidfile.exists())
-    assert not is_alive(int(pidfile.read_text()))
+    gone_soon(pidfile)
 
 
 def test_a_stop_request_stops_it(home):
@@ -352,7 +359,7 @@ def test_an_unexpected_error_ends_the_command_before_it_leaves(home, tmp_path, m
     monkeypatch.setattr(store, "stop_requested", broken)
     with pytest.raises(RuntimeError, match="database went away"):
         runner.run(home, run_id, SystemClock(), poll_every=0.05)
-    assert not is_alive(int(pidfile.read_text()))
+    gone_soon(pidfile)
 
 
 def test_a_failed_final_write_is_rolled_back_whole_and_the_error_is_not_swallowed(
@@ -396,7 +403,7 @@ def test_a_runner_whose_run_was_called_interrupted_ends_its_command_and_steps_as
     assert run.state == "interrupted"  # the run row is as the scheduler left it
     assert one.result == "interrupted" and one.exit_code is None and one.ended_at is not None
     wait_until(pidfile.exists)
-    assert not is_alive(int(pidfile.read_text()))
+    gone_soon(pidfile)
 
 
 def test_a_runner_whose_run_was_started_again_ends_its_command_and_leaves_the_new_try(
@@ -416,7 +423,7 @@ def test_a_runner_whose_run_was_started_again_ends_its_command_and_leaves_the_ne
     assert code == 0 and run.state == "running" and run.tries_used == 2
     assert one.number == 1 and one.result == "interrupted" and one.exit_code is None
     wait_until(pidfile.exists)
-    assert not is_alive(int(pidfile.read_text()))
+    gone_soon(pidfile)
 
 
 def test_a_busy_database_is_waited_out_when_the_result_is_written(home, monkeypatch):
