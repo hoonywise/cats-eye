@@ -7,8 +7,8 @@ from pathlib import Path
 
 from cats_eye import paths
 
-SCHEMA_VERSION = 1
-
+# Version 1, exactly as part 1 shipped it. Never change it: a database made by it is upgraded by
+# the steps after it.
 _SCHEMA_V1 = """
 CREATE TABLE jobs (key TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL,
   on_since TEXT NOT NULL, spec TEXT NOT NULL, removed_at TEXT);
@@ -43,6 +43,15 @@ CREATE UNIQUE INDEX alerts_once ON alerts(kind, run_id) WHERE run_id IS NOT NULL
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
+# Step n brings a database from version n to version n + 1. A schema change adds one step at the
+# end; a step already here never changes.
+_STEPS: tuple[str, ...] = (
+    _SCHEMA_V1,
+    # 2: the shared things a running run holds (a JSON list).
+    "ALTER TABLE runs ADD COLUMN holds TEXT NOT NULL DEFAULT '[]';",
+)
+SCHEMA_VERSION = len(_STEPS)
+
 
 class NewerDatabase(Exception):
     """The database was made by a newer cats-eye than this one."""
@@ -50,6 +59,19 @@ class NewerDatabase(Exception):
 
 def _version(conn: sqlite3.Connection) -> int:
     return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _upgrade(conn: sqlite3.Connection) -> None:
+    """Bring the database up to SCHEMA_VERSION one step at a time, each step in one transaction
+    with its version. A new database takes every step. Two processes may start together: each
+    step is taken only if the version is still the one it starts from once the lock is held."""
+    while (version := _version(conn)) < SCHEMA_VERSION:
+        with transaction(conn):
+            if _version(conn) == version:
+                for statement in _STEPS[version].split(";"):
+                    if statement.strip():
+                        conn.execute(statement)
+                conn.execute(f"PRAGMA user_version = {version + 1}")
 
 
 def connect(home: Path) -> sqlite3.Connection:
@@ -60,14 +82,7 @@ def connect(home: Path) -> sqlite3.Connection:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
-        if _version(conn) == 0:
-            # Two processes may start together: the loser sees version 1 once it holds the lock.
-            with transaction(conn):
-                if _version(conn) == 0:
-                    for statement in _SCHEMA_V1.split(";"):
-                        if statement.strip():
-                            conn.execute(statement)
-                    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        _upgrade(conn)
         if _version(conn) > SCHEMA_VERSION:
             raise NewerDatabase(
                 f"this database was made by a newer cats-eye (version {_version(conn)}); "
