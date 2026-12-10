@@ -77,6 +77,15 @@ def test_a_skipped_run_shows_its_due_time_and_why(home):
     ]
 
 
+def test_a_first_day_shows_its_later_run_as_planned(home):
+    w = World(job("a", start=at("07:00", "12:00")), start=local(6))
+    conn = saved(home, w)  # no estimate and no runs yet
+    assert today.rows(conn, local(6), LA) == [
+        today.Row("7:00 AM", "A", "planned, no estimate yet"),
+        today.Row("12:00 PM", "A", "planned, no estimate yet"),
+    ]
+
+
 def test_a_run_waiting_for_its_check_shows_its_due_time(home):
     w = World(job("a", start=at("08:45"), waits_for=Check("ready")), start=local(7))
     w.to(local(8, 45))

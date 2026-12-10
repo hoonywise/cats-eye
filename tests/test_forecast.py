@@ -407,6 +407,99 @@ def test_the_plan_stops_after_its_step_limit(monkeypatch):
         forecast.plan(w.state, local(7), local(23, 59), LA, {"often": 60})
 
 
+# ---------------------------------------------------------------- a job's first day
+
+
+def test_a_later_run_of_a_job_with_no_length_is_planned_not_skipped():
+    w = World(job("a", start=at("07:00", "12:00")), start=local(6))
+    items = forecast.plan(w.state, local(6), local(23, 59), LA, {"a": None})
+    assert [(i.state, i.start, i.end, i.note, i.due) for i in items] == [
+        ("planned", local(7), None, "no estimate yet", local(7)),
+        ("planned", local(12), None, "no estimate yet", local(12)),
+    ]
+
+
+def test_a_later_run_is_still_skipped_when_the_earlier_run_has_an_expected_end():
+    w = World(job("a", start=every("5m", start="07:00")), start=local(6, 58))
+    items = forecast.plan(w.state, local(6, 58), local(7, 6), LA, {"a": 600})
+    assert [(i.state, i.note, i.due) for i in items] == [
+        ("planned", "", local(7)),
+        ("skipped", rules.STILL_BUSY, local(7, 5)),
+    ]
+
+
+def test_a_later_run_is_still_skipped_when_the_earlier_run_is_waiting():
+    w = World(
+        job("x", start=at("06:30"), shares=("t",)),
+        job("a", start=at("07:00", "12:00"), shares=("t",)),
+        start=local(6),
+    )
+    # X holds the shared thing until noon. In the noon tick A's noon run is dropped while A's 7:00
+    # run still waits its turn, as the scheduler would drop it whatever A's length; only then
+    # does the 7:00 run start, in the same tick.
+    items = forecast.plan(w.state, local(6), local(23, 59), LA, {"x": 330 * MIN, "a": None})
+    assert [(i.state, i.start, i.note, i.due) for i in items if i.job_key == "a"] == [
+        ("planned", local(12), "no estimate yet", local(7)),
+        ("skipped", None, rules.STILL_BUSY, local(12)),
+    ]
+
+
+def test_a_later_run_is_planned_while_the_earlier_run_with_no_length_is_running():
+    w = World(job("a", start=at("07:00", "12:00")), start=local(6))
+    w.to(local(9, 30))
+    items = forecast.plan(w.state, local(9, 30), local(23, 59), LA, {"a": None})
+    assert [(i.state, i.start, i.end, i.note, i.run_id) for i in items] == [
+        ("running", local(7), None, "no estimate yet", w.run("a").id),
+        ("planned", local(12), None, "no estimate yet", None),
+    ]
+
+
+def test_a_later_run_after_another_job_is_planned_while_its_earlier_run_has_no_length():
+    w = World(job("a", start=at("07:00", "08:00")), job("b", start=after("a")), start=local(6))
+    items = forecast.plan(w.state, local(6), local(23, 59), LA, {"a": 5 * MIN, "b": None})
+    assert [(i.state, i.start, i.end, i.note, i.slot) for i in items if i.job_key == "b"] == [
+        ("planned", local(7, 5), None, "no estimate yet", None),
+        ("planned", local(8, 5), None, "no estimate yet", None),  # a run after a job has no slot
+    ]
+
+
+def test_a_job_after_a_first_day_job_still_has_no_time():
+    w = World(job("a", start=at("07:00", "12:00")), job("b", start=after("a")), start=local(6))
+    plan = forecast.plan(w.state, local(6), local(23, 59), LA, {"a": None, "b": 60})
+    assert [(i.job_key, i.start, i.note) for i in plan if i.job_key == "b"] == [
+        ("b", None, "after A")
+    ]
+
+
+def test_a_job_that_shares_with_a_first_day_job_still_waits():
+    w = World(
+        job("a", start=at("07:00", "12:00"), shares=("t",)),
+        job("c", start=at("08:00"), shares=("t",)),
+        start=local(6),
+    )
+    plan = forecast.plan(w.state, local(6), local(23, 59), LA, {"a": None, "c": 60})
+    assert [(i.start, i.note) for i in plan if i.job_key == "c"] == [(None, "waits its turn")]
+
+
+# ---------------------------------------------------------------- the run an item names
+
+
+def test_an_item_names_its_run_once_the_run_exists():
+    w = morning()
+    by_job = {i.job_key: i for i in forecast.plan(w.state, local(9, 30), local(9, 31), LA, USUAL)}
+    assert by_job["refresh"].run_id == w.run("refresh").id
+    assert by_job["refresh"].slot == local(8, 45)
+
+
+def test_a_run_the_plan_makes_has_no_run_id():
+    w = World(job("a", start=at("07:00", "12:00")), start=local(6))
+    items = forecast.plan(w.state, local(6), local(23, 59), LA, {"a": None})
+    assert [(i.run_id, i.slot, i.due) for i in items] == [
+        (None, local(7), local(7)),
+        (None, local(12), local(12)),
+    ]
+
+
 # ---------------------------------------------------------------- living the day
 
 
