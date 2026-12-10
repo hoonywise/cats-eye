@@ -258,8 +258,8 @@ def _jobs_save(args: argparse.Namespace) -> int:
 
 def _jobs_list(args: argparse.Namespace) -> int:
     with _database(args) as conn:
-        for line in today.job_lines(conn, _zone(args)):
-            print(line)
+        lines = today.job_lines(conn, _zone(args))
+    print("\n".join(lines) if lines else today.NO_JOBS)
     return 0
 
 

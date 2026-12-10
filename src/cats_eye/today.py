@@ -1,6 +1,7 @@
 """What the commands `today`, `jobs list` and `runs` print: the lines, as plain sentences."""
 
 import sqlite3
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta, tzinfo
 
@@ -8,11 +9,12 @@ from cats_eye import alerts, durations, forecast, store, times
 from cats_eye.clock import show, show_time
 from cats_eye.jobsfile import DAY_NAMES
 from cats_eye.keeper import PROBLEM as KEEPER_PROBLEM
-from cats_eye.model import ACTIVE, ALL_DAYS, WORDS, After, At, Every, Job, Run, RunState
+from cats_eye.model import ACTIVE, ALL_DAYS, WORDS, After, At, Every, Job, Run, RunState, Try
 from cats_eye.scheduler import CLOCK_PROBLEM, KEEPALIVE_PROBLEM, heartbeat_is_fresh
 from cats_eye.scheduler import PROBLEM as SCHEDULER_PROBLEM
 
 NO_ESTIMATE = "no estimate yet"
+NO_JOBS = "No jobs are loaded."
 
 _WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 _MONTHS = (
@@ -178,10 +180,18 @@ def start_words(job: Job, names: dict[str, str]) -> str:
     return "by hand"
 
 
+def shares_words(job: Job, shared: Mapping[str, str | None]) -> str:
+    """What the job shares, in words; nothing when it shares nothing."""
+    if not job.shares:
+        return ""
+    return "shares " + ", ".join(shared.get(key) or key for key in job.shares)
+
+
 def job_lines(conn: sqlite3.Connection, tz: tzinfo) -> list[str]:
     """One line for each job that is not removed, in order of name."""
     jobs = store.jobs(conn)
     names = {key: job.name for key, job in jobs.items()}
+    shared = store.shared(conn)
     lines: list[str] = []
     for key, job in jobs.items():
         usual = forecast.usual_length(store.success_lengths(conn, key), job.usual_length_s)
@@ -194,10 +204,11 @@ def job_lines(conn: sqlite3.Connection, tz: tzinfo) -> list[str]:
             f"{job.name} ({key})",
             "on" if job.on else "off",
             start_words(job, names),
+            shares_words(job, shared),
             NO_ESTIMATE if usual is None else durations.show(usual),
             last,
         )
-        lines.append("   ".join(parts))
+        lines.append("   ".join(part for part in parts if part))
     return lines
 
 
@@ -219,6 +230,22 @@ def run_lines(
     ]
 
 
+def exit_words(tries: Sequence[Try]) -> str:
+    """The exit codes of the failed tries, in the order they first happened; nothing when no try
+    failed."""
+    codes: list[str] = []
+    for found in tries:
+        if found.result == "failed":
+            code = "no exit code" if found.exit_code is None else str(found.exit_code)
+            if code not in codes:
+                codes.append(code)
+    if not codes:
+        return ""
+    if codes == ["no exit code"]:
+        return "no exit code"
+    return ("exit code " if len(codes) == 1 else "exit codes ") + ", ".join(codes)
+
+
 def _moment(moment: datetime, now: datetime, tz: tzinfo) -> str:
     """The time, with the day when it is not today."""
     same_day = times.local_day(moment, tz) == times.local_day(now, tz)
@@ -233,12 +260,18 @@ def _run_line(
         words = f"{words}: {run.reason}" if run.reason else words
         started, length, output = "never started", "-", "-"
     else:
+        tries = store.tries(conn, run.id)
+        if exits := exit_words(tries):
+            words += (
+                f" ({exits})"
+                if run.state is RunState.FAILED
+                else f" (an earlier try failed: {exits})"
+            )
         started = f"started {_moment(run.started_at, now, tz)}"
         ended = run.ended_at
         length = (
             "-" if ended is None else durations.show(int((ended - run.started_at).total_seconds()))
         )
-        tries = store.tries(conn, run.id)
         output = tries[-1].output if tries else "-"
     parts = [words, f"due {_moment(run.due_at, now, tz)}", started, length, output]
     return "   ".join(parts if job is None else [job, *parts])

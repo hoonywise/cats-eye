@@ -9,13 +9,14 @@ import pytest
 from cats_eye import cli, db, jobsfile, paths, proc, store
 from cats_eye.clock import FakeClock
 from cats_eye.model import Run, RunState
-from tests.builders import local
+from tests.builders import World, at, job, local
 from tests.cli_helpers import (
     a_scheduler,
     file_with_folder,
     loaded,
     morning_in_the_database,
     run_cli,
+    saved,
 )
 from tests.helpers import state_of, wait_until
 from tests.test_jobsfile import EXAMPLE
@@ -331,3 +332,45 @@ def test_a_command_that_waits_applies_its_request_when_the_lock_frees(
     finally:
         timer.join()
     assert store.jobs(db.connect(home))["vendor-load"].on is False
+
+
+def _a_refresh_whose_first_try_failed(home: Path, *, final: str) -> None:
+    """One run of `refresh` whose first try failed with exit code 3; it then ended as `final`."""
+    w = World(job("refresh", start=at("08:00")), start=local(7))
+    w.to(local(8))
+    w.finish("refresh", exit_code=3 if final == "failed" else 0)
+    conn = saved(home, w)  # a try for the run, with exit code 0 and the run's state as its result
+    run_id = store.recent_runs(conn, "refresh", 1)[0].id
+    first = store.tries(conn, run_id)[0]
+    assert first.started_at is not None and first.ended_at is not None
+    store.end_try(conn, first.id, first.ended_at, 3, "failed")
+    if final != "failed":
+        later = store.add_try(conn, run_id, 2, first.ended_at, f"output/{run_id}/try-2.log")
+        store.end_try(conn, later, first.ended_at, 0, final)
+    conn.close()
+
+
+def test_runs_shows_the_exit_code_of_a_failed_try(home: Path):
+    _a_refresh_whose_first_try_failed(home, final="failed")
+    code, out = run_cli(home, "runs", "refresh", clk=FakeClock(local(9)))
+    assert code == 0
+    assert out.startswith("failed (exit code 3)   due 8:00 AM")
+
+
+def test_runs_shows_an_earlier_failed_try_of_a_run_that_succeeded(home: Path):
+    _a_refresh_whose_first_try_failed(home, final="succeeded")
+    out = run_cli(home, "runs", "refresh", clk=FakeClock(local(9)))[1]
+    assert out.startswith("succeeded (an earlier try failed: exit code 3)   due 8:00 AM")
+
+
+def test_jobs_list_shows_what_a_job_shares(home: Path, tmp_path: Path):
+    loaded(home, tmp_path)
+    out = run_cli(home, "jobs", "list")[1].splitlines()
+    dashboard = next(line for line in out if line.startswith("Dashboard refresh"))
+    warehouse = next(line for line in out if line.startswith("Warehouse build"))
+    assert "   shares bi-token   " in dashboard
+    assert "shares" not in warehouse
+
+
+def test_jobs_list_says_when_there_are_no_jobs(home: Path):
+    assert run_cli(home, "jobs", "list") == (0, "No jobs are loaded.\n")

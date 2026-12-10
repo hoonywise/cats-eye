@@ -1,7 +1,7 @@
 from dataclasses import replace
 
 from cats_eye import alerts, db, store, today
-from cats_eye.model import Check, Run, RunState, State
+from cats_eye.model import Check, Run, RunState, State, Try
 from tests.builders import LA, World, at, job, local
 from tests.cli_helpers import morning_in_the_database, save_try, saved
 
@@ -123,3 +123,24 @@ def test_a_run_on_its_second_try_is_judged_from_that_try(home):
     assert today.rows(conn, local(8, 25), LA) == [
         today.Row("8:00 AM", "A", "running, ends about 8:30 AM")
     ]
+
+
+def _try(number, result, exit_code):
+    return Try(number, 1, number, local(9), local(9, 1), exit_code, result, "o")
+
+
+def test_exit_words():
+    assert today.exit_words([_try(1, "succeeded", 0)]) == ""
+    assert today.exit_words([_try(1, "failed", 3)]) == "exit code 3"
+    assert today.exit_words([_try(1, "failed", 3), _try(2, "failed", 3)]) == "exit code 3"
+    assert today.exit_words([_try(1, "failed", 3), _try(2, "failed", 1)]) == "exit codes 3, 1"
+    assert today.exit_words([_try(1, "failed", None)]) == "no exit code"
+    assert today.exit_words([_try(1, "timed_out", None)]) == ""
+
+
+def test_shares_words():
+    plain, sharing = job("a"), job("b", shares=("bi-token", "disk"))
+    assert today.shares_words(plain, {}) == ""
+    assert today.shares_words(sharing, {"bi-token": "BI token", "disk": None}) == (
+        "shares BI token, disk"
+    )
