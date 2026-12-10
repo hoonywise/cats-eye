@@ -4,6 +4,7 @@ from cats_eye import alerts, db, store, today
 from cats_eye.model import Check, Run, RunState, State, Try
 from tests.builders import LA, World, at, job, local
 from tests.cli_helpers import morning_in_the_database, save_try, saved
+from tests.test_forecast import USUAL, morning
 
 
 def test_todays_rows(home):  # the morning from the forecast tests, saved to the database
@@ -17,6 +18,16 @@ def test_todays_rows(home):  # the morning from the forecast tests, saved to the
         today.Row("12:00 PM", "Download", "planned, ends about 12:01 PM"),
         today.Row("6:00 PM", "Download", "planned, ends about 6:01 PM"),
         today.Row("", "Load", "after Download"),
+    ]
+
+
+def test_a_run_being_stopped_says_so(home):
+    w = morning()
+    assert w.request("stop", "refresh") is None
+    conn = saved(home, w, dict(USUAL))
+    rows = today.rows(conn, local(9, 30), LA)
+    assert [row for row in rows if row.job == "Refresh"] == [
+        today.Row("8:45 AM", "Refresh", "running, being stopped")
     ]
 
 

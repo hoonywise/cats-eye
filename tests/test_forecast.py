@@ -500,6 +500,52 @@ def test_a_run_the_plan_makes_has_no_run_id():
     ]
 
 
+# ---------------------------------------------------------------- a stop request
+
+
+def test_a_run_asked_to_stop_ends_now_in_the_plan():
+    w = morning()
+    assert w.request("stop", "refresh") is None
+    plan = {i.job_key: i for i in forecast.plan(w.state, local(9, 30), local(11), LA, USUAL)}
+    refresh, publish = plan["refresh"], plan["publish"]
+    assert (refresh.state, refresh.end, refresh.note) == ("running", local(9, 30), "being stopped")
+    assert (publish.start, publish.end) == (local(9, 30), local(9, 32))  # the token is free
+
+
+def test_the_jobs_after_a_run_asked_to_stop_are_skipped_in_the_plan():
+    w = World(job("a", start=at("08:00")), job("b", start=after("a")), start=local(7))
+    w.to(local(8, 10))
+    assert w.request("stop", "a") is None
+    plan = {i.job_key: i for i in forecast.plan(w.state, local(8, 10), local(9), LA, {"a": 3600})}
+    assert (plan["b"].state, plan["b"].note) == ("skipped", "A was stopped")
+
+
+def test_being_stopped_comes_before_every_other_note():
+    w = morning()
+    assert w.request("stop", "refresh") is None
+    # At 10:30 Refresh is past its usual end; with no usual length it has no estimate.
+    late = forecast.plan(w.state, local(10, 30), local(11), LA, USUAL)
+    unknown = forecast.plan(w.state, local(9, 30), local(11), LA, {**USUAL, "refresh": None})
+    assert [(i.end, i.note) for i in late if i.job_key == "refresh"] == [
+        (local(10, 30), "being stopped")
+    ]
+    assert [(i.end, i.note) for i in unknown if i.job_key == "refresh"] == [
+        (local(9, 30), "being stopped")
+    ]
+
+
+def test_a_run_of_a_removed_job_asked_to_stop_is_left_as_it_was():
+    # The plan has no job to end the run with, so it plans it as before the request.
+    w = World(job("a", start=at("08:00")), job("b", start=at("09:00")), start=local(7))
+    w.to(local(8, 10))
+    assert w.load(job("b", start=at("09:00"))) is None  # A is removed while it runs
+    assert w.request("stop", "a") is None
+    items = forecast.plan(w.state, local(8, 10), local(9), LA, {"a": 3600, "b": 60})
+    assert [(i.state, i.end, i.note) for i in items if i.job_key == "a"] == [
+        ("running", None, "no estimate yet")
+    ]
+
+
 # ---------------------------------------------------------------- living the day
 
 

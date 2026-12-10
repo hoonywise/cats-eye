@@ -12,6 +12,9 @@ when a run starts, so the plan is the one the scheduler follows when the day goe
   never ends. So that a job's later runs are not called skipped only because the job has no
   length to go on, a run the rules drop while an earlier run of its job runs with no expected end
   is planned at its due time, with no estimate (note 6.3).
+- A run asked to stop while it runs ends the moment the plan is made, stopped, as its runner
+  ends it at once; the rules then do to the jobs after it what they do after a stop. A run of a
+  removed job is the exception: with no job to end it with, the plan leaves it as it was.
 - A check passes the moment it is asked.
 - No runner vanishes: in the copy, every running run's heartbeat is beyond the end of the plan,
   so the rules never call it interrupted and `rules.next_time` does not step once a minute.
@@ -42,6 +45,7 @@ PLANNED = "planned"
 LONGER_THAN_USUAL = "running longer than usual"
 NO_ESTIMATE = "no estimate yet"
 WAITS_ITS_TURN = "waits its turn"
+BEING_STOPPED = "being stopped"
 
 _HISTORY = 10  # a usual length is worked out from the newest lengths only
 _MAX_STEPS = 20_000  # ticks; a plan that needs more raises instead of looping
@@ -101,7 +105,11 @@ def plan(
     day = _Day(state, now, tz, usual, alive_until=until + _ALIVE_PAST_THE_PLAN)
     since = running_since or {}
     for run in state.runs:
-        if run.state is RunState.RUNNING:
+        if run.state is not RunState.RUNNING:
+            continue
+        if run.stop_requested and run.job_key in state.jobs:
+            day.stop_now(run)
+        else:
             day.expect_end(run, since.get(run.id) or run.started_at or now)
     moment: datetime | None = now
     while moment is not None and moment <= until:
@@ -132,6 +140,7 @@ class _Day:
         self.longer: set[int] = set()  # runs already past their expected end at `now`
         self.waited: set[int] = set()  # runs seen waiting their turn once a tick had settled
         self.timing_out: set[int] = set()  # runs stopped at their job's time limit
+        self.stopping: set[int] = set()  # runs asked to stop while they ran: they end at `now`
         # Runs the rules dropped as still busy while an earlier run of their job ran with no
         # expected end: they are planned, not skipped (note 6.3).
         self.planned_anyway: set[int] = set()
@@ -153,6 +162,11 @@ class _Day:
             end = self.now + _PAST_ITS_END
             self.longer.add(run.id)
         self.ends[run.id] = end
+
+    def stop_now(self, run: Run) -> None:
+        """A running run asked to stop ends now, stopped: its runner ends the try at once."""
+        self.stopping.add(run.id)
+        self.ends[run.id] = self.now
 
     def play(self, moment: datetime) -> None:
         """The runs expected to end by `moment` end, then the rules tick; each check they ask
@@ -181,10 +195,15 @@ class _Day:
         end = self.ends.get(run.id)
         if run.state is not RunState.RUNNING or end is None or end > moment:
             return run
-        job = self.state.jobs[run.job_key]  # a run with an expected end has a job (`_length`)
-        timed_out = run.id in self.timing_out
+        # A run with an expected end has a job: `_length` and `plan` give none to a removed job's.
+        job = self.state.jobs[run.job_key]
         return rules.finish_try(
-            run, job, moment, exit_code=expected_exit_code(job), timed_out=timed_out
+            run,
+            job,
+            moment,
+            exit_code=expected_exit_code(job),
+            timed_out=run.id in self.timing_out,
+            stopped=run.id in self.stopping,
         )
 
     def _tick(self, moment: datetime) -> list[Effect]:
@@ -277,8 +296,11 @@ class _Day:
         return PLANNED
 
     def _note(self, run: Run) -> str:
-        """For a run that never runs, its reason. Otherwise the first that applies: running
-        longer than usual, no estimate yet, waits its turn."""
+        """Being stopped, for a run asked to stop while it ran. Then, for a run that never runs,
+        its reason. Otherwise the first that applies: running longer than usual, no estimate yet,
+        waits its turn."""
+        if run.id in self.stopping:
+            return BEING_STOPPED
         if run.id in self.longer:
             return LONGER_THAN_USUAL
         if _never_runs(run):

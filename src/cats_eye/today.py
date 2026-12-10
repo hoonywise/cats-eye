@@ -131,7 +131,9 @@ def _plan_row(item: forecast.PlanItem, job: str, tz: tzinfo) -> tuple[datetime |
     ends = f"ends about {show_time(item.end, tz)}" if item.end else ""
     match item.state:
         case RunState.RUNNING.value:
-            if item.note == forecast.LONGER_THAN_USUAL:
+            if item.note == forecast.BEING_STOPPED:
+                what = "running, being stopped"
+            elif item.note == forecast.LONGER_THAN_USUAL:
                 what = item.note
             elif item.note == forecast.NO_ESTIMATE:
                 what = "running, no estimate yet"
