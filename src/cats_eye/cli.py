@@ -29,11 +29,12 @@ from cats_eye import (
     store,
     today,
 )
-from cats_eye.clock import Clock, SystemClock, local_zone
+from cats_eye.clock import Clock, SystemClock, local_zone, to_text
 from cats_eye.model import JobsFile, Request, State
 
 STOP_WAIT_S = 60.0  # how long `restart` waits to see a scheduler that accepted it stop
 SAY_WAITING_AFTER_S = 3.0  # `restart` says it is waiting once it has waited this long
+DASHBOARD_STOP_WAIT_S = 15.0  # how long `restart dashboard` waits to see the dashboard stop
 
 
 def _scheduler(args: argparse.Namespace) -> int:
@@ -422,6 +423,25 @@ def _still_running(conn: sqlite3.Connection, before: store.Heartbeat | None) -> 
 
 
 def _restart(args: argparse.Namespace) -> int:
+    """`restart [scheduler|dashboard|all]`; `restart` alone is the scheduler. `all` does the
+    scheduler, then the dashboard, and gives the larger exit code."""
+    if args.what == "dashboard":
+        return _restart_dashboard(args)
+    if args.what == "all":
+        scheduler_code = _restart_scheduler(args)
+        return max(scheduler_code, _restart_dashboard(args))
+    return _restart_scheduler(args)
+
+
+def _refused_with_no_keep_alive(part: str) -> int:
+    print(
+        f"Not done: the keep-alive is not checking in, so nothing would start the {part} again. "
+        "Run: python -m cats_eye doctor"
+    )
+    return 1
+
+
+def _restart_scheduler(args: argparse.Namespace) -> int:
     """Stop the scheduler for the keep-alive to start again. Refused, sending nothing, when
     nothing would start it again, unless forced (also the way to stop it with no keep-alive).
 
@@ -430,11 +450,7 @@ def _restart(args: argparse.Namespace) -> int:
     with _database(args) as conn:
         works = _keep_alive_works(conn, args.clock.now())
         if not works and not args.force:
-            print(
-                "Not done: the keep-alive is not checking in, so nothing would start the "
-                "scheduler again. Run: python -m cats_eye doctor"
-            )
-            return 1
+            return _refused_with_no_keep_alive("scheduler")
         request = Request("shutdown")
         before = store.heartbeat(conn, "scheduler")
         outcome, reason = ask.send(conn, _home(args), request, args.clock, _zone(args))
@@ -462,6 +478,58 @@ def _restart(args: argparse.Namespace) -> int:
                 "fix the keep-alive."
             )
         return 0
+
+
+def _restart_dashboard(args: argparse.Namespace) -> int:
+    """Ask the dashboard to end, for the keep-alive to start again: END_ASKED names the dashboard
+    by the heartbeat seen here. Refused when nothing would start it again, unless forced.
+
+    Done only once that heartbeat is seen to go (an orderly end removes it) or another process's
+    stands in its place (the keep-alive started a new one); otherwise END_ASKED is unset, so it
+    cannot end the dashboard at some later moment, and the process is named."""
+    with _database(args) as conn:
+        works = _keep_alive_works(conn, args.clock.now())
+        if not works and not args.force:
+            return _refused_with_no_keep_alive("dashboard")
+        seen = store.heartbeat(conn, "dashboard")
+        if seen is None or not scheduler.heartbeat_is_fresh(seen.beat_at, args.clock.now()):
+            print("The dashboard is not running.")
+            return 1
+        store.set_setting(conn, dashboard.END_ASKED, f"{seen.pid}:{to_text(seen.started_at)}")
+        if not _dashboard_stopped(conn, seen):
+            store.set_setting(conn, dashboard.END_ASKED, None)
+            then = (
+                "the keep-alive then starts the current version"
+                if works
+                else "nothing will start the dashboard again until you start it or fix the "
+                "keep-alive"
+            )
+            print(
+                f"Not done: the dashboard (process {seen.pid}) did not stop. End that process, "
+                f"or restart the PC; {then}."
+            )
+            return 1
+    if works:
+        print("The dashboard is stopping. The keep-alive starts it again within 5 minutes.")
+    else:
+        print(
+            "The dashboard is stopping. Nothing will start it again until you start it or fix "
+            "the keep-alive."
+        )
+    return 0
+
+
+def _dashboard_stopped(conn: sqlite3.Connection, seen: store.Heartbeat) -> bool:
+    """Whether the dashboard of the heartbeat `seen` stops within DASHBOARD_STOP_WAIT_S: its
+    heartbeat is gone, or another process's stands in its place."""
+    began = time.monotonic()
+    while True:
+        beat = store.heartbeat(conn, "dashboard")
+        if beat is None or not _same_process(beat, seen):
+            return True
+        if time.monotonic() - began >= DASHBOARD_STOP_WAIT_S:
+            return False
+        time.sleep(ask.ASK_EVERY_S)
 
 
 def _skip(args: argparse.Namespace) -> int:
@@ -570,7 +638,14 @@ def build_parser() -> argparse.ArgumentParser:
     move.add_argument("--from", dest="from_", metavar="HH:MM", help="which of today's runs")
     move.set_defaults(func=_move)
     restart = commands.add_parser(
-        "restart", help="stop the scheduler; the keep-alive starts it again"
+        "restart", help="stop the scheduler or the dashboard; the keep-alive starts it again"
+    )
+    restart.add_argument(
+        "what",
+        nargs="?",
+        choices=("scheduler", "dashboard", "all"),
+        default="scheduler",
+        help="what to restart (default: the scheduler)",
     )
     restart.add_argument(
         "--force", action="store_true", help="stop it even when no keep-alive would start it again"

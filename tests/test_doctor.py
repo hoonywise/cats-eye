@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import keyring
 import pytest
 
-from cats_eye import alerts, cli, db, doctor, mail, scheduler, secrets, store
+from cats_eye import alerts, cli, dashboard, db, doctor, keeper, mail, scheduler, secrets, store
 from cats_eye.clock import FakeClock, utc
 from tests.builders import after, job, local
 from tests.conftest import FakeKeyring, RaisingKeyring
@@ -142,6 +142,47 @@ def test_a_scheduler_stopped_on_purpose_says_when(home: Path, fake_keyring: Fake
     assert scheduler_line(home) == doctor.Result(
         "fail", "Scheduler: not running; it was stopped on purpose at Tue Dec 8, 7:58 AM"
     )
+
+
+def dashboard_line(home: Path) -> doctor.Result:
+    results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
+    (line,) = [r for r in results if r.text.startswith("Dashboard:")]
+    return line
+
+
+def test_the_dashboard_check(home: Path, fake_keyring: FakeKeyring) -> None:
+    assert dashboard_line(home) == doctor.Result(
+        "fail", "Dashboard: not running, and it has never run"
+    )
+    conn = db.connect(home)
+    store.set_setting(conn, dashboard.PORT_SETTING, "8080")
+    store.beat(conn, "dashboard", 9, utc(2026, 12, 8, 15, 30))  # it started at 7:30 AM
+    store.beat(conn, "dashboard", 9, utc(2026, 12, 8, 15, 59, 58))
+    assert dashboard_line(home) == doctor.Result(
+        "ok", "Dashboard: running since Tue Dec 8, 7:30 AM, at http://127.0.0.1:8080"
+    )
+    store.beat(conn, "dashboard", 9, utc(2026, 12, 8, 15, 50))  # then it died
+    conn.close()
+    assert dashboard_line(home) == doctor.Result(
+        "fail", "Dashboard: not running; it was last seen Tue Dec 8, 7:50 AM"
+    )
+
+
+def test_the_dashboard_is_checked_right_after_the_scheduler(
+    home: Path, fake_keyring: FakeKeyring
+) -> None:
+    labels = [r.text.split(":")[0] for r in doctor.checks(home, FakeClock(NOW))]
+    assert labels[labels.index("Scheduler") + 1] == "Dashboard"
+
+
+def test_recorded_problems_include_the_dashboard(home: Path, fake_keyring: FakeKeyring) -> None:
+    conn = db.connect(home)
+    store.set_setting(conn, dashboard.PROBLEM, "port 2287 could not be opened (OSError)")
+    store.set_setting(conn, keeper.DASHBOARD_PROBLEM, keeper.DASHBOARD_DID_NOT_START)
+    conn.close()
+    texts = [(r.level, r.text) for r in doctor.checks(home, FakeClock(NOW))]
+    assert ("fail", "The dashboard reported: port 2287 could not be opened (OSError)") in texts
+    assert ("fail", "The keep-alive reported: the dashboard did not start") in texts
 
 
 def test_a_heartbeat_an_hour_ahead_is_not_a_running_scheduler(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]

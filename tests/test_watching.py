@@ -43,7 +43,7 @@ from tests.helpers import (
     scheduler_with,
     wait_until,
 )
-from tests.test_keeper import started
+from tests.test_keeper import dashboard_running, started
 
 RESTARTING = "The scheduler is stopping. The keep-alive starts it again within 5 minutes.\n"
 
@@ -724,6 +724,7 @@ def test_the_keeper_emails_by_itself_once_when_it_cannot_start_the_scheduler(hom
 
 def test_the_keepers_email_says_what_and_when(home, monkeypatch):
     clk = FakeClock(local(8))
+    dashboard_running(home, clk.now())  # so no wait for a dashboard moves the clock on
     sent: list[tuple[str, str]] = []
 
     def send(conn, subject, body):
@@ -1345,6 +1346,7 @@ def test_after_restart_there_is_no_heartbeat_so_the_keeper_starts_the_scheduler_
     assert store.heartbeat(conn, "scheduler") is None
     conn.close()
     clk = FakeClock(SystemClock().now())
+    dashboard_running(home, clk.now())
     spawn = started(home, clk)
     keeper.run(home, clk, spawn=spawn, sleep=advance(clk), send=lambda *a: None)
     assert len(spawn.calls) == 1
@@ -1405,6 +1407,7 @@ def test_a_restart_the_keeper_brings_back_after_five_minutes_sends_nothing(home)
     clk = FakeClock(local(5))
     stopped_for_a_restart(home, clk, job("a", command="x", start=at("08:45")))
     clk.set(local(5, 5))  # the keep-alive's next pass, five minutes later
+    dashboard_running(home, clk.now())  # it brings back the scheduler only
 
     def brings_it_back(args: list[str], log: Path) -> proc.Spawned:
         scheduler_again(home, clock=clk, spawn=fake_spawn).tick()  # the scheduler it starts
