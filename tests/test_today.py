@@ -1,0 +1,116 @@
+from dataclasses import replace
+
+from cats_eye import alerts, db, store, today
+from cats_eye.model import Check, Run, RunState, State
+from tests.builders import LA, World, at, job, local
+from tests.cli_helpers import morning_in_the_database, save_try, saved
+
+
+def test_todays_rows(home):  # the morning from the forecast tests, saved to the database
+    conn = morning_in_the_database(home)
+    assert today.rows(conn, local(9, 30), LA) == [
+        today.Row("5:30 AM to 6:12 AM", "Build", "succeeded (42m)"),
+        today.Row("6:00 AM to 6:01 AM", "Download", "not yet (1m)"),
+        today.Row("8:45 AM", "Refresh", "running, ends about 10:02 AM"),
+        today.Row("10:02 AM", "Publish", "planned, waits its turn, ends about 10:04 AM"),
+        today.Row("10:04 AM", "Report", "planned, no estimate yet"),
+        today.Row("12:00 PM", "Download", "planned, ends about 12:01 PM"),
+        today.Row("6:00 PM", "Download", "planned, ends about 6:01 PM"),
+        today.Row("", "Load", "after Download"),
+    ]
+
+
+def test_the_header_says_what_needs_attention(home):
+    conn = morning_in_the_database(home)
+    alerts.record(conn, "failed", 1, "refresh", "s", "b", local(9))
+    alerts.send_pending(conn, local(9))
+    lines = today.header(conn, local(9, 30), LA)
+    assert lines[0] == "Tuesday, December 8. 1 running, 1 waiting."
+    assert "The scheduler is not running." in lines
+    assert "1 alert has not been sent: mail is not set up." in lines
+
+
+def test_several_unsent_alerts_are_counted(home):
+    conn = morning_in_the_database(home)
+    for run_id in (1, 2):
+        alerts.record(conn, "failed", run_id, "refresh", "s", "b", local(9))
+    alerts.send_pending(conn, local(9))
+    assert "2 alerts have not been sent: mail is not set up." in today.header(
+        conn, local(9, 30), LA
+    )
+
+
+def test_a_scheduler_that_beat_a_moment_ago_is_running(home):
+    conn = morning_in_the_database(home)
+    store.beat(conn, "scheduler", 1, local(9, 29, 1))
+    assert "The scheduler is not running." not in today.header(conn, local(9, 30), LA)
+    store.beat(conn, "scheduler", 1, local(9, 29))  # 60 seconds old
+    assert "The scheduler is not running." in today.header(conn, local(9, 30), LA)
+
+
+def test_a_scheduler_heartbeat_ahead_of_the_clock_is_running_only_when_a_moment_ahead(home):
+    conn = morning_in_the_database(home)  # the clock was set back after these beats
+    store.beat(conn, "scheduler", 1, local(9, 30, 5))
+    assert "The scheduler is not running." not in today.header(conn, local(9, 30), LA)
+    store.beat(conn, "scheduler", 1, local(10, 30))
+    assert "The scheduler is not running." in today.header(conn, local(9, 30), LA)
+
+
+def test_the_header_names_the_problems_the_parts_reported(home):
+    conn = morning_in_the_database(home)
+    store.beat(conn, "scheduler", 1, local(9, 30))
+    store.set_setting(conn, "scheduler.problem", "the scheduler could not work out what to start")
+    store.set_setting(conn, "keeper.problem", "the scheduler did not start")
+    assert today.header(conn, local(9, 30), LA) == [
+        "Tuesday, December 8. 1 running, 1 waiting.",
+        "The scheduler reported a problem: the scheduler could not work out what to start.",
+        "The keep-alive reported a problem: the scheduler did not start.",
+    ]
+
+
+def test_a_skipped_run_shows_its_due_time_and_why(home):
+    w = World(job("build", start=at("08:00")), start=local(7))
+    assert w.request("skip", "build") is None
+    conn = saved(home, w)
+    assert today.rows(conn, local(7), LA) == [
+        today.Row("8:00 AM", "Build", "skipped: skipped by the owner")
+    ]
+
+
+def test_a_run_waiting_for_its_check_shows_its_due_time(home):
+    w = World(job("a", start=at("08:45"), waits_for=Check("ready")), start=local(7))
+    w.to(local(8, 45))
+    conn = saved(home, w, {"a": 600})
+    assert today.rows(conn, local(8, 46), LA) == [today.Row("8:45 AM", "A", "waiting for a check")]
+    assert today.header(conn, local(8, 46), LA)[0] == "Tuesday, December 8. 0 running, 1 waiting."
+
+
+def test_a_run_on_its_second_try_is_judged_from_that_try(home):
+    a = replace(job("a", start=at("08:00"), usual_length_s=600), on_since=local(7))
+    run = Run(
+        -1,
+        "a",
+        "schedule",
+        local(8),
+        RunState.RUNNING,
+        local(8),
+        slot=local(8),
+        started_at=local(8),
+        tries_used=2,
+        beat_at=local(8, 25),
+    )
+    conn = db.connect(home)
+    with db.transaction(conn):
+        ids = store.save_state(
+            conn,
+            State({}, (), (), local(7), local(7)),
+            State({"a": a}, (run,), (), local(8), local(8)),
+            local(8),
+        )
+    first = store.add_try(conn, ids[-1], 1, local(8), "output/1/try-1.log")
+    store.end_try(conn, first, local(8, 15), 3, "failed")
+    save_try(conn, replace(run, started_at=local(8, 20)), ids[-1], number=2)
+    # Judged from 8:00 it has run 25 minutes of a 10-minute job; from 8:20 it ends at 8:30.
+    assert today.rows(conn, local(8, 25), LA) == [
+        today.Row("8:00 AM", "A", "running, ends about 8:30 AM")
+    ]

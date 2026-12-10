@@ -45,6 +45,14 @@ def test_a_failed_transaction_is_rolled_back(home):
     assert not conn.in_transaction
 
 
+def test_the_bodys_error_is_not_hidden_when_the_transaction_has_already_ended(home):
+    conn = db.connect(home)
+    with pytest.raises(RuntimeError, match="boom"), db.transaction(conn):
+        conn.execute("ROLLBACK")
+        raise RuntimeError("boom")
+    assert not conn.in_transaction
+
+
 def test_a_run_slot_is_unique_per_job_but_free_without_a_slot(home):
     conn = db.connect(home)
     insert = (
@@ -91,6 +99,44 @@ def test_a_database_from_a_newer_cats_eye_is_refused(home):
     db.connect(home).execute("PRAGMA user_version = 99")
     with pytest.raises(db.NewerDatabase):
         db.connect(home)
+
+
+def test_blocks_inside_a_transaction_commit_together(home):
+    writer, reader = db.connect(home), db.connect(home)
+    with db.transaction(writer):
+        with db.transaction(writer):
+            writer.execute("INSERT INTO settings VALUES ('a', '1')")
+        assert writer.in_transaction  # the inner block did not commit
+        with db.transaction(writer):
+            writer.execute("INSERT INTO settings VALUES ('b', '2')")
+        assert reader.execute("SELECT count(*) FROM settings").fetchone()[0] == 0
+    assert reader.execute("SELECT count(*) FROM settings").fetchone()[0] == 2
+    assert not writer.in_transaction
+
+
+def test_an_error_after_an_inner_block_rolls_back_both(home):
+    conn = db.connect(home)
+    with pytest.raises(RuntimeError, match="boom"), db.transaction(conn):
+        with db.transaction(conn):
+            conn.execute("INSERT INTO settings VALUES ('a', '1')")
+        with db.transaction(conn):
+            conn.execute("INSERT INTO settings VALUES ('b', '2')")
+            raise RuntimeError("boom")
+    assert conn.execute("SELECT count(*) FROM settings").fetchone()[0] == 0
+    assert not conn.in_transaction
+
+
+def test_a_failed_commit_leaves_the_connection_usable(home):
+    conn, other = db.connect(home), db.connect(home)
+    with pytest.raises(sqlite3.IntegrityError), db.transaction(conn):
+        conn.execute("PRAGMA defer_foreign_keys = ON")  # the broken link is found at COMMIT
+        conn.execute(
+            "INSERT INTO tries (run_id, number, started_at, output) VALUES (99, 1, 'x', 'y')"
+        )
+    assert not conn.in_transaction
+    with db.transaction(conn):
+        conn.execute("INSERT INTO settings VALUES ('a', '1')")
+    assert other.execute("SELECT count(*) FROM settings").fetchone()[0] == 1
 
 
 # ---------------------------------------------------------------- schema versions

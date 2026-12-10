@@ -1,0 +1,170 @@
+"""What an alert says, and the store of alerts waiting to be sent. An alert carries the job's
+name, what happened, when and the exit code, and never a job's output or data."""
+
+import sqlite3
+from collections.abc import Callable, Sequence
+from datetime import datetime, timedelta, tzinfo
+
+from cats_eye import db, mail
+from cats_eye.clock import Clock, from_text, show, show_time, to_text
+from cats_eye.model import WORDS, Job, Run, RunState, Try
+
+RETRY_S = 300
+KINDS = frozenset({"failed", "interrupted", "rerun", "late", "check"})
+_WITH_JOBS_AFTER = frozenset({"failed", "interrupted", "check"})
+
+
+def _first_line(kind: str, name: str, run: Run, tz: tzinfo) -> tuple[str, str]:
+    """The subject's ending and the first line of the body."""
+    if kind == "failed":
+        if run.state is RunState.TIMED_OUT:
+            return "timed out", f"{name} ran longer than its limit and was stopped."
+        return "failed", f"{name} failed."
+    if kind == "interrupted":
+        return (
+            "was interrupted",
+            f"{name} was interrupted. Its result is unknown, and it was not run again.",
+        )
+    if kind == "rerun":
+        return "was interrupted", f"{name} was interrupted. It is being run again."
+    if kind == "late":
+        state = (
+            RunState.WAITING_CHECK if run.state is RunState.WAITING_CHECK else RunState.WAITING_TURN
+        )
+        due = show_time(run.due_at, tz)
+        return "has not started", f"{name} was due at {due} and is still {WORDS[state]}."
+
+    return "was skipped", f"{name} was skipped because its check did not pass in time."
+
+
+def compose(
+    kind: str,
+    job: Job,
+    run: Run,
+    tries: Sequence[Try],
+    tz: tzinfo,
+    *,
+    not_run_after: int = 0,
+    when: datetime | None = None,
+) -> tuple[str, str]:
+    """The subject and body of one alert. It reads nothing but its arguments."""
+    if kind not in KINDS:
+        raise ValueError(f"unknown alert kind: {kind}")
+    name = " ".join(job.name.split())  # one line, so a name cannot add mail headers
+    ending, first = _first_line(kind, name, run, tz)
+    lines = [first]
+    moment = when or run.ended_at
+    if moment is not None:
+        lines.append(f"When: {show(moment, tz)}")
+    if tries and tries[-1].exit_code is not None:
+        lines.append(f"Exit code: {tries[-1].exit_code}")
+    if len(tries) > 1:
+        lines.append(f"Tries: {len(tries)}")
+    if kind in _WITH_JOBS_AFTER and not_run_after > 0:
+        noun = "job" if not_run_after == 1 else "jobs"
+        lines.append(f"{not_run_after} {noun} after it did not run.")
+    return f"cats-eye: {name} {ending}", "\n".join(lines) + "\n"
+
+
+def fallback(kind: str, job_key: str, job_name: str, when: datetime, tz: tzinfo) -> tuple[str, str]:
+    """The subject and body for an alert `compose` could not write, or whose job or run could
+    not be found, so the event is still told. Built from safe parts only."""
+    name = " ".join(job_name.split()) or job_key  # one line, so a name cannot add mail headers
+    return (
+        f"cats-eye: {name} needs attention",
+        f"Something happened to {name} ({kind}) at {show(when, tz)}, "
+        "but cats-eye could not describe it.\n"
+        f"Run: python -m cats_eye runs {job_key}\n",
+    )
+
+
+def scheduler_error(when: datetime, tz: tzinfo) -> tuple[str, str]:
+    """The subject and body of the one alert sent when the scheduler starts failing to work out
+    what to start."""
+    return (
+        "cats-eye: the scheduler hit an error",
+        f"The scheduler could not work out what to start at {show(when, tz)}. "
+        "Jobs may not start until this is fixed.\n"
+        "Run: python -m cats_eye doctor\n",
+    )
+
+
+def record(
+    conn: sqlite3.Connection,
+    kind: str,
+    run_id: int | None,
+    job_key: str | None,
+    subject: str,
+    body: str,
+    now: datetime,
+) -> bool:
+    """Keep an alert to send. False when that event was already recorded for that run."""
+    with db.transaction(conn):
+        added = conn.execute(
+            "INSERT OR IGNORE INTO alerts (kind, run_id, job_key, created_at, subject, body) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (kind, run_id, job_key, to_text(now), subject, body),
+        )
+    return added.rowcount == 1
+
+
+def _reason(error: Exception) -> str:
+    text = " ".join(str(error).split())[:300]
+    return text or type(error).__name__
+
+
+def send_pending(
+    conn: sqlite3.Connection,
+    now: datetime,
+    *,
+    send: Callable[[sqlite3.Connection, str, str], None] = mail.send_now,
+    clock: Clock | None = None,
+) -> int:
+    """Send each alert that is waiting, fewest tries first, then oldest. Returns how many were
+    sent.
+
+    The first failure ends the pass and is kept on that alert. Every alert still waiting gets
+    its next try RETRY_S after the moment of the failure (the clock's time when one is given,
+    else `now`). Until then no alert is tried, one recorded since included, so a mail server
+    that does not answer costs at most one slow failure per RETRY_S. A wait whose failure is
+    later than `now` is over: the clock was set back. An alert the server keeps refusing drops
+    behind newer ones instead of holding them back. A failure to send never raises."""
+    due = conn.execute(
+        "SELECT * FROM alerts WHERE sent_at IS NULL ORDER BY attempts, id"
+    ).fetchall()
+    waits = {from_text(row["next_try_at"]) for row in due if row["next_try_at"] is not None}
+    if any(wait - timedelta(seconds=RETRY_S) <= now < wait for wait in waits):
+        return 0
+    sent = 0
+    for row in due:
+        try:
+            send(conn, row["subject"], row["body"])
+        except Exception as error:
+            failed_at = clock.now() if clock is not None else now
+            next_try = to_text(failed_at + timedelta(seconds=RETRY_S))
+            with db.transaction(conn):
+                conn.execute(
+                    "UPDATE alerts SET attempts = attempts + 1, last_error = ? WHERE id = ?",
+                    (_reason(error), row["id"]),
+                )
+                conn.execute("UPDATE alerts SET next_try_at = ? WHERE sent_at IS NULL", (next_try,))
+            return sent
+        else:
+            with db.transaction(conn):
+                conn.execute(
+                    "UPDATE alerts SET sent_at = ?, last_error = NULL, next_try_at = NULL "
+                    "WHERE id = ? AND sent_at IS NULL",
+                    (to_text(now), row["id"]),
+                )
+            sent += 1
+    return sent
+
+
+def waiting(conn: sqlite3.Connection) -> tuple[int, str | None]:
+    """How many alerts are unsent, and the latest error of any of them."""
+    count = conn.execute("SELECT COUNT(*) FROM alerts WHERE sent_at IS NULL").fetchone()[0]
+    error = conn.execute(
+        "SELECT last_error FROM alerts WHERE sent_at IS NULL AND last_error IS NOT NULL "
+        "ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    return count, None if error is None else error["last_error"]
