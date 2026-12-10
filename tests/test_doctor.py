@@ -1,5 +1,6 @@
 import re
 import smtplib
+import subprocess
 import sys
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -247,13 +248,22 @@ def test_a_data_folder_that_cannot_be_written_fails_without_stopping_the_rest(  
 # The two Windows-only checks, with a stand-in for the programs they run.
 
 
-def _windows_run(signature: str = "Valid", task: str | None = GOOD):  # type: ignore[no-untyped-def]
+def _windows_run(  # type: ignore[no-untyped-def]
+    signature: str = "Valid",
+    task: str | None = GOOD,
+    *,
+    code: int = 0,
+    error: Exception | None = None,
+):
+    """`code` is what Windows PowerShell ends with; `error` is raised in place of starting it."""
     calls: list[list[str]] = []
 
     def run(args):  # type: ignore[no-untyped-def]
         calls.append(list(args))
         if Path(args[0]).name == "powershell.exe":
-            return 0, signature.encode()
+            if error is not None:
+                raise error
+            return code, signature.encode()
         if task is None:
             return 1, b"ERROR: The system cannot find the file specified."
         return 0, ('<?xml version="1.0" encoding="UTF-16"?>\r\n' + task).encode()
@@ -306,15 +316,36 @@ def test_an_unsigned_python_fails(home: Path, fake_keyring) -> None:  # type: ig
 def test_a_signature_check_that_gave_no_answer_is_not_called_unsigned(  # type: ignore[no-untyped-def]
     home: Path, fake_keyring
 ) -> None:
-    def run(args):  # type: ignore[no-untyped-def]
-        if Path(args[0]).name == "powershell.exe":
-            return 1, b""  # Windows PowerShell could not load the command: an error and no status
-        return 0, ('<?xml version="1.0" encoding="UTF-16"?>\r\n' + GOOD).encode()
-
+    # Windows PowerShell could not load the command: an error and no status.
+    run = _windows_run(signature="", code=1)
     results = doctor.checks(home, FakeClock(NOW), platform="win32", run=run)
     (sig,) = [r for r in results if r.text.startswith("Python signature")]
     assert sig.level == "warn" and "could not be checked" in sig.text
     assert "not signed" not in sig.text and "exit code 1" in sig.text
+
+
+def test_a_status_that_was_printed_counts_even_when_powershell_ends_with_an_error(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring
+) -> None:
+    run = _windows_run(signature="NotSigned\r\n", code=1)
+    results = doctor.checks(home, FakeClock(NOW), platform="win32", run=run)
+    (sig,) = [r for r in results if r.text.startswith("Python signature")]
+    assert sig.level == "fail" and "not signed (status: NotSigned)" in sig.text
+
+
+@pytest.mark.parametrize(
+    "error",
+    [OSError("this program is blocked"), subprocess.TimeoutExpired("powershell.exe", 30)],
+    ids=["blocked", "too slow"],
+)
+def test_a_powershell_that_did_not_run_is_not_called_an_unsigned_python(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring, error: Exception
+) -> None:
+    run = _windows_run(error=error)
+    results = doctor.checks(home, FakeClock(NOW), platform="win32", run=run)
+    (sig,) = [r for r in results if r.text.startswith("Python signature")]
+    assert sig.level == "warn" and "could not be checked" in sig.text
+    assert type(error).__name__ in sig.text and "not signed" not in sig.text
 
 
 def test_a_program_is_started_without_the_module_folders_of_powershell_7(
@@ -346,7 +377,8 @@ def test_a_program_that_cannot_run_becomes_a_failed_check(home: Path, fake_keyri
 
     results = doctor.checks(home, FakeClock(NOW), platform="win32", run=broken)
     failed = {r.text.split(":")[0] for r in results if r.level == "fail"}
-    assert {"Python signature", "Keep-alive task"} <= failed
+    # The task could not be looked at, so it fails. The signature is only unknown: a warning.
+    assert "Keep-alive task" in failed and "Python signature" not in failed
 
 
 # The command.

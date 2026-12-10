@@ -171,21 +171,31 @@ def _signature(run: Run, platform: str) -> list[Result]:
     path = sys.executable.replace("'", "''")
     command = f"(Get-AuthenticodeSignature -LiteralPath '{path}').Status"
     powershell = _windows_program("WindowsPowerShell", "v1.0", "powershell.exe")
-    code, out = run([powershell, "-NoProfile", "-Command", command])
-    status = _decode(out, platform).strip()
-    if code != 0 or not status:
+    # A check that could not be carried out says nothing about the Python: a warning. Only a
+    # status that Windows PowerShell printed can fail it.
+    try:
+        code, out = run([powershell, "-NoProfile", "-Command", command])
+    except (OSError, subprocess.TimeoutExpired) as error:
         return [
             _warn(
                 "Python signature: could not be checked "
-                f"(Windows PowerShell gave no answer, exit code {code})"
+                f"(Windows PowerShell did not run: {type(error).__name__})"
             )
         ]
-    if status == "Valid":
+    status = _decode(out, platform).strip()
+    if code == 0 and status == "Valid":
         return [_ok("Python signature: this Python is signed")]
+    if status and status != "Valid":
+        return [
+            _fail(
+                f"Python signature: this Python is not signed (status: {status}), "
+                "so the PC may block it; use the python.exe inside the virtual environment"
+            )
+        ]
     return [
-        _fail(
-            f"Python signature: this Python is not signed (status: {status}), "
-            "so the PC may block it; use the python.exe inside the virtual environment"
+        _warn(
+            "Python signature: could not be checked "
+            f"(Windows PowerShell gave no answer, exit code {code})"
         )
     ]
 
