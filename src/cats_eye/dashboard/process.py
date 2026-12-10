@@ -34,10 +34,11 @@ def run(
     """Serve the dashboard on `port` (else the saved one) until SIGINT or SIGTERM, until
     END_ASKED names this process, or until its server stops by itself (or max_loops, for tests).
 
-    0: it ended; 3: a dashboard is already running; 4: the PC's time zone could not be read;
-    5: the port could not be opened; 6: its server stopped by itself, and its heartbeat is gone so
-    the keep-alive starts a new one. For 5 and 6, PROBLEM says why until a start that opens the
-    port."""
+    0: it ended; 3: a dashboard is already running, on whatever port (nothing is changed); 4: the
+    PC's time zone could not be read; 5: the port could not be opened; 6: its server stopped by
+    itself. For 5 and 6, PROBLEM says why until a start that opens the port. An end asked for, by
+    a signal, or by its server stopping removes the heartbeat, so the keep-alive or a person can
+    start a new one at once."""
     home.mkdir(parents=True, exist_ok=True)
     try:
         tz = local_zone()
@@ -52,6 +53,9 @@ def run(
     _send_waitress_log_to(log)
     conn = db.connect(home)
     try:
+        if _another_is_running(conn, clock.now()):
+            print("The dashboard is already running.")
+            return 3
         port = port_of(conn) if port is None else port
         token, boot = os.urandom(32).hex(), os.urandom(8).hex()
         app = create_app(home, clock, tz, port=port, token=token, boot=boot)
@@ -86,17 +90,22 @@ def _refuse_if_taken(port: int) -> None:
     socket.create_server((HOST, port)).close()
 
 
-def _not_opened(
-    conn: sqlite3.Connection, log: logging.Logger, port: int, error: OSError, now: datetime
-) -> int:
-    """The port could not be opened: 3 when another dashboard is running (its heartbeat is
-    fresh), else 5, with the reason kept in PROBLEM."""
+def _another_is_running(conn: sqlite3.Connection, now: datetime) -> bool:
+    """Another process's dashboard heartbeat is fresh."""
     beat = store.heartbeat(conn, "dashboard")
-    if (
+    return (
         beat is not None
         and beat.pid != os.getpid()
         and scheduler.heartbeat_is_fresh(beat.beat_at, now)
-    ):
+    )
+
+
+def _not_opened(
+    conn: sqlite3.Connection, log: logging.Logger, port: int, error: OSError, now: datetime
+) -> int:
+    """The port could not be opened: 3 when another dashboard is running (one that started since
+    the check in `run`), else 5, with the reason kept in PROBLEM."""
+    if _another_is_running(conn, now):
         print("The dashboard is already running.")
         return 3
     problem = f"port {port} could not be opened ({type(error).__name__})"
@@ -172,13 +181,15 @@ def _serve(
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)  # type: ignore[arg-type]
-        _end_serving(server, serving)
-        if asked:
+        if stopped:  # said before the close is tried, so nothing in the close can keep it unsaid
+            _say_the_server_stopped(conn, log, ended_by[0] if ended_by else None)
+        _end_serving(server, serving, log)
+        if not stopped and (asked or stopping):
+            # Once the port is closed, so a dashboard started as the heartbeat goes finds it free.
             with db.transaction(conn):
                 store.clear_heartbeat(conn, "dashboard")
-                store.set_setting(conn, END_ASKED, None)
-        elif stopped:
-            _say_the_server_stopped(conn, log, ended_by[0] if ended_by else None)
+                if asked:
+                    store.set_setting(conn, END_ASKED, None)
         log.info("ended%s", " when asked" if asked else "")
 
 
@@ -199,21 +210,33 @@ def _say_the_server_stopped(
     print(f"The dashboard ended: {problem}.")
 
 
-def _end_serving(server: Any, serving: threading.Thread) -> None:
+def _end_serving(server: Any, serving: threading.Thread, log: logging.Logger) -> None:
     """Close the server, and every connection still open, and let its worker threads go.
 
     The closing is done in the server's own loop, through its trigger: a loop that waits on a
     socket another thread closed fails, and a browser keeps its connection open. The loop ends
-    once nothing is left open."""
+    once nothing is left open. An error while closing is logged by its class name only and the
+    end goes on: the trigger itself would log an error that reached it with its text."""
     from waitress import wasyncore
 
-    def close() -> None:
-        server.close()  # the listening socket and the trigger
-        wasyncore.close_all(server._map)  # the connections
+    failed: list[Exception] = []
 
-    if serving.is_alive():
-        server.trigger.pull_trigger(close)
-        serving.join(END_WAIT_S)
-    else:
-        close()
-    server.task_dispatcher.shutdown()
+    def close() -> None:
+        try:
+            server.close()  # the listening socket and the trigger
+        except Exception as error:
+            failed.append(error)
+        # Every connection, and whatever the close left: once nothing is left the loop ends.
+        wasyncore.close_all(server._map, ignore_all=True)
+
+    try:
+        if serving.is_alive():
+            server.trigger.pull_trigger(close)
+            serving.join(END_WAIT_S)
+        else:
+            close()
+        server.task_dispatcher.shutdown()
+    except Exception as error:
+        failed.append(error)
+    for error in failed:
+        log.error("could not close its server (%s)", type(error).__name__)

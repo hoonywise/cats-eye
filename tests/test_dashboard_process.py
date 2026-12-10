@@ -1,3 +1,4 @@
+import logging
 import os
 import signal
 import socket
@@ -16,7 +17,7 @@ import waitress
 
 from cats_eye import db, paths, scheduler, store
 from cats_eye.clock import FakeClock, to_text
-from cats_eye.dashboard import END_ASKED, PORT_SETTING, PROBLEM, address, process
+from cats_eye.dashboard import END_ASKED, HOST, PORT_SETTING, PROBLEM, address, process
 from tests.builders import local
 from tests.dash_helpers import free_port
 from tests.helpers import wait_until
@@ -134,15 +135,35 @@ def test_it_beats_every_five_seconds(home):
 REAL_CREATE_SERVER = waitress.create_server  # pyright: ignore[reportAttributeAccessIssue]
 
 
-def _servers_whose_loop_is(loop: Callable[[], None]) -> Callable[..., Any]:
-    """A stand-in for `waitress.create_server`: a real server, whose loop is `loop` instead."""
+def _stand_in(
+    made: list[Any],
+    *,
+    run: Callable[[], None] | None = None,
+    close: Callable[[], None] | None = None,
+) -> Callable[..., Any]:
+    """A stand-in for `waitress.create_server`: a real server, kept in `made`, whose `run` or
+    `close` is the one given instead."""
 
     def making(app: Any, **kwargs: Any) -> Any:
         server: Any = REAL_CREATE_SERVER(app, **kwargs)
-        server.run = loop
+        made.append(server)
+        if run is not None:
+            server.run = run
+        if close is not None:
+            server.close = close
         return server
 
     return making
+
+
+def _really_close(server: Any) -> None:
+    """Close a server whose own `close` was replaced: its port and its trigger."""
+    type(server).close(server)
+    server.task_dispatcher.shutdown()
+
+
+def _cannot_close() -> None:
+    raise OSError("secret-text")
 
 
 def test_a_server_that_fails_ends_the_dashboard_and_says_why(
@@ -151,7 +172,7 @@ def test_a_server_that_fails_ends_the_dashboard_and_says_why(
     def fails() -> None:
         raise RuntimeError("secret-text")
 
-    monkeypatch.setattr(waitress, "create_server", _servers_whose_loop_is(fails))
+    monkeypatch.setattr(waitress, "create_server", _stand_in([], run=fails))
     port = free_port()
     assert run_once(home, port=port, max_loops=50) == 6
     assert _setting(home, PROBLEM) == "its server stopped (RuntimeError)"
@@ -165,7 +186,7 @@ def test_a_server_that_fails_ends_the_dashboard_and_says_why(
 def test_a_server_that_stops_by_itself_ends_the_dashboard(
     home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
-    monkeypatch.setattr(waitress, "create_server", _servers_whose_loop_is(lambda: None))
+    monkeypatch.setattr(waitress, "create_server", _stand_in([], run=lambda: None))
     assert run_once(home, port=free_port(), max_loops=50) == 6
     assert _setting(home, PROBLEM) == "its server stopped"
     assert _heartbeat(home) is None
@@ -173,6 +194,39 @@ def test_a_server_that_stops_by_itself_ends_the_dashboard(
     monkeypatch.setattr(waitress, "create_server", REAL_CREATE_SERVER)
     assert run_once(home, port=free_port(), max_loops=1) == 0
     assert _setting(home, PROBLEM) is None
+
+
+def test_a_server_that_cannot_be_closed_still_ends_and_says_so(
+    home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    made: list[Any] = []
+    stand_in = _stand_in(made, run=lambda: None, close=_cannot_close)
+    monkeypatch.setattr(waitress, "create_server", stand_in)
+    assert run_once(home, port=free_port(), max_loops=50) == 6
+    assert _setting(home, PROBLEM) == "its server stopped"
+    assert _heartbeat(home) is None
+    printed = capsys.readouterr()
+    log = (paths.logs_dir(home) / "dashboard.log").read_text(encoding="utf-8")
+    assert "could not close its server (OSError)" in log
+    assert "secret-text" not in log + printed.out + printed.err
+    _really_close(made[0])
+
+
+def test_a_server_that_cannot_be_closed_still_ends_when_asked(
+    home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """Here the closing is done in the server's own loop, whose trigger would log the error's
+    text if the error reached it."""
+    made: list[Any] = []
+    monkeypatch.setattr(waitress, "create_server", _stand_in(made, close=_cannot_close))
+    with a_dashboard(home, port=free_port()) as dash:
+        assert dash.end() == 0
+    assert _heartbeat(home) is None
+    printed = capsys.readouterr()
+    log = (paths.logs_dir(home) / "dashboard.log").read_text(encoding="utf-8")
+    assert "could not close its server (OSError)" in log
+    assert "secret-text" not in log + printed.out + printed.err
+    _really_close(made[0])
 
 
 def test_it_listens_on_the_local_address_only(home, monkeypatch: pytest.MonkeyPatch):
@@ -247,6 +301,52 @@ def test_a_second_dashboard_says_one_is_running(home, capsys: pytest.CaptureFixt
     assert beat is not None and beat.pid == os.getpid() + 1  # left as it was
 
 
+def test_a_second_dashboard_on_another_port_is_refused(
+    home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    clk = FakeClock(START)
+    other = os.getpid() + 1
+    with closing(db.connect(home)) as conn:
+        store.beat(conn, "dashboard", other, clk.now() - timedelta(seconds=4))
+        before = store.heartbeat(conn, "dashboard")
+    assert before is not None
+    _set(home, END_ASKED, _asked_to_end(before))
+    made: list[Any] = []
+    monkeypatch.setattr(waitress, "create_server", _stand_in(made))
+    assert run_once(home, clk, port=free_port(), max_loops=1) == 3
+    assert capsys.readouterr().out == "The dashboard is already running.\n"
+    assert made == []
+    assert _heartbeat(home) == before
+    assert _setting(home, END_ASKED) == _asked_to_end(before)
+    assert _setting(home, PROBLEM) is None
+
+
+def test_a_port_held_by_waitress_itself_is_found(home):
+    """Waitress sets SO_REUSEADDR on its socket: on Windows the case the port check exists for."""
+
+    def app(environ: Any, start_response: Any) -> list[bytes]:
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return [b"held"]
+
+    port = free_port()
+    held: Any = REAL_CREATE_SERVER(app, host=HOST, port=port)  # made, not run: it listens
+    try:
+        assert run_once(home, port=port, max_loops=1) == 5
+    finally:
+        held.close()
+        held.task_dispatcher.shutdown()
+    problem = _setting(home, PROBLEM)
+    assert problem is not None and problem.startswith(f"port {port} could not be opened")
+
+
+def test_waitress_s_own_log_lines_reach_the_dashboard_log(home):
+    with a_dashboard(home, port=free_port()) as dash:
+        dash.wait_until_beating()
+        logging.getLogger("waitress").warning("a line from waitress itself")
+    log = (paths.logs_dir(home) / "dashboard.log").read_text(encoding="utf-8")
+    assert "a line from waitress itself" in log
+
+
 def test_a_port_in_use_with_a_silent_dashboard_is_a_problem(home):
     clk = FakeClock(START)
     with closing(db.connect(home)) as conn:
@@ -265,7 +365,7 @@ def test_the_saved_port_is_used(home):
         assert _fetch(address(port) + "/") == 200
 
 
-def test_sigterm_ends_it_keeping_its_heartbeat_and_handlers_are_put_back(home):
+def test_sigterm_ends_it_removing_its_heartbeat_and_handlers_are_put_back(home):
     before = signal.getsignal(signal.SIGTERM)
     slept: list[float] = []
 
@@ -277,7 +377,7 @@ def test_sigterm_ends_it_keeping_its_heartbeat_and_handlers_are_put_back(home):
     assert process.run(home, FakeClock(START), port=free_port(), sleep=sleep) == 0
     assert len(slept) == 2
     assert signal.getsignal(signal.SIGTERM) == before
-    assert _heartbeat(home) is not None
+    assert _heartbeat(home) is None  # a start right after it is not refused as a second one
 
 
 def test_without_the_time_zone_it_does_not_start(
