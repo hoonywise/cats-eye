@@ -31,11 +31,13 @@ def run(
     sleep: Callable[[float], None] = time.sleep,
     max_loops: int | None = None,
 ) -> int:
-    """Serve the dashboard on `port` (else the saved one) until SIGINT or SIGTERM, or until
-    END_ASKED names this process (or max_loops, for tests).
+    """Serve the dashboard on `port` (else the saved one) until SIGINT or SIGTERM, until
+    END_ASKED names this process, or until its server stops by itself (or max_loops, for tests).
 
     0: it ended; 3: a dashboard is already running; 4: the PC's time zone could not be read;
-    5: the port could not be opened (PROBLEM says so until a start that opens it)."""
+    5: the port could not be opened; 6: its server stopped by itself, and its heartbeat is gone so
+    the keep-alive starts a new one. For 5 and 6, PROBLEM says why until a start that opens the
+    port."""
     home.mkdir(parents=True, exist_ok=True)
     try:
         tz = local_zone()
@@ -113,7 +115,8 @@ def _serve(
     sleep: Callable[[float], None],
     max_loops: int | None,
 ) -> int:
-    """Serve in a daemon thread; beat and look for an end request once a second, here."""
+    """Serve in a daemon thread; once a second, here, look for an end request, check that the
+    server still serves, and beat."""
     pid = os.getpid()
     started = clock.now()
     me = f"{pid}:{to_text(started)}"
@@ -125,9 +128,18 @@ def _serve(
         if store.get_setting(conn, END_ASKED) not in (None, me):
             store.set_setting(conn, END_ASKED, None)  # meant for a dashboard that has gone
     log.info("serving at %s", address(port))
-    serving = threading.Thread(target=server.run, name="dashboard server", daemon=True)
+    ended_by: list[Exception] = []  # the error the server's loop ended with, if any
+
+    def serve() -> None:
+        try:
+            server.run()
+        except Exception as error:  # kept for the main loop to report
+            ended_by.append(error)
+
+    serving = threading.Thread(target=serve, name="dashboard server", daemon=True)
     stopping = False
     asked = False
+    stopped = False  # its server stopped by itself
 
     def stop(signum: int, frame: FrameType | None) -> None:
         nonlocal stopping
@@ -142,18 +154,21 @@ def _serve(
         last_beat = started
         loops = 0
         while not stopping and (max_loops is None or loops < max_loops):
+            if store.get_setting(conn, END_ASKED) == me:
+                asked = True
+                break
+            if not serving.is_alive():  # a dashboard that serves nothing must not look alive
+                stopped = True
+                break
             now = clock.now()
             # Also when the clock stepped back, so a beat is never held up by it.
             if now < last_beat or now - last_beat >= timedelta(seconds=BEAT_EVERY_S):
                 store.beat(conn, "dashboard", pid, now)
                 last_beat = now
-            if store.get_setting(conn, END_ASKED) == me:
-                asked = True
-                break
             loops += 1
             if not stopping and (max_loops is None or loops < max_loops):
                 sleep(1)
-        return 0
+        return 6 if stopped else 0
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)  # type: ignore[arg-type]
@@ -162,7 +177,26 @@ def _serve(
             with db.transaction(conn):
                 store.clear_heartbeat(conn, "dashboard")
                 store.set_setting(conn, END_ASKED, None)
+        elif stopped:
+            _say_the_server_stopped(conn, log, ended_by[0] if ended_by else None)
         log.info("ended%s", " when asked" if asked else "")
+
+
+def _say_the_server_stopped(
+    conn: sqlite3.Connection, log: logging.Logger, error: Exception | None
+) -> None:
+    """Its server stopped by itself: PROBLEM says so, and the heartbeat goes, so the keep-alive
+    starts a new dashboard. The log gets the error's class name and where it was raised, never
+    its text."""
+    problem = "its server stopped" + ("" if error is None else f" ({type(error).__name__})")
+    with db.transaction(conn):
+        store.clear_heartbeat(conn, "dashboard")
+        store.set_setting(conn, PROBLEM, problem)
+    if error is None:
+        log.error("ended: %s", problem)
+    else:
+        log.error("ended: %s\n%s", problem, logs.where(error))
+    print(f"The dashboard ended: {problem}.")
 
 
 def _end_serving(server: Any, serving: threading.Thread) -> None:

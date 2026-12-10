@@ -1,6 +1,7 @@
 """A rotating log file per part of cats-eye."""
 
 import logging
+import traceback
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -26,3 +27,10 @@ def setup(home: Path, part: str) -> logging.Logger:
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
     logger.addHandler(handler)
     return logger
+
+
+def where(error: BaseException) -> str:
+    """The lines an error passed through, as file, line and function, for a log: not the error's
+    text, nor the source lines, which can quote it."""
+    frames = traceback.extract_tb(error.__traceback__)
+    return "\n".join(f"  {frame.filename}:{frame.lineno} in {frame.name}" for frame in frames)

@@ -4,7 +4,7 @@ import socket
 import threading
 import time
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -129,6 +129,50 @@ def test_it_beats_every_five_seconds(home):
     beat = _heartbeat(home)
     assert beat is not None
     assert (beat.started_at, beat.beat_at) == (START, START + timedelta(seconds=5))
+
+
+REAL_CREATE_SERVER = waitress.create_server  # pyright: ignore[reportAttributeAccessIssue]
+
+
+def _servers_whose_loop_is(loop: Callable[[], None]) -> Callable[..., Any]:
+    """A stand-in for `waitress.create_server`: a real server, whose loop is `loop` instead."""
+
+    def making(app: Any, **kwargs: Any) -> Any:
+        server: Any = REAL_CREATE_SERVER(app, **kwargs)
+        server.run = loop
+        return server
+
+    return making
+
+
+def test_a_server_that_fails_ends_the_dashboard_and_says_why(
+    home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    def fails() -> None:
+        raise RuntimeError("secret-text")
+
+    monkeypatch.setattr(waitress, "create_server", _servers_whose_loop_is(fails))
+    port = free_port()
+    assert run_once(home, port=port, max_loops=50) == 6
+    assert _setting(home, PROBLEM) == "its server stopped (RuntimeError)"
+    assert _heartbeat(home) is None  # so the keep-alive starts a new one
+    assert capsys.readouterr().out == "The dashboard ended: its server stopped (RuntimeError).\n"
+    log = (paths.logs_dir(home) / "dashboard.log").read_text(encoding="utf-8")
+    assert "RuntimeError" in log and "secret-text" not in log
+    socket.create_server(("127.0.0.1", port)).close()  # the server was closed as usual
+
+
+def test_a_server_that_stops_by_itself_ends_the_dashboard(
+    home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    monkeypatch.setattr(waitress, "create_server", _servers_whose_loop_is(lambda: None))
+    assert run_once(home, port=free_port(), max_loops=50) == 6
+    assert _setting(home, PROBLEM) == "its server stopped"
+    assert _heartbeat(home) is None
+    assert capsys.readouterr().out == "The dashboard ended: its server stopped.\n"
+    monkeypatch.setattr(waitress, "create_server", REAL_CREATE_SERVER)
+    assert run_once(home, port=free_port(), max_loops=1) == 0
+    assert _setting(home, PROBLEM) is None
 
 
 def test_it_listens_on_the_local_address_only(home, monkeypatch: pytest.MonkeyPatch):

@@ -10,7 +10,8 @@ from cats_eye import store
 HOST = "127.0.0.1"
 DEFAULT_PORT = 2287
 PORT_SETTING = "dashboard.port"
-PROBLEM = "dashboard.problem"  # why the dashboard could not start; unset after a good start
+# why the dashboard could not start, or why its server stopped; unset after a good start
+PROBLEM = "dashboard.problem"
 # "<pid>:<started_at as clock.to_text>": that dashboard should end
 END_ASKED = "dashboard.end_asked"
 BEAT_EVERY_S = 5

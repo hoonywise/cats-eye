@@ -9,7 +9,6 @@ The rules hold for every answer, the files under /static/ and the errors include
   its text or a traceback."""
 
 import hmac
-import traceback
 from datetime import tzinfo
 from pathlib import Path
 
@@ -43,13 +42,6 @@ def _named(host: str, port: int) -> str:
 def _same(given: str, token: str) -> bool:
     # As bytes: compare_digest refuses text that is not ASCII, and a header can hold any.
     return hmac.compare_digest(given.encode(), token.encode())
-
-
-def _where(error: BaseException) -> str:
-    """The lines an error passed through, as file, line and function: not its text, nor the
-    source lines, which can quote it."""
-    frames = traceback.extract_tb(error.__traceback__)
-    return "\n".join(f"  {frame.filename}:{frame.lineno} in {frame.name}" for frame in frames)
 
 
 def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, boot: str) -> Flask:
@@ -90,7 +82,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             request.method,
             request.path,
             type(error).__name__,
-            _where(error),
+            logs.where(error),
         )
         if request.path.startswith("/api/"):
             return {"error": FAILED}, 500
