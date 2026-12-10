@@ -14,6 +14,7 @@ from pathlib import Path
 from cats_eye import (
     __version__,
     ask,
+    dashboard,
     db,
     doctor,
     jobsfile,
@@ -37,6 +38,15 @@ SAY_WAITING_AFTER_S = 3.0  # `restart` says it is waiting once it has waited thi
 
 def _scheduler(args: argparse.Namespace) -> int:
     return scheduler.run(paths.home(str(args.home) if args.home else None), args.clock)
+
+
+def _dashboard(args: argparse.Namespace) -> int:
+    # Imported here, so Flask and Waitress are needed by this command only.
+    from cats_eye.dashboard import process
+
+    return process.run(
+        paths.home(str(args.home) if args.home else None), args.clock, port=args.port
+    )
 
 
 def _keeper(args: argparse.Namespace) -> int:
@@ -79,6 +89,20 @@ def _port(text: str) -> int:
     if not 1 <= number <= 65535:
         raise argparse.ArgumentTypeError("a port is a number from 1 to 65535")
     return number
+
+
+def _dashboard_port(args: argparse.Namespace) -> int:
+    """Show the dashboard's address, or save another port for it to use from its next start."""
+    with _database(args) as conn:
+        if args.number is None:
+            print(f"The dashboard is at {dashboard.address(dashboard.port_of(conn))}")
+            return 0
+        store.set_setting(conn, dashboard.PORT_SETTING, str(args.number))
+    print(
+        f"The dashboard will be at {dashboard.address(args.number)} once it restarts. "
+        "Run: python -m cats_eye restart dashboard"
+    )
+    return 0
 
 
 def _mail_set(args: argparse.Namespace) -> int:
@@ -468,6 +492,14 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("keeper", help="start the scheduler if it is not running").set_defaults(
         func=_keeper
     )
+    dashboard_parser = commands.add_parser("dashboard", help="run the dashboard")
+    dashboard_parser.add_argument(
+        "--port", type=_port, help="listen on this port for this run only (it is not saved)"
+    )
+    dashboard_parser.set_defaults(func=_dashboard)
+    port = commands.add_parser("port", help="show the dashboard's address, or change its port")
+    port.add_argument("number", nargs="?", type=_port, help="the port to use from its next start")
+    port.set_defaults(func=_dashboard_port)
     run = commands.add_parser("run", help="run one try of a run (the scheduler starts this)")
     run.add_argument("run_id", type=int)
     run.set_defaults(func=_run)

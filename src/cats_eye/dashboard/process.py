@@ -1,0 +1,185 @@
+"""The dashboard process: the web server in a thread, the heartbeat, and ending when asked.
+
+Only the `dashboard` command imports this, and Flask and Waitress are imported inside `run`, so
+every other part of cats-eye works without them."""
+
+import logging
+import os
+import signal
+import socket
+import sqlite3
+import threading
+import time
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import FrameType
+from typing import Any
+
+from cats_eye import db, logs, scheduler, store
+from cats_eye.clock import Clock, local_zone, to_text
+from cats_eye.dashboard import BEAT_EVERY_S, END_ASKED, HOST, PROBLEM, address, port_of
+
+END_WAIT_S = 5  # how long an ending dashboard waits for its server's loop to close
+
+
+def run(
+    home: Path,
+    clock: Clock,
+    *,
+    port: int | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    max_loops: int | None = None,
+) -> int:
+    """Serve the dashboard on `port` (else the saved one) until SIGINT or SIGTERM, or until
+    END_ASKED names this process (or max_loops, for tests).
+
+    0: it ended; 3: a dashboard is already running; 4: the PC's time zone could not be read;
+    5: the port could not be opened (PROBLEM says so until a start that opens it)."""
+    home.mkdir(parents=True, exist_ok=True)
+    try:
+        tz = local_zone()
+    except Exception:  # tzlocal raises several kinds of error
+        print(scheduler.NO_ZONE)
+        return 4
+    import waitress
+
+    from cats_eye.dashboard.app import create_app
+
+    log = logs.setup(home, "dashboard")
+    _send_waitress_log_to(log)
+    conn = db.connect(home)
+    try:
+        port = port_of(conn) if port is None else port
+        token, boot = os.urandom(32).hex(), os.urandom(8).hex()
+        app = create_app(home, clock, tz, port=port, token=token, boot=boot)
+        try:
+            _refuse_if_taken(port)
+            # typeshed's stub for waitress leaves out the create_server the package exports.
+            server = waitress.create_server(app, host=HOST, port=port, threads=4)  # pyright: ignore[reportAttributeAccessIssue]
+        except OSError as error:
+            return _not_opened(conn, log, port, error, clock.now())
+        return _serve(conn, log, server, port, clock, sleep, max_loops)
+    finally:
+        conn.close()
+
+
+def _send_waitress_log_to(log: logging.Logger) -> None:
+    """Waitress's own messages go to the dashboard's log. There is no access log."""
+    waitress_log = logging.getLogger("waitress")
+    waitress_log.setLevel(logging.INFO)
+    waitress_log.propagate = False
+    for handler in log.handlers:
+        if handler not in waitress_log.handlers:
+            waitress_log.addHandler(handler)
+
+
+def _refuse_if_taken(port: int) -> None:
+    """Raise OSError when another socket holds the port.
+
+    Waitress sets SO_REUSEADDR, which on Windows lets a socket bind a port another one is
+    listening on, so its own bind would not fail there. `socket.create_server` sets it only where
+    it means "past a closed connection's wait" (not on Windows), so it fails on a port in use on
+    every system. It is closed at once, before Waitress opens the port."""
+    socket.create_server((HOST, port)).close()
+
+
+def _not_opened(
+    conn: sqlite3.Connection, log: logging.Logger, port: int, error: OSError, now: datetime
+) -> int:
+    """The port could not be opened: 3 when another dashboard is running (its heartbeat is
+    fresh), else 5, with the reason kept in PROBLEM."""
+    beat = store.heartbeat(conn, "dashboard")
+    if (
+        beat is not None
+        and beat.pid != os.getpid()
+        and scheduler.heartbeat_is_fresh(beat.beat_at, now)
+    ):
+        print("The dashboard is already running.")
+        return 3
+    problem = f"port {port} could not be opened ({type(error).__name__})"
+    store.set_setting(conn, PROBLEM, problem)
+    log.error("could not start: %s", problem)
+    print(f"The dashboard could not start: {problem}.")
+    return 5
+
+
+def _serve(
+    conn: sqlite3.Connection,
+    log: logging.Logger,
+    server: Any,
+    port: int,
+    clock: Clock,
+    sleep: Callable[[float], None],
+    max_loops: int | None,
+) -> int:
+    """Serve in a daemon thread; beat and look for an end request once a second, here."""
+    pid = os.getpid()
+    started = clock.now()
+    me = f"{pid}:{to_text(started)}"
+    with db.transaction(conn):
+        store.set_setting(conn, PROBLEM, None)
+        # This process starts now, even when an earlier one that had its process id left a beat.
+        store.clear_heartbeat(conn, "dashboard")
+        store.beat(conn, "dashboard", pid, started)
+        if store.get_setting(conn, END_ASKED) not in (None, me):
+            store.set_setting(conn, END_ASKED, None)  # meant for a dashboard that has gone
+    log.info("serving at %s", address(port))
+    serving = threading.Thread(target=server.run, name="dashboard server", daemon=True)
+    stopping = False
+    asked = False
+
+    def stop(signum: int, frame: FrameType | None) -> None:
+        nonlocal stopping
+        stopping = True
+
+    previous: dict[int, object] = {}
+    try:
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                previous[sig] = signal.signal(sig, stop)
+        serving.start()
+        last_beat = started
+        loops = 0
+        while not stopping and (max_loops is None or loops < max_loops):
+            now = clock.now()
+            # Also when the clock stepped back, so a beat is never held up by it.
+            if now < last_beat or now - last_beat >= timedelta(seconds=BEAT_EVERY_S):
+                store.beat(conn, "dashboard", pid, now)
+                last_beat = now
+            if store.get_setting(conn, END_ASKED) == me:
+                asked = True
+                break
+            loops += 1
+            if not stopping and (max_loops is None or loops < max_loops):
+                sleep(1)
+        return 0
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)  # type: ignore[arg-type]
+        _end_serving(server, serving)
+        if asked:
+            with db.transaction(conn):
+                store.clear_heartbeat(conn, "dashboard")
+                store.set_setting(conn, END_ASKED, None)
+        log.info("ended%s", " when asked" if asked else "")
+
+
+def _end_serving(server: Any, serving: threading.Thread) -> None:
+    """Close the server, and every connection still open, and let its worker threads go.
+
+    The closing is done in the server's own loop, through its trigger: a loop that waits on a
+    socket another thread closed fails, and a browser keeps its connection open. The loop ends
+    once nothing is left open."""
+    from waitress import wasyncore
+
+    def close() -> None:
+        server.close()  # the listening socket and the trigger
+        wasyncore.close_all(server._map)  # the connections
+
+    if serving.is_alive():
+        server.trigger.pull_trigger(close)
+        serving.join(END_WAIT_S)
+    else:
+        close()
+    server.task_dispatcher.shutdown()

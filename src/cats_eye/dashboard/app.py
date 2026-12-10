@@ -1,0 +1,107 @@
+"""The dashboard's web app: its security rules and its pages.
+
+The rules hold for every answer, the files under /static/ and the errors included:
+- the Host must be the local address on our port;
+- anything but GET and HEAD must carry the page's token and come from our own pages (Origin);
+  OPTIONS is always refused, as there is nothing to allow another site;
+- no answer lets another site read it or frame it, and none carries an Access-Control- header;
+- an error in a view is logged by its class name and where it was raised, and answered without
+  its text or a traceback."""
+
+import hmac
+import traceback
+from datetime import tzinfo
+from pathlib import Path
+
+from flask import Flask, Response, abort, render_template, request
+from flask.typing import ResponseReturnValue
+from werkzeug.exceptions import HTTPException
+
+from cats_eye import logs
+from cats_eye.clock import Clock
+from cats_eye.dashboard import HOST
+
+TOKEN_HEADER = "X-Cats-Eye-Token"
+FAILED = "Something went wrong. The dashboard log has details."
+_EVERY_ANSWER = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Content-Security-Policy": (
+        "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    ),
+}
+
+
+def _named(host: str, port: int) -> str:
+    """The host and port as a browser sends them in Host and Origin: without port 80, which is
+    http's own (Werkzeug drops it from `request.host` too)."""
+    return host if port == 80 else f"{host}:{port}"
+
+
+def _same(given: str, token: str) -> bool:
+    # As bytes: compare_digest refuses text that is not ASCII, and a header can hold any.
+    return hmac.compare_digest(given.encode(), token.encode())
+
+
+def _where(error: BaseException) -> str:
+    """The lines an error passed through, as file, line and function: not its text, nor the
+    source lines, which can quote it."""
+    frames = traceback.extract_tb(error.__traceback__)
+    return "\n".join(f"  {frame.filename}:{frame.lineno} in {frame.name}" for frame in frames)
+
+
+def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, boot: str) -> Flask:
+    """The app for a dashboard on `port` whose pages carry `token`. `boot` names this start of the
+    dashboard."""
+    log = logs.setup(home, "dashboard")
+    app = Flask(__name__)
+    app.debug = False  # never on, whatever FLASK_DEBUG says
+    hosts = {_named(name, port) for name in (HOST, "localhost")}
+    origins = {f"http://{host}" for host in hosts}
+
+    @app.before_request
+    def guard() -> None:
+        if request.host not in hosts:
+            abort(403)
+        if request.method in ("GET", "HEAD"):
+            return
+        if (
+            request.method == "OPTIONS"
+            or not _same(request.headers.get(TOKEN_HEADER, ""), token)
+            or request.headers.get("Origin") not in origins
+        ):
+            abort(403)
+
+    @app.after_request
+    def headers(response: Response) -> Response:
+        response.headers.update(_EVERY_ANSWER)
+        static = request.path.startswith("/static/")
+        response.headers["Cache-Control"] = "no-cache" if static else "no-store"
+        return response
+
+    @app.errorhandler(Exception)
+    def failed(error: Exception) -> ResponseReturnValue:
+        if isinstance(error, HTTPException):  # 403, 404 and the like are answers, not errors
+            return error
+        log.error(
+            "%s %s failed: %s\n%s",
+            request.method,
+            request.path,
+            type(error).__name__,
+            _where(error),
+        )
+        if request.path.startswith("/api/"):
+            return {"error": FAILED}, 500
+        return render_template("error.html", message=FAILED), 500
+
+    @app.context_processor
+    def page() -> dict[str, str]:
+        return {"token": token}
+
+    @app.get("/")
+    def home_page() -> str:
+        return render_template("base.html")
+
+    return app
