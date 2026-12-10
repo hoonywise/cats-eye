@@ -210,10 +210,10 @@ class _Day:
         self.ticks += 1
         if self.ticks > _MAX_STEPS:
             raise RuntimeError(f"the plan did not end within {_MAX_STEPS} steps, at {moment}")
-        # The jobs running with no expected end at the moment the tick drops a run. A run running
-        # when the tick starts still runs when it ends: the plan's runs end only in `play`, and
-        # none is interrupted (`_kept_alive`). A run that starts in the tick was still waiting
-        # when the tick dropped a run, since turns come after the drops, so it is not counted.
+        # The jobs running with no expected end before the tick. `rules._turns` gives no turn while
+        # an ended run is still unhandled, and once a turn is given nothing new ends within that
+        # tick (the plan's runs end only in `play`). So a run that is running at the end of the
+        # tick but was waiting before it started after every drop of the tick, and is not counted.
         known = {r.id for r in self.state.runs}
         endless = {
             r.job_key

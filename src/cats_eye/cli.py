@@ -303,15 +303,15 @@ def _carry_out(
     args: argparse.Namespace,
     conn: sqlite3.Connection,
     request: Request,
-    said: Callable[[State, State], list[str]],
+    sentences: Callable[[State, State], list[str]],
 ) -> int:
-    """Send the request; print `said(before, after)` when it is done, and the reason when it is
+    """Send the request; print `sentences(before, after)` when it is done, and the reason when it is
     not. `before` and `after` are the state loaded before the request was sent and once it was
     done."""
     before = store.load_state(conn, args.clock.now())
     outcome, reason = ask.send(conn, _home(args), request, args.clock, _zone(args))
     if outcome == "done":
-        for line in said(before, store.load_state(conn, args.clock.now())):
+        for line in sentences(before, store.load_state(conn, args.clock.now())):
             print(line)
         return 0
     return _not_done(request, outcome, reason)
@@ -383,11 +383,11 @@ def _still_running(conn: sqlite3.Connection, before: store.Heartbeat | None) -> 
     if watched is None or answered is None or not _same_process(answered, watched):
         return None
     began = time.monotonic()
-    said = False
+    told = False
     while time.monotonic() - began < STOP_WAIT_S:
-        if not said and time.monotonic() - began >= SAY_WAITING_AFTER_S:
+        if not told and time.monotonic() - began >= SAY_WAITING_AFTER_S:
             print("Waiting for the scheduler to stop...", flush=True)
-            said = True
+            told = True
         time.sleep(ask.ASK_EVERY_S)
         beat = store.heartbeat(conn, "scheduler")
         if beat is None or not _same_process(beat, watched):

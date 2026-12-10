@@ -5,10 +5,9 @@ The command line and the dashboard both say these, so they are made here and now
 from collections.abc import Mapping
 from datetime import tzinfo
 
+from cats_eye import ask
 from cats_eye.clock import show, show_time
 from cats_eye.model import After, Change, Job, Request, State
-
-_NOW_OR_NEVER = frozenset({"run_now", "shutdown"})
 
 
 def _changes(state: State, job_key: str, kind: str) -> dict[int, Change]:
@@ -97,6 +96,6 @@ def not_done(request: Request, outcome: str, reason: str | None) -> tuple[str, i
         return f"Not done: {reason if reason.endswith('.') else reason + '.'}", 1
     if outcome == "not running":
         return "The scheduler is not running.", 1
-    if request.kind in _NOW_OR_NEVER:
+    if request.kind in ask.NOW_OR_NEVER:
         return "Not done: the scheduler did not answer.", 1
     return "Saved. The scheduler has not picked it up yet.", 0

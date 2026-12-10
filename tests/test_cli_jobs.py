@@ -1,7 +1,7 @@
 import json
 import threading
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -345,8 +345,9 @@ def _a_refresh_whose_first_try_failed(home: Path, *, final: str) -> None:
     assert first.started_at is not None and first.ended_at is not None
     store.end_try(conn, first.id, first.ended_at, 3, "failed")
     if final != "failed":
-        later = store.add_try(conn, run_id, 2, first.ended_at, f"output/{run_id}/try-2.log")
-        store.end_try(conn, later, first.ended_at, 0, final)
+        starts = first.ended_at + timedelta(minutes=1)
+        later = store.add_try(conn, run_id, 2, starts, f"output/{run_id}/try-2.log")
+        store.end_try(conn, later, starts + timedelta(minutes=1), 0, final)
     conn.close()
 
 
@@ -370,6 +371,21 @@ def test_jobs_list_shows_what_a_job_shares(home: Path, tmp_path: Path):
     warehouse = next(line for line in out if line.startswith("Warehouse build"))
     assert "   shares bi-token   " in dashboard
     assert "shares" not in warehouse
+
+
+def test_jobs_list_shows_a_shared_things_name(home: Path, tmp_path: Path):
+    folder = tmp_path / "work"
+    folder.mkdir()
+    text = EXAMPLE.replace("C:\\work\\warehouse", str(folder))
+    text = text.replace("C:\\work\\dashboards", str(folder))
+    text = text.replace("C:\\work\\vendor", str(folder))
+    text = text.replace("[shared.bi-token]", '[shared.bi-token]\nname = "BI token"')
+    path = tmp_path / "named.toml"
+    path.write_text(text)
+    assert run_cli(home, "jobs", "load", str(path))[0] == 0
+    out = run_cli(home, "jobs", "list")[1].splitlines()
+    dashboard = next(line for line in out if line.startswith("Dashboard refresh"))
+    assert "   shares BI token   " in dashboard
 
 
 def test_jobs_list_says_when_there_are_no_jobs(home: Path):

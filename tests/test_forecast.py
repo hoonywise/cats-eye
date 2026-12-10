@@ -444,6 +444,25 @@ def test_a_later_run_is_still_skipped_when_the_earlier_run_is_waiting():
     ]
 
 
+def test_a_later_run_is_still_skipped_when_the_earlier_run_is_waiting_and_the_plan_ticks_again():
+    w = World(
+        job("x", start=at("06:30"), shares=("t",)),
+        job("a", start=at("07:00", "12:00"), shares=("t",)),
+        job("z", start=at("13:00")),
+        start=local(6),
+    )
+    # As the test above, plus a run that is due after noon: the plan ticks again once A's 7:00
+    # run is running with no expected end, and the noon run, dropped in an earlier tick, must not
+    # be counted as planned anyway then.
+    items = forecast.plan(
+        w.state, local(6), local(23, 59), LA, {"x": 330 * MIN, "a": None, "z": 60}
+    )
+    assert [(i.state, i.start, i.note, i.due) for i in items if i.job_key == "a"] == [
+        ("planned", local(12), "no estimate yet", local(7)),
+        ("skipped", None, rules.STILL_BUSY, local(12)),
+    ]
+
+
 def test_a_later_run_is_planned_while_the_earlier_run_with_no_length_is_running():
     w = World(job("a", start=at("07:00", "12:00")), start=local(6))
     w.to(local(9, 30))
@@ -520,17 +539,22 @@ def test_the_jobs_after_a_run_asked_to_stop_are_skipped_in_the_plan():
     assert (plan["b"].state, plan["b"].note) == ("skipped", "A was stopped")
 
 
-def test_being_stopped_comes_before_every_other_note():
+def test_being_stopped_comes_before_no_estimate_yet():
     w = morning()
     assert w.request("stop", "refresh") is None
-    # At 10:30 Refresh is past its usual end; with no usual length it has no estimate.
-    late = forecast.plan(w.state, local(10, 30), local(11), LA, USUAL)
     unknown = forecast.plan(w.state, local(9, 30), local(11), LA, {**USUAL, "refresh": None})
-    assert [(i.end, i.note) for i in late if i.job_key == "refresh"] == [
-        (local(10, 30), "being stopped")
-    ]
     assert [(i.end, i.note) for i in unknown if i.job_key == "refresh"] == [
         (local(9, 30), "being stopped")
+    ]
+
+
+def test_a_run_past_its_usual_length_that_is_asked_to_stop_ends_now():
+    w = morning()
+    assert w.request("stop", "refresh") is None
+    # At 10:30 Refresh is past its usual end.
+    late = forecast.plan(w.state, local(10, 30), local(11), LA, USUAL)
+    assert [(i.end, i.note) for i in late if i.job_key == "refresh"] == [
+        (local(10, 30), "being stopped")
     ]
 
 
