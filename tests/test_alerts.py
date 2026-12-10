@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from cats_eye import alerts, db
+from cats_eye import alerts, db, mail
 from cats_eye.clock import FakeClock
 from cats_eye.model import Run, RunState, Try
 from tests.builders import LA, job, local
@@ -163,7 +163,7 @@ def test_a_send_that_fails_is_tried_again_later(home: Path):
     alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 2))
 
     def broken(conn: object, subject: str, body: str) -> None:
-        raise OSError("no route to the mail server")
+        raise mail.SendFailed("no route to the mail server")
 
     assert alerts.send_pending(conn, local(10, 2), send=broken) == 0
     assert alerts.waiting(conn) == (1, "no route to the mail server")
@@ -200,7 +200,7 @@ def test_alerts_go_oldest_first_and_the_first_failure_ends_the_pass(home: Path):
     def send(c: object, subject: str, body: str) -> None:
         tried.append(subject)
         if subject == "second":
-            raise RuntimeError("rejected")
+            raise mail.SendFailed("rejected")
 
     assert alerts.send_pending(conn, local(11), send=send) == 1
     assert tried == ["first", "second"] and alerts.waiting(conn) == (2, "rejected")
@@ -215,7 +215,7 @@ def test_an_alert_the_server_keeps_refusing_drops_behind_newer_ones(home: Path):
 
     def send(c: object, subject: str, body: str) -> None:
         if subject == "refused":
-            raise RuntimeError("message refused")
+            raise mail.SendFailed("message refused")
         sent.append(subject)
 
     moment = local(10)
@@ -309,7 +309,18 @@ def test_the_last_error_is_always_a_line_of_text(home: Path):
         raise RuntimeError()
 
     alerts.send_pending(conn, local(10, 2), send=silent)
-    assert alerts.waiting(conn) == (1, "RuntimeError")
+    assert alerts.waiting(conn) == (1, "the email could not be sent (RuntimeError)")
+
+
+def test_an_unexpected_error_keeps_its_kind_and_never_its_text(home: Path):
+    conn = db.connect(home)
+    alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 2))
+
+    def leaky(c: object, subject: str, body: str) -> None:
+        raise RuntimeError("the server said: password=app-password-123")
+
+    alerts.send_pending(conn, local(10, 2), send=leaky)
+    assert alerts.waiting(conn) == (1, "the email could not be sent (RuntimeError)")
 
 
 def test_with_no_mail_settings_the_alert_is_kept(home: Path, fake_keyring: FakeKeyring):

@@ -1,17 +1,22 @@
-"""Load and save the state, and everything else the three processes share in the database.
+"""Load and save the state, and everything else the three processes share in the database; and
+the daily clean-up of what is past its time, run output included.
 
 Every writing function takes its own transaction (db.transaction), so call it outside one. The
 one exception is `save_state`: the caller holds the transaction, so that loading the state,
 running the rules and saving what changed happen as one step."""
 
 import json
+import logging
+import os
+import shutil
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, fields, replace
-from datetime import datetime
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
-from cats_eye import db, jobsfile
+from cats_eye import db, jobsfile, paths
 from cats_eye.clock import from_text, to_text
 from cats_eye.model import (
     ACTIVE,
@@ -23,6 +28,8 @@ from cats_eye.model import (
     State,
     Try,
 )
+
+_log = logging.getLogger("cats_eye.scheduler")  # clean_up runs in the scheduler, so its log
 
 
 @dataclass(frozen=True)
@@ -44,6 +51,12 @@ def beat(conn: sqlite3.Connection, part: str, pid: int, now: datetime) -> None:
             "pid = excluded.pid, beat_at = excluded.beat_at",
             (part, pid, to_text(now), to_text(now)),
         )
+
+
+def clear_heartbeat(conn: sqlite3.Connection, part: str) -> None:
+    """Forget a part's heartbeat, so a part that stopped on purpose no longer looks alive."""
+    with db.transaction(conn):
+        conn.execute("DELETE FROM heartbeats WHERE part = ?", (part,))
 
 
 def heartbeat(conn: sqlite3.Connection, part: str) -> Heartbeat | None:
@@ -354,9 +367,24 @@ def _change(row: sqlite3.Row) -> Change:
     )
 
 
-def _scheduled_through(conn: sqlite3.Connection, default: datetime) -> datetime:
+def scheduled_through(conn: sqlite3.Connection) -> datetime | None:
+    """The moment up to which the rules have made every run that came due; None before the
+    first saved tick."""
     text = get_setting(conn, "scheduled_through")
-    return default if text is None else from_text(text)
+    return None if text is None else from_text(text)
+
+
+def has_history(conn: sqlite3.Connection) -> bool:
+    """True once the scheduler has decided anything: `scheduled_through` is saved or a run
+    exists."""
+    if scheduled_through(conn) is not None:
+        return True
+    return conn.execute("SELECT 1 FROM runs LIMIT 1").fetchone() is not None
+
+
+def _scheduled_through(conn: sqlite3.Connection, default: datetime) -> datetime:
+    through = scheduled_through(conn)
+    return default if through is None else through
 
 
 def load_state(
@@ -429,7 +457,8 @@ def save_state(
     """Write what differs between `before` and `after`; the caller holds the transaction.
 
     Returns the real id of each run that came with a negative one and was saved (a change is
-    never referred to by its temporary id). A run is never deleted.
+    never referred to by its temporary id). It deletes no run: one that is only in `before` keeps
+    its row (only `clean_up` deletes runs, those that ended long ago).
     A job that is only in `before` is marked removed, and keeps its row for its history.
 
     A new run whose job already has a run for its slot is left unsaved, and so is each new run
@@ -502,6 +531,90 @@ def save_state(
             (to_text(after.scheduled_through),),
         )
     return ids
+
+
+# ---------------------------------------------------------------- clean-up
+
+RUNS_KEPT = timedelta(days=90)
+OUTPUT_KEPT = timedelta(days=30)
+ALERTS_KEPT = timedelta(days=90)
+REQUESTS_KEPT = timedelta(days=7)
+
+
+def clean_up(conn: sqlite3.Connection, home: Path, now: datetime) -> None:
+    """Remove what is past its time: the output folder of each run that ended more than 30 days
+    ago; each run that ended more than 90 days ago, with its tries; each sent alert made more than
+    90 days ago; each request answered or cancelled more than 7 days ago. A run that has not
+    ended, an alert not sent and a request still new are never touched.
+
+    A run keeps its row while its output folder is still there, so the folder is tried again
+    rather than left with no run to find it by. The newest run keeps its row too: SQLite gives a
+    deleted highest id again, and an old alert or folder would then belong to a new run. So does a
+    run whose jobs after it are not handled yet: the rules still need it."""
+    active = ", ".join(f"'{state.value}'" for state in sorted(ACTIVE))
+    old_output = conn.execute(
+        f"SELECT id FROM runs WHERE ended_at < ? AND state NOT IN ({active}) ORDER BY id",
+        (to_text(now - OUTPUT_KEPT),),
+    ).fetchall()
+    # Outside the transaction: removing folders can be slow, and must not hold the database.
+    gone = [row["id"] for row in old_output if _remove_output(home, row["id"])]
+    with db.transaction(conn):
+        # `id < newest`: the newest run is never deleted. SQLite gives the next run MAX(id) + 1,
+        # so deleting the highest id would hand that id to a new run, and an unsent alert of the
+        # old run (alerts_once on kind and run_id) would silently swallow the new run's alert, and
+        # an old output folder of that id would be taken as the new run's.
+        newest = conn.execute("SELECT MAX(id) FROM runs").fetchone()[0]
+        conn.executemany(
+            f"DELETE FROM runs WHERE id = ? AND id < ? AND ended_at < ? "
+            f"AND state NOT IN ({active}) AND followers_done = 1",
+            [(run_id, newest, to_text(now - RUNS_KEPT)) for run_id in gone],
+        )
+        conn.execute(
+            "DELETE FROM alerts WHERE sent_at IS NOT NULL AND created_at < ?",
+            (to_text(now - ALERTS_KEPT),),
+        )
+        # A cancelled request has no done_at: it was cancelled moments after it was made.
+        conn.execute(
+            "DELETE FROM requests WHERE state != 'new' AND COALESCE(done_at, created_at) < ?",
+            (to_text(now - REQUESTS_KEPT),),
+        )
+
+
+def _inside(folder: Path, path: Path) -> bool:
+    return path != folder and folder in path.parents
+
+
+def _remove_output(home: Path, run_id: int) -> bool:
+    """Remove `<home>/output/<run_id>`; True when it is not there any more. Nothing outside the
+    output folder is ever removed: a link there is removed itself, never what it points to, and a
+    folder is removed only when its real path is inside the output folder's real path. A folder
+    that cannot be removed is logged and kept."""
+    root = (home / "output").resolve()
+    path = paths.output_dir(home, run_id)
+    entry = path.parent.resolve() / path.name  # the folders above it followed, not the entry
+    if not _inside(root, entry):
+        _log.warning("the output of run %s is not inside %s, so it was left alone", run_id, root)
+        return False
+    try:
+        if not os.path.lexists(entry):
+            return True
+        if entry.is_symlink() or entry.is_junction():
+            entry.unlink()  # the link only
+            return True
+        real = entry.resolve()
+        if not _inside(root, real):
+            _log.warning(
+                "the output of run %s is not inside %s, so it was left alone", run_id, root
+            )
+            return False
+        if real.is_dir():
+            shutil.rmtree(real)
+        else:
+            real.unlink()
+    except OSError as error:
+        _log.warning("the output of run %s could not be removed: %s", run_id, error)
+        return False
+    return True
 
 
 def _change_values(change: Change) -> tuple[Any, ...]:

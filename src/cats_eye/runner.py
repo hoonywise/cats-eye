@@ -1,5 +1,8 @@
 """One try of one run: start the job's command, keep checking in, enforce the time limit, obey a
-stop request and record the result, even if the scheduler has died meanwhile."""
+stop request and record the result, even if the scheduler has died meanwhile.
+
+The time limit is measured on a monotonic clock: the clock the moments are stored on moves in
+whole seconds and can be stepped by a time sync, and neither may cut a run short."""
 
 import logging
 import os
@@ -26,13 +29,15 @@ def run(
     poll_every: float = 1.0,
     beat_every: float = 5.0,
     sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> int:
     """Run the try the run is on. 0 when the result was recorded; 1 when there was nothing to
-    run (no such run, not running, or a runner already took this try)."""
+    run (no such run, not running, or a runner already took this try). `monotonic` gives the
+    seconds the time limit is measured in."""
     log = logs.setup(home, "runner")
     conn = db.connect(home)
     try:
-        return _run(home, conn, run_id, clock, poll_every, beat_every, sleep, log)
+        return _run(home, conn, run_id, clock, poll_every, beat_every, sleep, monotonic, log)
     finally:
         conn.close()
 
@@ -45,6 +50,7 @@ def _run(
     poll_every: float,
     beat_every: float,
     sleep: Callable[[float], None],
+    monotonic: Callable[[], float],
     log: logging.Logger,
 ) -> int:
     with db.transaction(conn):
@@ -59,6 +65,7 @@ def _run(
         number = the_run.tries_used
         output = paths.output_dir(home, run_id) / f"try-{number}.log"
         started = clock.now()
+        began = monotonic()  # the time limit counts from here
         try:
             try_id = store.add_try(
                 conn, run_id, number, started, output.relative_to(home).as_posix()
@@ -92,7 +99,8 @@ def _run(
             run_id,
             number,
             job.too_long_s,
-            started,
+            began,
+            monotonic,
             clock,
             poll_every,
             beat_every,
@@ -156,14 +164,16 @@ def _watch(
     run_id: int,
     number: int,
     too_long_s: int | None,
-    started: datetime,
+    began: float,
+    monotonic: Callable[[], float],
     clock: Clock,
     poll_every: float,
     beat_every: float,
     sleep: Callable[[float], None],
     log: logging.Logger,
 ) -> Outcome | None:
-    """Wait for the command. None when the run has moved on (a heartbeat was refused)."""
+    """Wait for the command. None when the run has moved on (a heartbeat was refused). The time
+    limit counts from `began`, on `monotonic`."""
     last_beat = None  # None: the next poll beats
     first = _beat(conn, run_id, number, clock.now(), log)
     if first is False:
@@ -182,10 +192,10 @@ def _watch(
         if asked:
             child.kill_tree()
             return Outcome(child.poll(), False, True)
-        now = clock.now()
-        if too_long_s is not None and (now - started).total_seconds() >= too_long_s:
+        if too_long_s is not None and monotonic() - began >= too_long_s:
             child.kill_tree()
             return Outcome(child.poll(), True, False)
+        now = clock.now()
         if last_beat is None or (now - last_beat).total_seconds() >= beat_every:
             beat = _beat(conn, run_id, number, now, log)
             if beat is False:
@@ -219,7 +229,9 @@ def _finish(
                 store.end_try(conn, try_id, now, None, RunState.INTERRUPTED.value)
                 return "the run had moved on, so the try was ended as interrupted"
             fresh = store.get_run(conn, run_id)
-            assert fresh is not None  # runs are never deleted
+            # It was still running this try at its last beat, and the clean-up deletes only runs
+            # that ended long ago.
+            assert fresh is not None
             job = store.get_job(conn, fresh.job_key)
             assert job is not None  # a removed job keeps its row
             ended = rules.finish_try(

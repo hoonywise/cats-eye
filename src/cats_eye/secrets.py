@@ -1,5 +1,9 @@
 """The password store: the operating system's, through keyring. A password never goes into a
-log line or an error text."""
+log line or an error text.
+
+Any failure of the store is `Unavailable`, whether keyring raises one of its own errors or the
+store fails in its own words (Windows Credential Manager raises `pywintypes.error`). It names only
+the kind of error: the store's own text is never copied, since it could echo a secret."""
 
 from typing import Any
 
@@ -22,13 +26,13 @@ def _store() -> keyring.backend.KeyringBackend:
     global _configured
     try:
         current = keyring.get_keyring()
-    except keyring.errors.KeyringError as error:
+        if current is not _configured:
+            if hasattr(current, "persist"):
+                settable: Any = current  # `persist` is not on the base class
+                settable.persist = "local machine"
+            _configured = current
+    except Exception as error:
         raise Unavailable(f"the password store cannot be opened: {type(error).__name__}") from None
-    if current is not _configured:
-        if hasattr(current, "persist"):
-            settable: Any = current  # `persist` is not on the base class
-            settable.persist = "local machine"
-        _configured = current
     return current
 
 
@@ -42,7 +46,7 @@ def get(name: str) -> str | None:
     _store()
     try:
         return keyring.get_password(SERVICE, name)
-    except keyring.errors.KeyringError as error:
+    except Exception as error:
         raise Unavailable(f"the password store failed: {type(error).__name__}") from None
 
 
@@ -50,7 +54,7 @@ def put(name: str, value: str) -> None:
     _store()
     try:
         keyring.set_password(SERVICE, name, value)
-    except keyring.errors.KeyringError as error:
+    except Exception as error:
         raise Unavailable(f"the password store failed: {type(error).__name__}") from None
 
 
@@ -61,5 +65,5 @@ def forget(name: str) -> None:
         keyring.delete_password(SERVICE, name)
     except keyring.errors.PasswordDeleteError:
         pass
-    except keyring.errors.KeyringError as error:
+    except Exception as error:
         raise Unavailable(f"the password store failed: {type(error).__name__}") from None

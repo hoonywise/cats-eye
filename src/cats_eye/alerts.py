@@ -5,7 +5,7 @@ import sqlite3
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, tzinfo
 
-from cats_eye import db, mail
+from cats_eye import db, durations, mail, secrets
 from cats_eye.clock import Clock, from_text, show, show_time, to_text
 from cats_eye.model import WORDS, Job, Run, RunState, Try
 
@@ -89,6 +89,71 @@ def scheduler_error(when: datetime, tz: tzinfo) -> tuple[str, str]:
     )
 
 
+def compose_downtime(
+    down_from: datetime,
+    back_at: datetime,
+    missed: Sequence[tuple[Job, Run]],
+    late: Sequence[tuple[Job, Run]],
+    tz: tzinfo,
+) -> tuple[str, str]:
+    """The subject and body of the one alert after the scheduler was not running: how long, then
+    what was missed and what started late. A list that is empty has no line. Each job is named
+    once, in order of its earliest due time: `<name> (due <time>)` for one run, `<name> (<N>
+    runs, last due <time>)` for several. A time on another day than the one the scheduler came
+    back on shows its day."""
+    back_day = back_at.astimezone(tz).date()
+
+    def due(moment: datetime) -> str:
+        same_day = moment.astimezone(tz).date() == back_day
+        return show_time(moment, tz) if same_day else show(moment, tz)
+
+    def listed(pairs: Sequence[tuple[Job, Run]]) -> str:
+        by_job: dict[str, tuple[Job, list[datetime]]] = {}
+        for job, run in pairs:
+            by_job.setdefault(job.key, (job, []))[1].append(run.due_at)
+        ordered = sorted(by_job.values(), key=lambda entry: (min(entry[1]), entry[0].name))
+        parts = []
+        for job, dues in ordered:
+            name = " ".join(job.name.split())  # one line, so a name cannot add mail headers
+            if len(dues) == 1:
+                parts.append(f"{name} (due {due(dues[0])})")
+            else:
+                parts.append(f"{name} ({len(dues)} runs, last due {due(max(dues))})")
+        return ", ".join(parts)
+
+    lines = [f"cats-eye was not running from {show(down_from, tz)} to {show(back_at, tz)}."]
+    if missed:
+        lines.append(f"Missed: {listed(missed)}")
+    if late:
+        lines.append(f"Started late: {listed(late)}")
+    gap = durations.show(max(0, int((back_at - down_from).total_seconds())))
+    return f"cats-eye was not running for {gap}", "\n".join(lines) + "\n"
+
+
+def keepalive_quiet(last: datetime, tz: tzinfo) -> tuple[str, str]:
+    """The subject and body of the one alert sent when the keep-alive stops checking in."""
+    return (
+        "cats-eye: the keep-alive has stopped checking in",
+        f"The keep-alive last checked in at {show(last, tz)}. cats-eye will not come back after "
+        "the next restart of this PC until it is fixed.\n"
+        "Run: python -m cats_eye doctor\n",
+    )
+
+
+def clock_behind(through: datetime, now: datetime, tz: tzinfo) -> tuple[str, str]:
+    """The subject and body of the one alert sent when the PC's clock is found behind what
+    cats-eye has already planned. It says what is known, not which of the two causes it is: the
+    clock was ahead before, or it is behind now."""
+    return (
+        "cats-eye: the PC's clock went back, so scheduled jobs will not start",
+        f"The PC's clock now reads {show(now, tz)}. cats-eye had already planned every job up to "
+        f"{show(through, tz)}, so no scheduled job will start until the clock reaches it. Either "
+        "the clock was ahead before, or it is behind now.\n"
+        "A job can still be started by hand: python -m cats_eye run-now <job>\n"
+        "Run: python -m cats_eye doctor\n",
+    )
+
+
 def record(
     conn: sqlite3.Connection,
     kind: str,
@@ -109,8 +174,14 @@ def record(
 
 
 def _reason(error: Exception) -> str:
-    text = " ".join(str(error).split())[:300]
-    return text or type(error).__name__
+    """What is kept of a failure to send, on one line: the sentence of an error that is built
+    to be safe (mail's own and the password store's); of any other only its kind, since its text
+    could echo a password."""
+    if isinstance(error, mail.NotSetUp | mail.SendFailed | secrets.Unavailable):
+        text = " ".join(str(error).split())[:300]
+        if text:
+            return text
+    return f"the email could not be sent ({type(error).__name__})"
 
 
 def send_pending(
@@ -168,3 +239,9 @@ def waiting(conn: sqlite3.Connection) -> tuple[int, str | None]:
         "ORDER BY id DESC LIMIT 1"
     ).fetchone()
     return count, None if error is None else error["last_error"]
+
+
+def unsent_sentence(count: int, error: str | None) -> str:
+    """`1 alert has not been sent: <error>`, saying how many are waiting and the latest error."""
+    many = "1 alert has" if count == 1 else f"{count} alerts have"
+    return f"{many} not been sent" + (f": {error}" if error else "")

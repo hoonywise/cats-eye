@@ -310,6 +310,21 @@ class Lock:
             return None
         return cls(file)
 
+    @classmethod
+    def acquire_within(
+        cls, path: Path, seconds: float, every: float, sleep: Callable[[float], None]
+    ) -> Self | None:
+        """The lock, tried again every `every` seconds for up to `seconds` while another process
+        holds it; None when it still does. A command holds the scheduler's lock for a moment
+        while it carries out a request with no scheduler running."""
+        lock = cls.acquire(path)
+        for _ in range(round(seconds / every)):
+            if lock is not None:
+                break
+            sleep(every)
+            lock = cls.acquire(path)
+        return lock
+
     def release(self) -> None:
         if self._file.closed:
             return

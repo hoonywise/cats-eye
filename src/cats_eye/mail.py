@@ -85,6 +85,36 @@ def _failure(step: str, error: BaseException) -> SendFailed:
     return SendFailed(f"the email could not be sent ({kind}){_code(error)}")
 
 
+def _session(
+    settings: Settings,
+    password: str,
+    timeout: float,
+    smtp: Callable[..., Any] | None,
+    message: EmailMessage | None,
+) -> None:
+    """Connect, protect the connection, sign in, send `message` when there is one, and quit. Any
+    failure is a SendFailed whose text is safe to store and print."""
+    connection = None
+    step = "connect"
+    try:
+        connection = (smtp or smtplib.SMTP)(settings.server, settings.port, timeout=timeout)
+        step = "starttls"
+        connection.starttls(context=ssl.create_default_context())
+        step = "login"
+        connection.login(settings.user, password)
+        if message is not None:
+            step = "send"
+            connection.send_message(message)
+    except Exception as error:
+        raise _failure(step, error) from None
+    finally:
+        if connection is not None:
+            try:
+                connection.quit()
+            except Exception:
+                pass
+
+
 def send(
     settings: Settings,
     password: str,
@@ -100,24 +130,18 @@ def send(
     message["To"] = ", ".join(settings.to)
     message["Subject"] = subject
     message.set_content(body, charset="utf-8")
-    connection = None
-    step = "connect"
-    try:
-        connection = (smtp or smtplib.SMTP)(settings.server, settings.port, timeout=30)
-        step = "starttls"
-        connection.starttls(context=ssl.create_default_context())
-        step = "login"
-        connection.login(settings.user, password)
-        step = "send"
-        connection.send_message(message)
-    except Exception as error:
-        raise _failure(step, error) from None
-    finally:
-        if connection is not None:
-            try:
-                connection.quit()
-            except Exception:
-                pass
+    _session(settings, password, 30, smtp, message)
+
+
+def check_sign_in(
+    settings: Settings,
+    password: str,
+    *,
+    smtp: Callable[..., Any] | None = None,
+) -> None:
+    """Connect, protect the connection and sign in, sending nothing (15-second limit). A failure
+    is a SendFailed with the same safe sentences as `send`."""
+    _session(settings, password, 15, smtp, None)
 
 
 def send_now(

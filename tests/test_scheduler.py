@@ -712,12 +712,10 @@ def test_a_runner_that_cannot_be_started_is_tried_again_while_tries_are_left(
     run = latest(home, "a")
     assert (run.state, run.retry_at, run.tries_used) == (RunState.RETRYING, local(8, 5), 1)
     assert run.ended_at is None and run.holds == () and alert_kinds(home) == []
-    clk.set(local(8, 5))
-    s.tick()  # tried again, and again it cannot be started
+    pass_time(s, clk, 300)  # 08:05: tried again, and again it cannot be started
     run = latest(home, "a")
     assert (run.state, run.retry_at, run.tries_used) == (RunState.RETRYING, local(8, 10), 2)
-    clk.set(local(8, 10))
-    s.tick()  # no tries left
+    pass_time(s, clk, 300)  # 08:10: no tries left
     run = latest(home, "a")
     assert (run.state, run.tries_used, run.ended_at) == (RunState.FAILED, 3, local(8, 10))
     assert run.reason == "its runner could not be started: RuntimeError"

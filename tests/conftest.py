@@ -68,6 +68,30 @@ class FailingKeyring(keyring.backend.KeyringBackend):
         raise keyring.errors.KeyringError("broken")
 
 
+class RaisingKeyring(keyring.backend.KeyringBackend):
+    """A password store that fails in its own words: a plain Exception, not one of keyring's own
+    errors, as Windows Credential Manager fails through keyring (`pywintypes.error`). Its text
+    stands for one that could echo a secret, so it must never be copied anywhere. `asked` counts
+    the reads."""
+
+    priority = 1  # type: ignore[assignment]
+    SAID = "CredRead refused app-password-123"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.asked = 0
+
+    def get_password(self, service: str, username: str) -> str | None:
+        self.asked += 1
+        raise Exception(1312, "CredRead", self.SAID)
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        raise Exception(1312, "CredWrite", self.SAID)
+
+    def delete_password(self, service: str, username: str) -> None:
+        raise Exception(1312, "CredDelete", self.SAID)
+
+
 def _installed[T: keyring.backend.KeyringBackend](fake: T) -> Iterator[T]:
     previous = keyring.get_keyring()
     keyring.set_keyring(fake)
@@ -90,3 +114,8 @@ def fake_keyring_with_persist() -> Iterator[FakeKeyringWithPersist]:
 @pytest.fixture
 def failing_keyring() -> Iterator[FailingKeyring]:
     yield from _installed(FailingKeyring())
+
+
+@pytest.fixture
+def raising_keyring() -> Iterator[RaisingKeyring]:
+    yield from _installed(RaisingKeyring())

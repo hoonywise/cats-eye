@@ -4,6 +4,7 @@ was checked and a colon. `checks` never raises: an unexpected error becomes a fa
 import hashlib
 import os
 import re
+import smtplib
 import sqlite3
 import subprocess
 import sys
@@ -12,10 +13,11 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, tzinfo
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
-from cats_eye import db, durations, paths, secrets, store
-from cats_eye.clock import Clock, local_zone, show
+from cats_eye import alerts, db, durations, keeper, mail, paths, scheduler, secrets, store
+from cats_eye.clock import Clock, from_text, local_zone, show
+from cats_eye.model import After, Job
 from cats_eye.scheduler import heartbeat_is_fresh
 from cats_eye.setup_cmd import TASK_NAME
 
@@ -44,10 +46,16 @@ def default_run(args: Sequence[str]) -> tuple[int, bytes]:
 def _decode(data: bytes, platform: str) -> str:
     if platform == "win32":
         try:
-            return data.decode("oem")
+            return data.decode("oem", errors="replace")
         except LookupError:
             pass
     return data.decode("utf-8", errors="replace")
+
+
+def _windows_program(*parts: str) -> str:
+    """A program of Windows's own, by its full path: by a bare name Windows would look in the
+    current folder first."""
+    return str(Path(os.environ.get("SystemRoot", r"C:\Windows"), "System32", *parts))
 
 
 def _ok(text: str) -> Result:
@@ -159,7 +167,8 @@ def _signature(run: Run, platform: str) -> list[Result]:
         return []
     path = sys.executable.replace("'", "''")
     command = f"(Get-AuthenticodeSignature -LiteralPath '{path}').Status"
-    code, out = run(["powershell.exe", "-NoProfile", "-Command", command])
+    powershell = _windows_program("WindowsPowerShell", "v1.0", "powershell.exe")
+    code, out = run([powershell, "-NoProfile", "-Command", command])
     status = _decode(out, platform).strip()
     if code == 0 and status == "Valid":
         return [_ok("Python signature: this Python is signed")]
@@ -211,8 +220,14 @@ def _time_zone(tz: tzinfo | None) -> tuple[tzinfo, list[Result]]:
 
 
 def _scheduler(conn: sqlite3.Connection, clock: Clock, tz: tzinfo) -> list[Result]:
+    """A scheduler that stopped on purpose (`restart`) removed its heartbeat and recorded when it
+    stopped; with neither, no scheduler has ever run on this data folder."""
     beat = store.heartbeat(conn, "scheduler")
     if beat is None:
+        stopped = store.get_setting(conn, scheduler.STOPPED_AT)
+        if stopped is not None:
+            when = show(from_text(stopped), tz)
+            return [_fail(f"Scheduler: not running; it was stopped on purpose at {when}")]
         return [_fail("Scheduler: not running, and it has never run")]
     if heartbeat_is_fresh(beat.beat_at, clock.now()):
         return [_ok(f"Scheduler: running since {show(beat.started_at, tz)}")]
@@ -232,16 +247,13 @@ def _keeper(conn: sqlite3.Connection, clock: Clock, platform: str) -> list[Resul
     }.get(mode or "", "")
     text = f"Keep-alive: checked in {durations.show(age)} ago{suffix}"
     results = [_fail(text) if age >= KEEPER_SILENT_S else _ok(text)]
-    problem = store.get_setting(conn, "keeper.problem")
-    if problem:
-        results.append(_fail(f"Keep-alive: its last check found a problem: {problem}"))
     return results
 
 
 def _task(home: Path, run: Run, platform: str) -> list[Result]:
     if platform != "win32":
         return [_warn("Keep-alive task: the keep-alive is set up on Windows only for now")]
-    code, out = run(["schtasks", "/Query", "/TN", TASK_NAME, "/XML"])
+    code, out = run([_windows_program("schtasks.exe"), "/Query", "/TN", TASK_NAME, "/XML"])
     xml: str | None = None
     if code == 0:
         lines = _decode(out, platform).lstrip("﻿").splitlines()
@@ -271,6 +283,73 @@ def _password_store(conn: sqlite3.Connection) -> list[Result]:
     return [_fail(text)]
 
 
+_MAIL_SETUP = "run python -m cats_eye mail set"
+
+
+def check_mail(
+    settings: mail.Settings | None,
+    password: str | None,
+    *,
+    smtp: Callable[..., Any] = smtplib.SMTP,
+) -> list[Result]:
+    """Sign in to the mail server without sending anything. Only the safe sentences of
+    `mail.SendFailed` are shown: never the server's reply or the password."""
+    if settings is None:
+        return [_fail(f"Mail: it is not set up; {_MAIL_SETUP}")]
+    if not password:
+        return [_fail(f"Mail: the settings are saved but no password is stored; {_MAIL_SETUP}")]
+    try:
+        mail.check_sign_in(settings, password, smtp=smtp)
+    except mail.SendFailed as error:
+        return [_fail(f"Mail: {error}")]
+    return [_ok(f"Mail: signed in to {settings.server} as {settings.user}; nothing was sent")]
+
+
+def check_jobs(jobs: Mapping[str, Job]) -> list[Result]:
+    """Folders that are missing, and jobs that wait for a job that is off."""
+    if not jobs:
+        return [_warn("Jobs: none are loaded; run python -m cats_eye jobs load")]
+    results: list[Result] = []
+    for job in jobs.values():
+        if not Path(job.folder).is_dir():
+            results.append(_fail(f"The folder of {job.name} does not exist: {job.folder}"))
+        start = job.start
+        if isinstance(start, After) and start.job in jobs and not jobs[start.job].on:
+            results.append(_warn(f"{job.name} waits for a job that is off: {jobs[start.job].name}"))
+    if not results:
+        count = len(jobs)
+        results.append(_ok(f"Jobs: {count} {'job is' if count == 1 else 'jobs are'} loaded"))
+    return results
+
+
+def _mail(conn: sqlite3.Connection, smtp: Callable[..., Any]) -> list[Result]:
+    settings = mail.load(conn)
+    try:
+        password = secrets.get(mail.PASSWORD_NAME) if settings is not None else None
+    except secrets.Unavailable:
+        return [_fail("Mail: the password store cannot be read, so the password is not known")]
+    return check_mail(settings, password, smtp=smtp)
+
+
+def _unsent(conn: sqlite3.Connection) -> list[Result]:
+    count, error = alerts.waiting(conn)
+    return [_warn(alerts.unsent_sentence(count, error))] if count else []
+
+
+def _problems(conn: sqlite3.Connection) -> list[Result]:
+    results: list[Result] = []
+    for name, who in (
+        (keeper.PROBLEM, "keep-alive"),
+        (scheduler.PROBLEM, "scheduler"),
+        (scheduler.CLOCK_PROBLEM, "scheduler"),
+        (scheduler.KEEPALIVE_PROBLEM, "scheduler"),
+    ):
+        problem = store.get_setting(conn, name)
+        if problem:
+            results.append(_fail(f"The {who} reported: {problem}"))
+    return results
+
+
 def _safe(label: str, check: Callable[[], list[Result]]) -> list[Result]:
     try:
         return check()
@@ -286,6 +365,7 @@ def checks(
     run: Run = default_run,
     platform: str = sys.platform,
     env: Mapping[str, str] | None = None,
+    smtp: Callable[..., Any] = smtplib.SMTP,
 ) -> list[Result]:
     """Every check, in order."""
     zone, zone_results = _time_zone(tz)
@@ -312,6 +392,10 @@ def checks(
     needs_db("Keep-alive", lambda conn: _keeper(conn, clock, platform))
     results += _safe("Keep-alive task", lambda: _task(home, run, platform))
     needs_db("Password store", _password_store)
+    needs_db("Mail", lambda conn: _mail(conn, smtp))
+    needs_db("Jobs", lambda conn: check_jobs(store.jobs(conn)))
+    needs_db("Unsent alerts", _unsent)
+    needs_db("Recorded problems", _problems)
     for conn in conn_box:
         conn.close()
     return results

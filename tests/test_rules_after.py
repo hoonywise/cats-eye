@@ -1125,3 +1125,12 @@ def test_a_reload_with_no_jobs_file_is_refused():
 def test_shutdown_is_accepted_and_changes_nothing():
     w = World(job("a", start=at("08:00")), start=local(7))
     assert rules.request(w.state, Request("shutdown"), w.now, LA, live=True) == (w.state, None)
+
+
+def test_shutdown_is_refused_when_no_scheduler_is_running():
+    # A command that carries out the requests itself must not answer another command's restart.
+    w = World(job("a", start=at("08:00")), start=local(7))
+    assert rules.request(w.state, Request("shutdown"), w.now, LA, live=False) == (
+        w.state,
+        "the scheduler is not running",
+    )

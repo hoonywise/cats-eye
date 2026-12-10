@@ -1,12 +1,18 @@
 import re
+import smtplib
 import sys
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import keyring
 import pytest
 
-from cats_eye import cli, db, doctor, secrets, store
+from cats_eye import alerts, cli, db, doctor, mail, scheduler, secrets, store
 from cats_eye.clock import FakeClock, utc
+from tests.builders import after, job, local
+from tests.conftest import FakeKeyring, RaisingKeyring
+from tests.helpers import FakeSMTP
+from tests.test_mail import GMAIL
 
 NOW = utc(2026, 12, 8, 16)
 
@@ -116,6 +122,27 @@ def test_a_scheduler_not_seen_for_a_while_is_not_running(home: Path, fake_keyrin
     assert "not running" in scheduler.text and "7:50 AM" in scheduler.text
 
 
+def scheduler_line(home: Path) -> doctor.Result:
+    results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
+    (line,) = [r for r in results if r.text.startswith("Scheduler:")]
+    return line
+
+
+def test_a_data_folder_where_no_scheduler_ever_ran(home: Path, fake_keyring: FakeKeyring) -> None:
+    assert scheduler_line(home) == doctor.Result(
+        "fail", "Scheduler: not running, and it has never run"
+    )
+
+
+def test_a_scheduler_stopped_on_purpose_says_when(home: Path, fake_keyring: FakeKeyring) -> None:
+    conn = db.connect(home)  # what a scheduler leaves when it stops for `restart`: no heartbeat
+    store.set_setting(conn, scheduler.STOPPED_AT, "2026-12-08T15:58:00Z")
+    conn.close()
+    assert scheduler_line(home) == doctor.Result(
+        "fail", "Scheduler: not running; it was stopped on purpose at Tue Dec 8, 7:58 AM"
+    )
+
+
 def test_a_heartbeat_an_hour_ahead_is_not_a_running_scheduler(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
     conn = db.connect(home)  # it beat while the clock ran an hour fast; the clock was set right
     store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 17))
@@ -170,6 +197,23 @@ def test_a_password_store_that_cannot_be_used_is_a_plain_failure(
     assert "Traceback" not in store_result.text and "KeyringError" in store_result.text
 
 
+def test_a_scheduler_that_could_not_read_the_password_store_is_not_reported_as_ok(
+    home: Path, raising_keyring: RaisingKeyring
+) -> None:
+    conn = db.connect(home)
+    store.set_setting(conn, "probe.sha256", "0" * 64)
+    store.set_setting(conn, "selfcheck.password_store", "ok")  # from an earlier start by hand
+    conn.close()
+    sched = scheduler.Scheduler(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
+    sched.tick()  # under Task Scheduler, where the store refuses it
+    sched.close()
+    keyring.set_keyring(FakeKeyring())  # the owner runs doctor, where it can be read
+    results = doctor.checks(home, FakeClock(NOW))
+    (store_result,) = [r for r in results if r.text.startswith("Password store:")]
+    assert store_result.level == "fail"
+    assert store_result.text.endswith("read by the scheduler: unavailable")
+
+
 def test_the_password_store_names_its_backend_and_waits_for_the_scheduler(  # type: ignore[no-untyped-def]
     home: Path, fake_keyring
 ) -> None:
@@ -208,7 +252,7 @@ def _windows_run(signature: str = "Valid", task: str | None = GOOD):  # type: ig
 
     def run(args):  # type: ignore[no-untyped-def]
         calls.append(list(args))
-        if args[0] == "powershell.exe":
+        if Path(args[0]).name == "powershell.exe":
             return 0, signature.encode()
         if task is None:
             return 1, b"ERROR: The system cannot find the file specified."
@@ -230,14 +274,26 @@ def test_on_other_systems_the_signature_is_skipped_and_the_task_is_a_warning(  #
     ]
 
 
-def test_a_signed_python_and_a_good_task_on_windows(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+def test_a_signed_python_and_a_good_task_on_windows(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SystemRoot", r"D:\Win")
     run = _windows_run()
     results = doctor.checks(home, FakeClock(NOW), platform="win32", run=run)
     assert any(r.level == "ok" and r.text.startswith("Python signature") for r in results)
     task_levels = [r.level for r in results if r.text.startswith("Keep-alive task")]
     assert task_levels and "fail" not in task_levels
-    assert run.calls[0][0] == "powershell.exe" and sys.executable in run.calls[0][-1]  # type: ignore[attr-defined]
-    assert run.calls[1] == ["schtasks", "/Query", "/TN", "cats-eye keep-alive", "/XML"]  # type: ignore[attr-defined]
+    # By full path: by a bare name Windows would look in the current folder first.
+    system32 = Path(r"D:\Win", "System32")
+    powershell = str(system32 / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+    assert run.calls[0][0] == powershell and sys.executable in run.calls[0][-1]  # type: ignore[attr-defined]
+    assert run.calls[1] == [  # type: ignore[attr-defined]
+        str(system32 / "schtasks.exe"),
+        "/Query",
+        "/TN",
+        "cats-eye keep-alive",
+        "/XML",
+    ]
 
 
 def test_an_unsigned_python_fails(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
@@ -332,3 +388,98 @@ def test_a_quote_in_the_python_path_is_doubled_for_powershell(  # type: ignore[n
         r"(Get-AuthenticodeSignature -LiteralPath "
         r"'C:\Users\o''brien\.venv\Scripts\python.exe').Status"
     )
+
+
+def test_mail_that_is_not_set_up_is_a_failure() -> None:
+    (only,) = doctor.check_mail(None, None)
+    assert only.level == "fail" and "python -m cats_eye mail set" in only.text
+
+
+def test_settings_without_a_stored_password_point_at_mail_set() -> None:
+    (only,) = doctor.check_mail(GMAIL, None)
+    assert only.level == "fail" and "python -m cats_eye mail set" in only.text
+
+
+def test_mail_signs_in_without_sending_anything() -> None:
+    server = FakeSMTP()
+    (only,) = doctor.check_mail(GMAIL, "app-password", smtp=server.factory)
+    assert only.level == "ok"
+    assert server.calls == ["starttls", "login reports@example.com", "quit"]
+    assert server.timeout == 15 and server.sent is None
+    assert "app-password" not in only.text
+
+
+def test_mail_that_cannot_sign_in_says_why() -> None:
+    refusal = smtplib.SMTPAuthenticationError(535, b"5.7.8 Username and Password not accepted")
+    (only,) = doctor.check_mail(GMAIL, "wrong", smtp=FakeSMTP(login_error=refusal).factory)
+    assert only.level == "fail"
+    assert "the mail server refused the sign-in (code 535)" in only.text
+    assert "Username and Password not accepted" not in only.text and "wrong" not in only.text
+
+
+def test_jobs_with_something_wrong(tmp_path: Path) -> None:
+    jobs = {
+        "a": job("a", folder=str(tmp_path / "gone")),
+        "b": job("b", folder=str(tmp_path), on=False),
+        "c": job("c", folder=str(tmp_path), start=after("b")),
+    }
+    texts = [(r.level, r.text) for r in doctor.check_jobs(jobs)]
+    assert ("fail", f"The folder of A does not exist: {tmp_path / 'gone'}") in texts
+    assert ("warn", "C waits for a job that is off: B") in texts
+
+
+def test_jobs_with_nothing_wrong_say_how_many_are_loaded(tmp_path: Path) -> None:
+    jobs = {"a": job("a", folder=str(tmp_path)), "b": job("b", folder=str(tmp_path))}
+    assert doctor.check_jobs(jobs) == [doctor.Result("ok", "Jobs: 2 jobs are loaded")]
+
+
+def test_no_jobs_loaded_points_at_jobs_load() -> None:
+    (only,) = doctor.check_jobs({})
+    assert only.level == "warn" and "python -m cats_eye jobs load" in only.text
+
+
+def test_unsent_alerts_and_recorded_problems_are_reported(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    conn = db.connect(home)
+    alerts.record(conn, "failed", 1, "a", "s", "b", local(9))
+    alerts.send_pending(conn, local(9))
+    store.set_setting(conn, "keeper.problem", "the scheduler did not start")
+    store.set_setting(conn, "scheduler.problem", "it could not decide")
+    store.set_setting(conn, "keepalive.problem", "the keep-alive has stopped checking in")
+    server = FakeSMTP()
+    text = "\n".join(
+        f"{r.level} {r.text}"
+        for r in doctor.checks(home, FakeClock(local(9, 1)), smtp=server.factory)
+    )
+    assert "warn 1 alert has not been sent: mail is not set up" in text
+    assert "fail The keep-alive reported: the scheduler did not start" in text
+    assert "fail The scheduler reported: it could not decide" in text
+    assert "fail The scheduler reported: the keep-alive has stopped checking in" in text
+    assert text.count("the scheduler did not start") == 1
+    assert server.calls == []  # mail is not set up, so nothing connected
+
+
+def test_checks_sign_in_to_mail_through_the_given_server(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    conn = db.connect(home)
+    mail.save(conn, GMAIL)
+    secrets.put(mail.PASSWORD_NAME, "app-password")
+    server = FakeSMTP()
+    results = doctor.checks(home, FakeClock(NOW), smtp=server.factory)
+    assert server.calls == ["starttls", "login reports@example.com", "quit"]
+    assert any(r.level == "ok" and r.text.startswith("Mail:") for r in results)
+
+
+def test_settings_saved_but_no_password_is_a_failure(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    mail.save(db.connect(home), GMAIL)
+    server = FakeSMTP()
+    results = doctor.checks(home, FakeClock(NOW), smtp=server.factory)
+    (only,) = [r for r in results if r.text.startswith("Mail:")]
+    assert only.level == "fail" and "mail set" in only.text and server.calls == []
+
+
+def test_an_unreadable_password_store_is_said_in_plain_words_for_mail(
+    home: Path, failing_keyring
+) -> None:  # type: ignore[no-untyped-def]
+    mail.save(db.connect(home), GMAIL)
+    results = doctor.checks(home, FakeClock(NOW), smtp=FakeSMTP().factory)
+    (only,) = [r for r in results if r.text.startswith("Mail:")]
+    assert only.level == "fail" and "password store cannot be read" in only.text
