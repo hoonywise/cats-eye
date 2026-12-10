@@ -303,6 +303,36 @@ def test_an_unsigned_python_fails(home: Path, fake_keyring) -> None:  # type: ig
     assert sig.level == "fail" and "use the python.exe inside the virtual environment" in sig.text
 
 
+def test_a_signature_check_that_gave_no_answer_is_not_called_unsigned(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring
+) -> None:
+    def run(args):  # type: ignore[no-untyped-def]
+        if Path(args[0]).name == "powershell.exe":
+            return 1, b""  # Windows PowerShell could not load the command: an error and no status
+        return 0, ('<?xml version="1.0" encoding="UTF-16"?>\r\n' + GOOD).encode()
+
+    results = doctor.checks(home, FakeClock(NOW), platform="win32", run=run)
+    (sig,) = [r for r in results if r.text.startswith("Python signature")]
+    assert sig.level == "warn" and "could not be checked" in sig.text
+    assert "not signed" not in sig.text and "exit code 1" in sig.text
+
+
+def test_a_program_is_started_without_the_module_folders_of_powershell_7(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Started from PowerShell 7, this holds PowerShell 7's module folders, and Windows PowerShell
+    # cannot load its own commands from them.
+    monkeypatch.setenv("PSModulePath", r"C:\Program Files\PowerShell\7\Modules")
+    monkeypatch.setenv("CATS_EYE_KEPT", "yes")
+    show = (
+        "import os; "
+        "print(os.environ.get('CATS_EYE_KEPT'), "
+        "[name for name in os.environ if name.upper() == 'PSMODULEPATH'])"
+    )
+    code, out = doctor.default_run([sys.executable, "-c", show])
+    assert code == 0 and out.strip() == b"yes []"
+
+
 def test_a_missing_task_on_windows_fails(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
     run = _windows_run(task=None)
     results = doctor.checks(home, FakeClock(NOW), platform="win32", run=run)
