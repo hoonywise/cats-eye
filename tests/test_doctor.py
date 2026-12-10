@@ -1,0 +1,334 @@
+import re
+import sys
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from cats_eye import cli, db, doctor, secrets, store
+from cats_eye.clock import FakeClock, utc
+
+NOW = utc(2026, 12, 8, 16)
+
+
+def task_xml(
+    *,
+    start: str = "2026-12-08T00:00:00",
+    logon: str = "Password",
+    limit: str = "PT0S",
+    enabled: str = "true",
+    command: str = r"C:\cats\.venv\Scripts\python.exe",
+    arguments: str = r'-m cats_eye --home "C:\data\cats-eye" keeper',
+) -> str:
+    return f"""<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <BootTrigger><Enabled>true</Enabled></BootTrigger>
+    <TimeTrigger>
+      <Repetition><Interval>PT5M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>
+      <StartBoundary>{start}</StartBoundary><Enabled>true</Enabled>
+    </TimeTrigger>
+  </Triggers>
+  <Principals><Principal id="Author"><UserId>S-1-5-21-1-2-3-1001</UserId>
+    <LogonType>{logon}</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <Enabled>{enabled}</Enabled><ExecutionTimeLimit>{limit}</ExecutionTimeLimit></Settings>
+  <Actions Context="Author"><Exec><Command>{command}</Command>
+    <Arguments>{arguments}</Arguments></Exec></Actions>
+</Task>"""
+
+
+GOOD = task_xml()
+ARGS = (r"C:\cats\.venv\Scripts\python.exe", Path(r"C:\data\cats-eye"))
+
+
+def levels(results: list[doctor.Result]) -> list[str]:
+    return [r.level for r in results]
+
+
+def test_a_good_task_passes() -> None:
+    assert set(levels(doctor.check_task(GOOD, *ARGS))) == {"ok"}
+
+
+@pytest.mark.parametrize(
+    "change, level, words",
+    [
+        (dict(start="2026-12-08T08:00:00Z"), "fail", "pinned to UTC"),
+        (dict(start="2026-12-08T00:00:00-08:00"), "fail", "pinned to UTC"),
+        (dict(start="2026-12-08T00:00:00+11:00"), "fail", "pinned to UTC"),
+        (dict(logon="InteractiveToken"), "fail", "only runs while someone is logged on"),
+        (dict(limit="PT72H"), "fail", "would be stopped after 72h"),
+        (dict(enabled="false"), "fail", "is switched off"),
+        (dict(command=r"C:\other\python.exe"), "warn", "starts a different Python"),
+        (dict(arguments="-m cats_eye keeper"), "warn", "do not name the data folder"),
+    ],
+)
+def test_what_is_wrong_with_the_task(change: dict[str, str], level: str, words: str) -> None:
+    results = doctor.check_task(task_xml(**change), *ARGS)
+    assert any(r.level == level and words in r.text for r in results)
+
+
+def test_the_command_is_compared_without_regard_to_letter_case() -> None:
+    results = doctor.check_task(task_xml(command=r"c:\CATS\.venv\scripts\PYTHON.exe"), *ARGS)
+    assert set(levels(results)) == {"ok"}
+
+
+def test_a_task_that_cannot_be_read_is_a_failure() -> None:
+    (only,) = doctor.check_task("not xml at all", *ARGS)
+    assert only.level == "fail"
+
+
+def test_no_task_at_all() -> None:
+    (only,) = doctor.check_task(None, *ARGS)
+    assert only.level == "fail" and "python -m cats_eye setup" in only.text
+
+
+def test_the_first_run_on_a_fresh_folder(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    results = doctor.checks(home, FakeClock(utc(2026, 12, 8, 16)))
+    level = {r.text.split(":")[0]: r.level for r in results}
+    assert [level[name] for name in ("Python", "Data folder", "Database", "Time zone")] == [
+        "ok"
+    ] * 4
+    assert level["Scheduler"] == "fail"  # nothing has started it yet
+    assert fake_keyring.stored[("cats-eye", "probe")]  # it left a probe for the scheduler to read
+
+
+def test_it_reports_what_the_scheduler_recorded(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    conn = db.connect(home)
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 16))
+    store.set_setting(conn, "selfcheck.password_store", "ok")
+    store.beat(conn, "keeper", 8, utc(2026, 12, 8, 15, 58))
+    store.set_setting(conn, "keeper.mode", "stays")
+    results = doctor.checks(
+        home, FakeClock(utc(2026, 12, 8, 16)), tz=ZoneInfo("America/Los_Angeles")
+    )
+    text = "\n".join(r.text for r in results)
+    assert "Scheduler: running since Tue Dec 8, 8:00 AM" in text
+    assert "read by the scheduler: ok" in text
+    assert "Keep-alive: checked in 2m ago, and it stays running" in text
+
+
+def test_a_scheduler_not_seen_for_a_while_is_not_running(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    conn = db.connect(home)
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 15, 50))
+    results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
+    (scheduler,) = [r for r in results if r.text.startswith("Scheduler:")]
+    assert scheduler.level == "fail"
+    assert "not running" in scheduler.text and "7:50 AM" in scheduler.text
+
+
+def test_a_heartbeat_an_hour_ahead_is_not_a_running_scheduler(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    conn = db.connect(home)  # it beat while the clock ran an hour fast; the clock was set right
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 17))
+    results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
+    (scheduler,) = [r for r in results if r.text.startswith("Scheduler:")]
+    assert scheduler.level == "fail" and "not running" in scheduler.text
+
+
+def test_a_heartbeat_a_few_seconds_ahead_is_a_running_scheduler(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    conn = db.connect(home)
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 16, 0, 5))
+    results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
+    (scheduler,) = [r for r in results if r.text.startswith("Scheduler:")]
+    assert scheduler.level == "ok" and "running since" in scheduler.text
+
+
+def test_a_keeper_silent_for_20_minutes_fails(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    conn = db.connect(home)
+    store.beat(conn, "keeper", 8, utc(2026, 12, 8, 15, 40))
+    store.set_setting(conn, "keeper.mode", "exits")
+    results = doctor.checks(home, FakeClock(NOW))
+    (keeper,) = [r for r in results if r.text.startswith("Keep-alive:")]
+    assert keeper.level == "fail"
+    assert "checked in 20m ago, and it exits after each check" in keeper.text
+
+
+def test_a_keeper_that_never_checked_in(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    def keeper_level(platform: str) -> str:
+        results = doctor.checks(home, FakeClock(NOW), platform=platform, run=_windows_run())
+        (keeper,) = [r for r in results if r.text.startswith("Keep-alive:")]
+        assert "never checked in" in keeper.text
+        return keeper.level
+
+    assert keeper_level("darwin") == "warn"
+    assert keeper_level("win32") == "fail"
+
+
+def test_a_problem_the_keeper_found_is_shown(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    conn = db.connect(home)
+    store.beat(conn, "keeper", 8, utc(2026, 12, 8, 15, 59))
+    store.set_setting(conn, "keeper.problem", "the scheduler did not start")
+    results = doctor.checks(home, FakeClock(NOW))
+    assert any(r.level == "fail" and "the scheduler did not start" in r.text for r in results)
+
+
+def test_a_password_store_that_cannot_be_used_is_a_plain_failure(
+    home: Path, failing_keyring
+) -> None:  # type: ignore[no-untyped-def]
+    results = doctor.checks(home, FakeClock(NOW))
+    (store_result,) = [r for r in results if r.text.startswith("Password store:")]
+    assert store_result.level == "fail"
+    assert "Traceback" not in store_result.text and "KeyringError" in store_result.text
+
+
+def test_the_password_store_names_its_backend_and_waits_for_the_scheduler(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring
+) -> None:
+    results = doctor.checks(home, FakeClock(NOW))
+    (store_result,) = [r for r in results if r.text.startswith("Password store:")]
+    assert "FakeKeyring" in store_result.text
+    assert "read by the scheduler: not checked yet" in store_result.text
+    assert store_result.level == "warn"
+    assert secrets.get("probe") is not None
+
+
+def test_a_data_folder_inside_onedrive_is_a_warning(
+    home: Path,
+    fake_keyring,
+    tmp_path: Path,  # type: ignore[no-untyped-def]
+) -> None:
+    results = doctor.checks(home, FakeClock(NOW), env={"OneDrive": str(tmp_path)})
+    (folder,) = [r for r in results if r.text.startswith("Data folder:") and r.level == "warn"]
+    assert "OneDrive" in folder.text
+
+
+def test_a_data_folder_that_cannot_be_written_fails_without_stopping_the_rest(  # type: ignore[no-untyped-def]
+    tmp_path: Path, fake_keyring
+) -> None:
+    missing = tmp_path / "gone"
+    results = doctor.checks(missing, FakeClock(NOW))
+    level = {r.text.split(":")[0]: r.level for r in results}
+    assert level["Data folder"] == "fail" and level["Python"] == "ok"
+
+
+# The two Windows-only checks, with a stand-in for the programs they run.
+
+
+def _windows_run(signature: str = "Valid", task: str | None = GOOD):  # type: ignore[no-untyped-def]
+    calls: list[list[str]] = []
+
+    def run(args):  # type: ignore[no-untyped-def]
+        calls.append(list(args))
+        if args[0] == "powershell.exe":
+            return 0, signature.encode()
+        if task is None:
+            return 1, b"ERROR: The system cannot find the file specified."
+        return 0, ('<?xml version="1.0" encoding="UTF-16"?>\r\n' + task).encode()
+
+    run.calls = calls  # type: ignore[attr-defined]
+    return run
+
+
+def test_on_other_systems_the_signature_is_skipped_and_the_task_is_a_warning(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring
+) -> None:
+    run = _windows_run()
+    results = doctor.checks(home, FakeClock(NOW), platform="darwin", run=run)
+    assert run.calls == []  # type: ignore[attr-defined]
+    assert not any(r.text.startswith("Python signature") for r in results)
+    assert [r for r in results if r.text.startswith("Keep-alive task")] == [
+        doctor.Result("warn", "Keep-alive task: the keep-alive is set up on Windows only for now")
+    ]
+
+
+def test_a_signed_python_and_a_good_task_on_windows(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    run = _windows_run()
+    results = doctor.checks(home, FakeClock(NOW), platform="win32", run=run)
+    assert any(r.level == "ok" and r.text.startswith("Python signature") for r in results)
+    task_levels = [r.level for r in results if r.text.startswith("Keep-alive task")]
+    assert task_levels and "fail" not in task_levels
+    assert run.calls[0][0] == "powershell.exe" and sys.executable in run.calls[0][-1]  # type: ignore[attr-defined]
+    assert run.calls[1] == ["schtasks", "/Query", "/TN", "cats-eye keep-alive", "/XML"]  # type: ignore[attr-defined]
+
+
+def test_an_unsigned_python_fails(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    run = _windows_run(signature="NotSigned")
+    results = doctor.checks(home, FakeClock(NOW), platform="win32", run=run)
+    (sig,) = [r for r in results if r.text.startswith("Python signature")]
+    assert sig.level == "fail" and "use the python.exe inside the virtual environment" in sig.text
+
+
+def test_a_missing_task_on_windows_fails(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    run = _windows_run(task=None)
+    results = doctor.checks(home, FakeClock(NOW), platform="win32", run=run)
+    (task,) = [r for r in results if r.text.startswith("Keep-alive task")]
+    assert task.level == "fail" and "no task named" in task.text
+
+
+def test_a_program_that_cannot_run_becomes_a_failed_check(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    def broken(args):  # type: ignore[no-untyped-def]
+        raise OSError("no such program")
+
+    results = doctor.checks(home, FakeClock(NOW), platform="win32", run=broken)
+    failed = {r.text.split(":")[0] for r in results if r.level == "fail"}
+    assert {"Python signature", "Keep-alive task"} <= failed
+
+
+# The command.
+
+
+def test_the_command_prints_a_line_per_result_and_fails_on_a_failure(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = cli.main(["doctor"], clock=FakeClock(NOW))
+    out = capsys.readouterr().out.splitlines()
+    assert code == 1  # no scheduler has run
+    assert any(line.startswith("ok    Python:") for line in out)
+    assert any(line.startswith("FAIL  Scheduler:") for line in out)
+    assert any(line.startswith("WARN  ") for line in out)
+
+
+def test_a_data_folder_that_cannot_be_made_is_one_failed_line(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "notes.txt").write_text("a file, not a folder")
+    folder = tmp_path / "notes.txt" / "cats-eye"
+    code = cli.main(["--home", str(folder), "doctor"], clock=FakeClock(NOW))
+    captured = capsys.readouterr()
+    assert code == 1 and captured.err == ""
+    # The error's class differs by system (NotADirectoryError on a Mac); never its text.
+    assert re.fullmatch(
+        rf"FAIL  Data folder: {re.escape(str(folder))} cannot be made \(\w+Error\); "
+        r"choose another folder with --home\n",
+        captured.out,
+    )
+
+
+def test_the_command_returns_0_when_nothing_failed(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        doctor,
+        "checks",
+        lambda *a, **k: [doctor.Result("ok", "A: fine"), doctor.Result("warn", "B: hm")],
+    )
+    assert cli.main(["doctor"], clock=FakeClock(NOW)) == 0
+    assert capsys.readouterr().out.splitlines() == ["ok    A: fine", "WARN  B: hm"]
+
+
+def test_an_unreadable_time_zone_is_a_failure_and_the_rest_still_runs(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken() -> ZoneInfo:
+        raise LookupError("no such zone")
+
+    monkeypatch.setattr(doctor, "local_zone", broken)
+    conn = db.connect(home)
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 16))
+    results = doctor.checks(home, FakeClock(NOW))
+    level = {r.text.split(":")[0]: r.level for r in results}
+    assert level["Time zone"] == "fail" and level["Scheduler"] == "ok"
+    (zone,) = [r for r in results if r.text.startswith("Time zone")]
+    assert "could not be read" in zone.text and "cannot be trusted" in zone.text
+    assert any("running since Tue Dec 8, 4:00 PM" in r.text for r in results)
+
+
+def test_a_quote_in_the_python_path_is_doubled_for_powershell(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "executable", r"C:\Users\o'brien\.venv\Scripts\python.exe")
+    run = _windows_run()
+    doctor.checks(home, FakeClock(NOW), platform="win32", run=run)
+    assert run.calls[0][-1] == (  # type: ignore[attr-defined]
+        r"(Get-AuthenticodeSignature -LiteralPath "
+        r"'C:\Users\o''brien\.venv\Scripts\python.exe').Status"
+    )

@@ -1,0 +1,10 @@
+# cats-eye
+
+A small job scheduler for one PC. Design: `docs/superpowers/specs/2026-12-08-cats-eye-design.md`.
+
+- This repository is public. Nothing from any organization goes in it: no real job names, servers, tables, paths or addresses. Examples are made up.
+- Every process starts as `python -m cats_eye ...`. Never add `[project.scripts]`: the launcher programs pip creates are unsigned and blocked on the target PC.
+- Runtime dependencies must be pure Python.
+- Schedule rules live in `src/cats_eye/rules.py` as pure functions. The scheduler and the forecast both call them. Do not put a rule anywhere else.
+- Before a commit: `ruff check .`, `ruff format --check .`, `pyright`, `.venv/bin/python -m pytest -q`.
+- Tests must pass on macOS and Windows.
