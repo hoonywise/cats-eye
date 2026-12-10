@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from cats_eye import cli, db, jobsfile, paths, proc, store
+from cats_eye import ask, db, jobsfile, paths, proc, store
 from cats_eye.clock import FakeClock
 from cats_eye.model import Run, RunState
 from tests.builders import World, at, job, local
@@ -231,7 +231,7 @@ def test_a_scheduler_that_holds_the_lock_but_does_not_answer(
     home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     loaded(home, tmp_path)
-    monkeypatch.setattr(cli, "ANSWER_WAIT_S", 0.3)
+    monkeypatch.setattr(ask, "ANSWER_WAIT_S", 0.3)
     held = proc.Lock.acquire(paths.lock_file(home))
     assert held is not None
     try:
@@ -322,7 +322,7 @@ def test_a_command_that_waits_applies_its_request_when_the_lock_frees(
     home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     loaded(home, tmp_path)
-    monkeypatch.setattr(cli, "ANSWER_WAIT_S", 5)
+    monkeypatch.setattr(ask, "ANSWER_WAIT_S", 5)
     held = proc.Lock.acquire(paths.lock_file(home))
     assert held is not None
     timer = threading.Timer(0.5, held.release)  # another command, done a moment later

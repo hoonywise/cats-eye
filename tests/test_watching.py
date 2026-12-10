@@ -17,6 +17,7 @@ import pytest
 
 from cats_eye import (
     alerts,
+    ask,
     cli,
     db,
     keeper,
@@ -1684,6 +1685,7 @@ def restart_with(
 ) -> tuple[int, str]:
     """`restart`, waiting on the pretend clock of `paced`."""
     monkeypatch.setattr(cli, "time", paced)
+    monkeypatch.setattr(ask, "time", paced)  # the request is sent with `ask.send`
     try:
         return run_cli(home, "restart", clk=FakeClock(local(9)))
     finally:
@@ -1739,7 +1741,7 @@ def test_a_restart_answered_by_another_command_with_no_scheduler_running_is_refu
 
 
 def test_restart_that_no_scheduler_answers_is_cancelled(home, monkeypatch):
-    monkeypatch.setattr(cli, "ANSWER_WAIT_S", 0.3)
+    monkeypatch.setattr(ask, "ANSWER_WAIT_S", 0.3)
     keeper_checked_in(home)
     held = proc.Lock.acquire(paths.lock_file(home))
     assert held is not None
