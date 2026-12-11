@@ -59,11 +59,13 @@ export function draw(root, doc, rangeId, nowMs) {
   const range = doc.ranges.find((found) => found.id === rangeId) ?? doc.ranges[0];
   root.style.setProperty("--hour", percent(100 / Math.max(range.ticks.length - 1, 1)));
   const now = doc.is_today ? position(range, nowMs) : null;
+  const lastLabels = [];
   root.replaceChildren(
     hours(range),
-    ...doc.rows.map((row) => jobRow(row, range, nowMs, now)),
+    ...doc.rows.map((row) => jobRow(row, range, nowMs, now, lastLabels)),
     foot(doc.now_label, now),
   );
+  moveBeforeWhenCut(lastLabels);
 }
 
 function line(name, track) {
@@ -87,7 +89,9 @@ function hours(range) {
   return line(make("div"), track);
 }
 
-function jobRow(row, range, nowMs, now) {
+// A row; each label that only the end of the track limits goes into `lastLabels`, with what
+// `moveBeforeWhenCut` needs to know of it.
+function jobRow(row, range, nowMs, now, lastLabels) {
   const name = make("div", "ce-name");
   const called = make("span", "ce-job", row.name);
   called.title = row.name;
@@ -95,9 +99,18 @@ function jobRow(row, range, nowMs, now) {
   rule.title = row.rule;
   name.append(called, rule);
   const track = make("div", "ce-track");
+  let previous = null;
   row.pieces.forEach((piece, index) => {
     for (const shape of marks(piece, range, nowMs)) track.append(shape);
-    track.append(label(piece, row.pieces.slice(index + 1), range, nowMs));
+    const later = row.pieces.slice(index + 1);
+    const said = label(piece, later, range, nowMs);
+    track.append(said);
+    const first = piece.marks[0];
+    if (first !== undefined && !later.some((found) => found.marks.length > 0)) {
+      const place = position(range, moment(first.start, nowMs));
+      lastLabels.push({ said, track, previous, place, reach: REACH.get(first.look) ?? 0 });
+    }
+    previous = said;
   });
   if (now !== null) {
     const nowLine = make("div", "ce-now");
@@ -148,8 +161,8 @@ function shapeOf(mark, next, range, nowMs) {
 }
 
 // A piece's symbol and words after its last mark, or at the left of the track when it has no
-// marks; cut short where the next piece's first mark begins (or at the track's end). Its title
-// holds the full tip.
+// marks; cut short where the next piece's first mark begins (or at the track's end, unless
+// `moveBeforeWhenCut` finds it room before its piece). Its title holds the full tip.
 function label(piece, later, range, nowMs) {
   const said = make("span", "ce-lab", `${piece.symbol} ${piece.words}`);
   said.title = piece.tip;
@@ -168,6 +181,24 @@ function label(piece, later, range, nowMs) {
   said.style.left = `calc(${percent(from)} + ${gap}px)`;
   said.style.maxWidth = `calc(${percent(until - from)} - ${gap + reach + CUT_GAP}px)`;
   return said;
+}
+
+// A label that the end of the track cuts short moves before its piece's first mark, ending just
+// short of it, when it fits there in full after the label before it (or from the start of the
+// track). Otherwise it stays, cut short. The browser's own layout says what fits: everything is
+// measured first, then moved, so the page is laid out once.
+function moveBeforeWhenCut(lastLabels) {
+  const moving = lastLabels.filter(({ said, track, previous, place, reach }) => {
+    if (said.scrollWidth <= said.clientWidth) return false; // shown in full where it is
+    const end = (place / 100) * track.clientWidth - reach - CUT_GAP;
+    const begin = previous === null ? 0 : previous.offsetLeft + previous.offsetWidth + CUT_GAP;
+    return end - said.scrollWidth >= begin;
+  });
+  for (const { said, place, reach } of moving) {
+    said.classList.add("before");
+    said.style.left = `calc(${percent(place)} - ${reach + CUT_GAP}px)`;
+    said.style.maxWidth = "none";
+  }
 }
 
 function foot(nowLabel, now) {

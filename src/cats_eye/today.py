@@ -283,6 +283,11 @@ def start_words(job: Job, names: dict[str, str]) -> str:
     return "by hand"
 
 
+def on_words(job: Job) -> str:
+    """Whether the job is on, in a word."""
+    return "on" if job.on else "off"
+
+
 def shares_words(job: Job, shared: Mapping[str, str | None]) -> str:
     """What the job shares, in words; nothing when it shares nothing."""
     if not job.shares:
@@ -311,7 +316,7 @@ def job_lines(conn: sqlite3.Connection, tz: tzinfo) -> list[str]:
         length = usual[key]
         parts = (
             f"{job.name} ({key})",
-            "on" if job.on else "off",
+            on_words(job),
             start_words(job, names),
             shares_words(job, shared),
             NO_ESTIMATE if length is None else durations.show(length),

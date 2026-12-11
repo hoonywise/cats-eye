@@ -31,12 +31,6 @@ function dayLink(day) {
   return `/?day=${encodeURIComponent(day)}`;
 }
 
-// The calendar day after `day` (YYYY-MM-DD): today, when `day` is the first of the earlier days.
-function dayAfter(day) {
-  const [year, month, date] = day.split("-").map(Number);
-  return new Date(Date.UTC(year, month - 1, date + 1)).toISOString().slice(0, 10);
-}
-
 function savedRange() {
   try {
     return window.localStorage.getItem(RANGE_KEY);
@@ -102,7 +96,7 @@ function drawDays(doc) {
 
   const field = byId("pick-day");
   field.min = doc.oldest;
-  field.max = doc.is_today || doc.earlier.length === 0 ? doc.day : dayAfter(doc.earlier[0].day);
+  field.max = doc.today;
   if (!dayFieldFilled) {
     field.value = doc.day;
     dayFieldFilled = true;
@@ -172,7 +166,7 @@ function jobLine(job) {
     make("td", "", job.shares),
     make("td", "", job.usual),
     days,
-    make("td", "", job.on ? "on" : "off"),
+    make("td", "", job.on_words),
     make("td", "", job.last),
   );
   return line;

@@ -483,6 +483,23 @@ def test_a_job_that_is_off_and_a_job_with_no_runs_today_still_have_rows(home):
     assert [j["key"] for j in doc["jobs"]] == ["build", "spare", "weekly"]
 
 
+def test_the_job_list_says_on_or_off_in_words(home):
+    w = World(
+        job("build", start=at("08:00")), job("spare", start=at("09:00"), on=False), start=local(7)
+    )
+    jobs = {j["key"]: j for j in day.document(saved(home, w), local(7), LA)["jobs"]}
+    assert (jobs["build"]["on"], jobs["build"]["on_words"]) == (True, "on")
+    assert (jobs["spare"]["on"], jobs["spare"]["on_words"]) == (False, "off")
+
+
+def test_every_document_says_which_day_is_today(home):
+    conn = morning_in_the_database(home)
+    evening = local(20)
+    assert evening.date() == WED  # in UTC it is Wednesday already
+    assert day.document(conn, evening, LA)["today"] == "2026-12-08"
+    assert day.document(conn, evening, LA, MON)["today"] == "2026-12-08"
+
+
 def test_a_removed_job_with_a_run_today_has_a_row(home):
     w = World(job("build", start=at("08:00")), job("old", start=at("07:00")), start=local(6))
     w.to(local(7, 20))

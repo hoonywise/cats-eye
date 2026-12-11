@@ -20,6 +20,9 @@ if TYPE_CHECKING:
     from playwright.sync_api import FloatRect, Locator
 
 
+CUT = "label => label.scrollWidth > label.clientWidth"  # the label is cut short
+
+
 def box(found: "Locator") -> "FloatRect":
     place = found.bounding_box()
     assert place is not None
@@ -289,6 +292,25 @@ def test_an_earlier_day_can_be_picked_from_the_list_and_by_date(served, page):
     expect(page.locator("#day-title")).to_have_text("Fri Nov 20")
 
 
+def test_today_and_on_or_off_are_the_documents_own(served, page):
+    """The page works out no date and makes no word: change them in the document on its way,
+    and the page shows the changed ones."""
+    url, _, _ = served
+
+    def rewritten(route):
+        doc = route.fetch().json()
+        doc["today"] = "2026-12-20"
+        for listed in doc["jobs"]:
+            listed["on_words"] = f"{listed['key']} is on"
+        route.fulfill(json=doc)
+
+    page.route("**/api/day?day=2026-12-05", rewritten)
+    page.goto(url + "/?day=2026-12-05")
+    expect(page.locator("#day-title")).to_have_text("Sat Dec 5")
+    expect(page.locator("#pick-day")).to_have_attribute("max", "2026-12-20")
+    expect(page.locator("#jobs tr[data-job=refresh]")).to_contain_text("refresh is on")
+
+
 def test_a_notice_is_shown(served, page):
     url, _, home = served
     page.goto(url)
@@ -353,6 +375,24 @@ def test_the_job_list(served, page):
     expect(days.first).to_have_attribute("href", "/?day=2026-12-03")
 
 
+def test_a_label_the_end_of_the_track_would_cut_moves_before_its_piece(served, page):
+    url, _, _ = served
+    page.goto(url)
+    expect(page.locator("#ranges button[aria-pressed=true]")).to_have_text("5 AM to 7 PM")
+    download = page.locator(".ce-row[data-job=download]")
+    labels, diamonds = download.locator(".ce-lab"), download.locator(".ce-dia")
+    expect(labels).to_have_count(3)
+    last = labels.nth(2)  # 6 PM: after its diamond, the track ends an hour later
+    assert last.inner_text() == "○ planned, ends about 6:01 PM"
+    assert not last.evaluate(CUT)  # shown in full
+    shown, its_mark, before = box(last), box(diamonds.nth(2)), box(labels.nth(1))
+    assert shown["x"] + shown["width"] <= its_mark["x"] + 0.5  # it ends before its diamond
+    assert shown["x"] >= before["x"] + before["width"]  # and begins after the label before it
+    doc = page.request.get(url + "/api/day").json()
+    (row,) = [row for row in doc["rows"] if row["key"] == "download"]
+    assert last.get_attribute("title") == row["pieces"][2]["tip"]
+
+
 def test_a_label_sits_after_its_marks_and_stops_where_the_next_piece_begins(served, page):
     url, _, _ = served
     page.set_viewport_size({"width": 700, "height": 900})  # narrow, so labels must be cut
@@ -365,9 +405,15 @@ def test_a_label_sits_after_its_marks_and_stops_where_the_next_piece_begins(serv
     second, its_mark, next_mark = box(labels.nth(1)), box(diamonds.nth(1)), box(diamonds.nth(2))
     assert second["x"] >= its_mark["x"] + its_mark["width"]
     assert second["x"] + second["width"] <= next_mark["x"] + 0.5
-    assert labels.nth(1).evaluate("label => label.scrollWidth > label.clientWidth")  # cut short
+    assert labels.nth(1).evaluate(CUT)
     load = page.locator(".ce-row[data-job=load]")
     assert box(load.locator(".ce-lab"))["x"] - box(load.locator(".ce-track"))["x"] <= 10
+
+    # The last label has room neither before the end of the track nor between the second label
+    # and its own diamond: it stays after its mark, cut short.
+    third = box(labels.nth(2))
+    assert third["x"] >= next_mark["x"] + next_mark["width"]
+    assert labels.nth(2).evaluate(CUT)
 
     # Each label's title holds the full tip, cut or not.
     doc = page.request.get(url + "/api/day").json()
