@@ -7,13 +7,15 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from cats_eye import cli, clock, dashboard, db, store
+from cats_eye import cli, clock, dashboard, db, store, today
 from cats_eye.dashboard import process
+from cats_eye.model import RunState
 from tests.builders import local
-from tests.cli_helpers import run_cli
+from tests.cli_helpers import ended_elsewhere, morning_in_the_database, run_cli
 
 
 def test_version(capsys: pytest.CaptureFixture[str]):
@@ -85,6 +87,54 @@ def test_port_prints_and_saves_the_address(home: Path, capsys: pytest.CaptureFix
             run_cli(home, "port", refused)
         assert stop.value.code == 2
         assert "a port is a number from 1 to 65535" in capsys.readouterr().err
+
+
+def test_port_names_the_port_the_running_dashboard_is_on(home: Path):
+    nine = local(9)
+    with closing(db.connect(home)) as conn:  # a dashboard on 2287, and `port 8080` since
+        store.set_setting(conn, dashboard.PORT_SETTING, "8080")
+        store.set_setting(conn, dashboard.SERVING_PORT, "2287")
+        store.beat(conn, "dashboard", 4343, nine)
+    assert run_cli(home, "port", clk=clock.FakeClock(nine)) == (
+        0,
+        "The dashboard is at http://127.0.0.1:2287. It will be at http://127.0.0.1:8080 once it "
+        "restarts. Run: python -m cats_eye restart dashboard\n",
+    )
+    with closing(db.connect(home)) as conn:  # the port it serves on is the one saved
+        store.set_setting(conn, dashboard.PORT_SETTING, "2287")
+    assert run_cli(home, "port", clk=clock.FakeClock(nine)) == (
+        0,
+        "The dashboard is at http://127.0.0.1:2287\n",
+    )
+    with closing(db.connect(home)) as conn:
+        store.set_setting(conn, dashboard.PORT_SETTING, "8080")
+    later = clock.FakeClock(nine + timedelta(minutes=2))  # its heartbeat is stale: the saved port
+    assert run_cli(home, "port", clk=later) == (0, "The dashboard is at http://127.0.0.1:8080\n")
+
+
+def test_today_is_one_reading_of_the_database(home: Path, monkeypatch: pytest.MonkeyPatch):
+    conn = morning_in_the_database(home)  # Refresh is running at 9:30
+    (refresh,) = store.recent_runs(conn, "refresh", 1)
+    conn.close()
+    real = today.shown
+
+    def refresh_ends_first(*args: Any, **kwargs: Any) -> today.Shown:
+        # Its runner ends Refresh after the header's counts were read and before the rows are.
+        ended_elsewhere(home, "refresh", local(9, 30))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(today, "shown", refresh_ends_first)
+    code, out = run_cli(home, "today", clk=clock.FakeClock(local(9, 30)))
+    lines = out.splitlines()
+    assert code == 0
+    with closing(db.connect(home)) as conn:
+        ended = store.get_run(conn, refresh.id)
+    assert ended is not None and ended.state is RunState.SUCCEEDED  # it did end meanwhile
+    # The header and the rows are the moment the reading began: both say Refresh is running.
+    assert lines[0] == "Tuesday, December 8. 1 running, 1 waiting."
+    assert [line.split("Refresh")[1].strip() for line in lines if "Refresh" in line] == [
+        "running, ends about 10:02 AM"
+    ]
 
 
 def test_the_dashboard_command_runs_it_and_its_port_is_for_that_run_only(

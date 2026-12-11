@@ -174,6 +174,19 @@ def test_the_dashboard_check(home: Path, fake_keyring: FakeKeyring) -> None:
     )
 
 
+def test_the_dashboard_check_names_the_port_it_serves_on(
+    home: Path, fake_keyring: FakeKeyring
+) -> None:
+    conn = db.connect(home)  # `port 8080` was run, and the dashboard has not restarted since
+    store.set_setting(conn, dashboard.PORT_SETTING, "8080")
+    store.set_setting(conn, dashboard.SERVING_PORT, "2287")
+    store.beat(conn, "dashboard", 9, utc(2026, 12, 8, 15, 59, 58))
+    conn.close()
+    assert dashboard_line(home) == doctor.Result(
+        "ok", "Dashboard: running since Tue Dec 8, 7:59 AM, at http://127.0.0.1:2287"
+    )
+
+
 def test_the_dashboard_is_checked_right_after_the_scheduler(
     home: Path, fake_keyring: FakeKeyring
 ) -> None:

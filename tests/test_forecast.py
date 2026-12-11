@@ -482,6 +482,42 @@ def test_a_later_run_after_another_job_is_planned_while_its_earlier_run_has_no_l
     ]
 
 
+def test_a_later_run_the_owner_asked_to_skip_stays_skipped_on_a_first_day():
+    w = World(job("report", start=at("07:00", "12:00")), start=local(6))
+    w.to(local(9, 30))  # the 7:00 run is running, with no length to go on
+    items = forecast.plan(w.state, local(9, 30), local(23, 59), LA, {"report": None})
+    assert [(i.state, i.start, i.note, i.due) for i in items] == [
+        ("running", local(7), "no estimate yet", local(7)),
+        ("planned", local(12), "no estimate yet", local(12)),
+    ]
+    # The rules drop the noon run while the 7:00 run is busy, and keep the skip for no one. The
+    # run is not planned anyway: the owner asked for it not to run.
+    assert w.request("skip", "report") is None
+    items = forecast.plan(w.state, local(9, 30), local(23, 59), LA, {"report": None})
+    assert [(i.state, i.start, i.note, i.due) for i in items] == [
+        ("running", local(7), "no estimate yet", local(7)),
+        ("skipped", None, rules.STILL_BUSY, local(12)),
+    ]
+
+
+def test_a_later_run_after_another_job_the_owner_asked_to_skip_stays_skipped():
+    w = World(
+        job("a", start=at("07:00", "12:00", "17:00")), job("b", start=after("a")), start=local(6)
+    )
+    w.to(local(7, 5))
+    w.finish("a")  # B starts at 7:05, with no length to go on
+    w.to(local(9, 30))
+    assert w.run("b").state == "running"
+    assert w.request("skip", "b") is None  # B's next start today
+    items = forecast.plan(w.state, local(9, 30), local(23, 59), LA, {"a": 5 * MIN, "b": None})
+    # The skip is for one start: the 12:05 run. The 5:05 PM run is planned as before.
+    assert [(i.state, i.start, i.note, i.due) for i in items if i.job_key == "b"] == [
+        ("running", local(7, 5), "no estimate yet", local(7, 5)),
+        ("planned", local(17, 5), "no estimate yet", local(17, 5)),
+        ("skipped", None, rules.STILL_BUSY, local(12, 5)),
+    ]
+
+
 def test_a_job_after_a_first_day_job_still_has_no_time():
     w = World(job("a", start=at("07:00", "12:00")), job("b", start=after("a")), start=local(6))
     plan = forecast.plan(w.state, local(6), local(23, 59), LA, {"a": None, "b": 60})

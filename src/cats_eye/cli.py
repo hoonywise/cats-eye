@@ -93,10 +93,14 @@ def _port(text: str) -> int:
 
 
 def _dashboard_port(args: argparse.Namespace) -> int:
-    """Show the dashboard's address, or save another port for it to use from its next start."""
+    """Show the dashboard's address, or save another port for it to use from its next start.
+
+    The address of a running dashboard is the port it opened, which differs from the saved one
+    after `port <number>` until it restarts, or when it was started with --port: then both are
+    named. With no dashboard running, the saved port's."""
     with _database(args) as conn:
         if args.number is None:
-            print(f"The dashboard is at {dashboard.address(dashboard.port_of(conn))}")
+            print(_where_the_dashboard_is(conn, args.clock.now()))
             return 0
         store.set_setting(conn, dashboard.PORT_SETTING, str(args.number))
     print(
@@ -104,6 +108,19 @@ def _dashboard_port(args: argparse.Namespace) -> int:
         "Run: python -m cats_eye restart dashboard"
     )
     return 0
+
+
+def _where_the_dashboard_is(conn: sqlite3.Connection, now: datetime) -> str:
+    saved = dashboard.port_of(conn)
+    beat = store.heartbeat(conn, "dashboard")
+    running = beat is not None and scheduler.heartbeat_is_fresh(beat.beat_at, now)
+    serving = dashboard.serving_port(conn) if running else None
+    if serving is None or serving == saved:
+        return f"The dashboard is at {dashboard.address(saved)}"
+    return (
+        f"The dashboard is at {dashboard.address(serving)}. It will be at "
+        f"{dashboard.address(saved)} once it restarts. Run: python -m cats_eye restart dashboard"
+    )
 
 
 def _mail_set(args: argparse.Namespace) -> int:
@@ -290,13 +307,16 @@ def _jobs_list(args: argparse.Namespace) -> int:
 
 
 def _today(args: argparse.Namespace) -> int:
-    with _database(args) as conn:
-        now, tz = args.clock.now(), _zone(args)
-        for line in today.header(conn, now, tz):
-            print(line)
+    """The header, then the day's rows, all read at one moment (`store.one_reading`): a run that
+    ends meanwhile is not counted running above rows that show it ended."""
+    now, tz = args.clock.now(), _zone(args)
+    with _database(args) as conn, store.one_reading(conn):
+        header = today.header(conn, now, tz)
         shown = today.shown(conn, now, tz)
-        if shown.plan_failed:
-            print(today.PLAN_FAILED)
+    for line in header:
+        print(line)
+    if shown.plan_failed:
+        print(today.PLAN_FAILED)
     rows = [entry.row for entry in shown.entries]
     if rows:
         print()
@@ -560,9 +580,9 @@ def build_parser() -> argparse.ArgumentParser:
     # Every command is a subparser with set_defaults(func=...), where func(args) -> int.
     commands = parser.add_subparsers(dest="command", title="commands")
     commands.add_parser("scheduler", help="run the scheduler").set_defaults(func=_scheduler)
-    commands.add_parser("keeper", help="start the scheduler if it is not running").set_defaults(
-        func=_keeper
-    )
+    commands.add_parser(
+        "keeper", help="start the scheduler and the dashboard if they are not running"
+    ).set_defaults(func=_keeper)
     dashboard_parser = commands.add_parser("dashboard", help="run the dashboard")
     dashboard_parser.add_argument(
         "--port", type=_port, help="listen on this port for this run only (it is not saved)"

@@ -16,17 +16,28 @@ PROBLEM = "dashboard.problem"
 END_ASKED = "dashboard.end_asked"
 # when a dashboard last ended in an orderly way (as clock.to_text); unset after a good start
 ENDED_AT = "dashboard.ended_at"
+# the port the running dashboard opened, which a start with --port or a `port` since can make
+# differ from the saved one; saved with its first beat, unset with its heartbeat at an orderly end
+SERVING_PORT = "dashboard.serving_port"
 BEAT_EVERY_S = 5
 
 
 def port_of(conn: sqlite3.Connection) -> int:
     """The saved port, else DEFAULT_PORT (also when what is saved is not a port)."""
-    saved = store.get_setting(conn, PORT_SETTING)
+    return _port(store.get_setting(conn, PORT_SETTING)) or DEFAULT_PORT
+
+
+def serving_port(conn: sqlite3.Connection) -> int | None:
+    """The port the running dashboard opened; None when unset or not a port."""
+    return _port(store.get_setting(conn, SERVING_PORT))
+
+
+def _port(saved: str | None) -> int | None:
     try:
-        number = int(saved) if saved is not None else DEFAULT_PORT
+        number = int(saved) if saved is not None else 0
     except ValueError:
-        return DEFAULT_PORT
-    return number if 1 <= number <= 65535 else DEFAULT_PORT
+        return None
+    return number if 1 <= number <= 65535 else None
 
 
 def address(port: int) -> str:

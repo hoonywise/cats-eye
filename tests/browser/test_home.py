@@ -331,7 +331,7 @@ def test_an_earlier_day_can_be_picked_from_the_list_and_by_date(served, page):
     expect(page).to_have_url(re.compile(r"\?day=2026-12-05$"))
     expect(page.locator("#day-title")).to_have_text("Sat Dec 5")
     field = page.locator("#pick-day")
-    expect(field).to_have_attribute("min", "2026-09-09")
+    expect(field).to_have_attribute("min", "2026-09-10")
     expect(field).to_have_attribute("max", "2026-12-08")
     field.fill("2026-11-20")
     page.get_by_role("button", name="Show", exact=True).click()

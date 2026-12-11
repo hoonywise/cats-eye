@@ -1,6 +1,7 @@
 import logging
 import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,20 @@ def started(home: Path, clk: FakeClock, *, left: ByPart = True, beats: ByPart = 
 
 def no_sleep(seconds: float) -> None:
     pass
+
+
+def with_an_old_beat(home: Path, clk: FakeClock, part: str) -> keeper.Spawn:
+    """A stand-in spawn whose parts never beat. As `part` is started, a heartbeat of it from 10
+    seconds before comes in (another process's): fresh, but from before the spawn."""
+    spawn = started(home, clk, beats=False)
+
+    def spawning(args: list[str], log: Path) -> proc.Spawned:
+        if args[-1] == part:
+            with closing(db.connect(home)) as conn:
+                store.beat(conn, part, 7, clk.now() - timedelta(seconds=10))
+        return spawn(args, log)
+
+    return spawning
 
 
 def dashboard_running(home: Path, when: datetime = NOW) -> None:
@@ -252,9 +267,10 @@ def test_it_waits_up_to_thirty_seconds_for_the_first_beat(home: Path):
 
 def test_a_beat_from_before_the_spawn_does_not_count(home: Path):
     clk = FakeClock(NOW)
-    store.beat(db.connect(home), "scheduler", 1, NOW - timedelta(seconds=90))
-    keeper.run(home, clk, spawn=started(home, clk, beats=False), sleep=no_sleep)
-    assert store.get_setting(db.connect(home), "keeper.problem") == "the scheduler did not start"
+    dashboard_running(home)
+    keeper.run(home, clk, spawn=with_an_old_beat(home, clk, "scheduler"), sleep=no_sleep)
+    with closing(db.connect(home)) as conn:
+        assert store.get_setting(conn, keeper.PROBLEM) == keeper.DID_NOT_START
 
 
 def test_a_scheduler_that_holds_the_lock_but_does_not_beat_is_not_started_twice(home: Path):
@@ -460,11 +476,11 @@ def test_a_dashboard_that_never_beats_is_noted_and_nothing_is_emailed(home: Path
 
 def test_a_dashboard_beat_from_before_the_spawn_does_not_count(home: Path):
     clk = FakeClock(NOW)
-    conn = db.connect(home)
-    store.beat(conn, "scheduler", 1, NOW)
-    dashboard_running(home, NOW - timedelta(seconds=90))
-    keeper.run(home, clk, spawn=started(home, clk, beats={DASHBOARD: False}), sleep=no_sleep)
-    assert store.get_setting(conn, keeper.DASHBOARD_PROBLEM) == keeper.DASHBOARD_DID_NOT_START
+    with closing(db.connect(home)) as conn:
+        store.beat(conn, "scheduler", 1, NOW)
+    keeper.run(home, clk, spawn=with_an_old_beat(home, clk, DASHBOARD), sleep=no_sleep)
+    with closing(db.connect(home)) as conn:
+        assert store.get_setting(conn, keeper.DASHBOARD_PROBLEM) == keeper.DASHBOARD_DID_NOT_START
 
 
 def test_a_dashboard_that_cannot_be_started_does_not_stop_the_scheduler_being_started(

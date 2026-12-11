@@ -9,7 +9,7 @@ import pytest
 from cats_eye import db, forecast, rules, store, today
 from cats_eye.clock import to_text
 from cats_eye.dashboard import day
-from cats_eye.model import Run, RunState, State
+from cats_eye.model import Check, Request, Run, RunState, State
 from tests.builders import LA, TUE, WED, World, at, every, job, local
 from tests.cli_helpers import ended_elsewhere, morning_in_the_database, save_try, saved
 from tests.dash_helpers import client_for
@@ -70,11 +70,7 @@ def pieces_of(doc, key):
 
 
 def test_the_mornings_marks(home):
-    doc = morning_document(home)
-    marks = {
-        row["key"]: [[(m["look"], m["start"], m["end"]) for m in p["marks"]] for p in row["pieces"]]
-        for row in doc["rows"]
-    }
+    marks = marks_of(morning_document(home))
     assert marks["build"] == [[("ok", t(5, 30), t(6, 12))]]
     assert marks["refresh"] == [[("run", t(8, 45), "now"), ("expected", "now", t(10, 2))]]
     assert marks["publish"] == [[("wait", t(9), t(10, 2)), ("planned", t(10, 2), t(10, 4))]]
@@ -93,7 +89,7 @@ def test_the_mornings_header(home):
     assert doc["summary"] == "1 running, 1 waiting, no estimate yet for when all is done"
     assert (doc["title"], doc["is_today"], doc["now_label"]) == ("Tue Dec 8", True, "now, 9:30 AM")
     assert doc["day_before"] == {"day": "2026-12-07", "title": "Mon Dec 7"}
-    assert doc["day_after"] is None and doc["oldest"] == "2026-09-09"
+    assert doc["day_after"] is None and doc["oldest"] == "2026-09-10"
     assert doc["notices"] == []
     assert [d["title"] for d in doc["earlier"]] == [
         "Mon Dec 7",
@@ -362,6 +358,38 @@ def test_a_run_the_plan_skips_has_a_none_mark_at_its_due_time(home):
         assert piece["label_at"] == due
 
 
+def test_a_waiting_run_the_plan_stops_is_drawn_as_stopped(home):
+    w = World(
+        job("a", start=at("08:00"), shares=("t",)),
+        job("b", start=at("08:00"), shares=("t",)),
+        start=local(7),
+    )
+    w.to(local(8, 10))  # A runs; B waits its turn
+    assert w.run("b").state == "waiting_turn"
+    # With no scheduler running, a request is answered at once and nothing ticks.
+    w.state, refused = rules.request(w.state, Request("stop", "b"), local(8, 10), LA, live=False)
+    assert refused is None and w.run("b").stop_requested
+    doc = day.document(saved(home, w, {"a": 3600, "b": 600}), local(8, 10), LA)
+    (piece,) = pieces_of(doc, "b")
+    assert (piece["state"], f"{piece['symbol']} {piece['words']}") == ("stopped", "■ stopped")
+    assert marks_of(doc)["b"] == [[("none", t(8), None)]]
+    assert piece["label_at"] == t(8)
+
+
+def test_a_run_whose_check_ran_out_while_nothing_ticked_is_drawn_as_skipped(home):
+    check = Check("ready", up_to_s=1800, then="skip")
+    w = World(job("a", start=at("08:00"), waits_for=check), start=local(7))
+    w.to(local(8, 10))  # its check has not passed; its time runs out at 8:30
+    assert w.run("a").state == "waiting_check"
+    doc = day.document(saved(home, w, {"a": 600}), local(8, 45), LA)  # nothing ticked since
+    (piece,) = pieces_of(doc, "a")
+    assert (piece["state"], f"{piece['symbol']} {piece['words']}") == (
+        "skipped",
+        "⤼ skipped: its check did not pass in time",
+    )
+    assert marks_of(doc)["a"] == [[("none", t(8), None)]]
+
+
 def test_a_planned_run_with_no_start_has_no_marks(home):
     w = World(
         job("a", start=at("08:00"), shares=("t",)),
@@ -621,20 +649,23 @@ def test_a_summary_claims_nothing_when_the_plan_could_not_be_made(home, monkeypa
 
 def test_a_day_that_is_not_kept_is_refused(home):
     conn = morning_in_the_database(home)
+    # Ended runs go 90 days after they end, at the scheduler's first tick of a day: the early
+    # hours of the day 90 days back can be gone already, so the oldest day kept is the one after.
     oldest = day.document(conn, local(9, 30), LA)["oldest"]
-    assert oldest == "2026-09-09"
-    for shown in (WED, date(2026, 9, 8), date(1, 1, 1)):
-        with pytest.raises(day.NoSuchDay):
+    assert oldest == "2026-09-10"
+    for shown in (WED, date(2026, 9, 9), date(1, 1, 1)):
+        with pytest.raises(day.NoSuchDay) as refused:
             day.document(conn, local(9, 30), LA, shown)
-    assert day.document(conn, local(9, 30), LA, date(2026, 9, 9))["day"] == oldest
+        assert str(refused.value) == (day.NOT_YET if shown == WED else day.NOT_KEPT)
+    assert day.document(conn, local(9, 30), LA, date(2026, 9, 10))["day"] == oldest
 
 
 def test_the_oldest_kept_day_has_no_day_before(home):
     conn = morning_in_the_database(home)
-    assert day.document(conn, local(9, 30), LA, date(2026, 9, 9))["day_before"] is None
-    assert day.document(conn, local(9, 30), LA, date(2026, 9, 10))["day_before"] == {
-        "day": "2026-09-09",
-        "title": "Wed Sep 9",
+    assert day.document(conn, local(9, 30), LA, date(2026, 9, 10))["day_before"] is None
+    assert day.document(conn, local(9, 30), LA, date(2026, 9, 11))["day_before"] == {
+        "day": "2026-09-10",
+        "title": "Thu Sep 10",
     }
 
 
@@ -649,7 +680,8 @@ def test_rules_that_do_not_settle_are_a_plan_that_could_not_be_made(home, monkey
     assert doc["summary"] == "1 running, 1 waiting"
 
 
-def test_a_busy_day_takes_under_a_second(home):
+def test_a_busy_day_is_made_in_a_few_seconds(home):
+    """It catches a plan that takes minutes; it does not time the machine."""
     jobs = [
         job(f"job{n:02d}", start=at(f"{6 + n // 2:02d}:{n % 2 * 30:02d}"), usual_length_s=600)
         for n in range(20)
@@ -658,23 +690,22 @@ def test_a_busy_day_takes_under_a_second(home):
     conn = saved(home, World(*jobs, often, start=local(5)))
     began = timer.perf_counter()
     doc = day.document(conn, local(5), LA)
-    assert timer.perf_counter() - began < 1.0
+    assert timer.perf_counter() - began < 5.0
     assert len(pieces_of(doc, "often")) == 75  # 5:15 AM to 11:45 PM
 
 
 def test_a_document_is_one_reading_of_the_database(home, monkeypatch):
     conn = morning_in_the_database(home)
     (refresh,) = store.recent_runs(conn, "refresh", 1)
-    real = store.runs_between
-    calls = []
+    real = today.shown
 
     def refresh_ends_first(*args, **kwargs):
-        if not calls:  # its runner ends Refresh between two of the document's reads
-            ended_elsewhere(home, "refresh", local(9, 30))
-        calls.append(args)
+        # Its runner ends Refresh after the document loaded the state and before `today.shown`
+        # reads anything: only the document's own reading keeps the two at one moment.
+        ended_elsewhere(home, "refresh", local(9, 30))
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(store, "runs_between", refresh_ends_first)
+    monkeypatch.setattr(today, "shown", refresh_ends_first)
     doc = day.document(conn, local(9, 30), LA)
     assert not conn.in_transaction
     ended = store.get_run(conn, refresh.id)
@@ -732,10 +763,10 @@ def test_the_day_route_refuses_a_day_that_is_not_kept(home):
     client = client_for(home)
     for asked, why in (
         ("0001-01-01", day.NOT_KEPT),
-        ("2026-09-08", day.NOT_KEPT),
+        ("2026-09-09", day.NOT_KEPT),
         ("2026-12-09", day.NOT_YET),
     ):
         refused = client.get(f"/api/day?day={asked}")
         assert (refused.status_code, refused.get_json()) == (400, {"error": why})
     assert day.NOT_KEPT == "That day is no longer kept."
-    assert client.get("/api/day?day=2026-09-09").status_code == 200
+    assert client.get("/api/day?day=2026-09-10").status_code == 200

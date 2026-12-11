@@ -355,19 +355,20 @@ def run_lines(
 
 
 def exit_words(tries: Sequence[Try]) -> str:
-    """The exit codes of the failed tries, in the order they first happened; nothing when no try
-    failed."""
-    codes: list[str] = []
-    for found in tries:
-        if found.result == "failed":
-            code = "no exit code" if found.exit_code is None else str(found.exit_code)
-            if code not in codes:
-                codes.append(code)
+    """The exit codes of the failed tries; nothing when no try failed. When every one has a code,
+    the codes in the order they first happened (`exit codes 3, 1`); when none has, `no exit code`;
+    otherwise each failed try in order (`no exit code, then exit code 1`)."""
+    codes = [found.exit_code for found in tries if found.result == "failed"]
     if not codes:
         return ""
-    if codes == ["no exit code"]:
+    if all(code is None for code in codes):
         return "no exit code"
-    return ("exit code " if len(codes) == 1 else "exit codes ") + ", ".join(codes)
+    if None in codes:
+        return ", then ".join(
+            "no exit code" if code is None else f"exit code {code}" for code in codes
+        )
+    distinct = list(dict.fromkeys(str(code) for code in codes))
+    return ("exit code " if len(distinct) == 1 else "exit codes ") + ", ".join(distinct)
 
 
 def _moment(moment: datetime, now: datetime, tz: tzinfo) -> str:

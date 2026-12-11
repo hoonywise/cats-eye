@@ -11,7 +11,8 @@ when a run starts, so the plan is the one the scheduler follows when the day goe
   is stopped at the limit and times out, as the runner would stop it. A run with no usual length
   never ends. So that a job's later runs are not called skipped only because the job has no
   length to go on, a run the rules drop while an earlier run of its job runs with no expected end
-  is planned at its due time, with no estimate (note 6.3).
+  is planned at its due time, with no estimate (note 6.3); not a run the owner asked to skip, which
+  stays as the rules dropped it.
 - A run asked to stop while it runs ends the moment the plan is made, stopped, as its runner
   ends it at once; the rules then do to the jobs after it what they do after a stop. A run of a
   removed job is the exception: with no job to end it with, the plan leaves it as it was.
@@ -32,6 +33,7 @@ from cats_eye.model import (
     ACTIVE,
     After,
     AskCheck,
+    Change,
     Effect,
     Every,
     Job,
@@ -146,8 +148,10 @@ class _Day:
         self.timing_out: set[int] = set()  # runs stopped at their job's time limit
         self.stopping: set[int] = set()  # runs asked to stop while they ran: they end at `now`
         # Runs the rules dropped as still busy while an earlier run of their job ran with no
-        # expected end: they are planned, not skipped (note 6.3).
+        # expected end: they are planned, not skipped (note 6.3), unless the owner asked to skip.
         self.planned_anyway: set[int] = set()
+        # The owner's skips that a dropped run kept from being planned anyway: each is for one run.
+        self.skip_kept: set[int] = set()
         self.ticks = 0
 
     # ------------------------------------------------------------ playing
@@ -224,15 +228,17 @@ class _Day:
             for r in self.state.runs
             if r.state is RunState.RUNNING and r.id not in self.ends
         }
+        skips = [c for c in self.state.changes if c.kind == "skip" and not c.used]
         self.state, effects = rules.tick(self.state, moment, self.tz)
-        self.planned_anyway |= {
-            r.id
-            for r in self.state.runs
-            if r.id not in known
-            and r.state is RunState.SKIPPED
-            and r.reason == rules.STILL_BUSY
-            and r.job_key in endless
-        }
+        for run in self.state.runs:
+            if (
+                run.id not in known
+                and run.state is RunState.SKIPPED
+                and run.reason == rules.STILL_BUSY
+                and run.job_key in endless
+                and not self._takes_a_skip(run, skips)
+            ):
+                self.planned_anyway.add(run.id)
         started = {e.run_id for e in effects if isinstance(e, StartTry)}
         for run in self.state.runs:
             if run.id in started:
@@ -243,6 +249,24 @@ class _Day:
                 self.waited.add(run.id)
         self.state = self._kept_alive(self.state)
         return effects
+
+    def _takes_a_skip(self, run: Run, skips: Sequence[Change]) -> bool:
+        """Whether one of the owner's skips (unused, from the state before the tick) is for this
+        dropped run: the skip the rules would have used for it had its job not been busy. A run
+        made for a time has the skip of its slot (`rules._due_for`); a run made after another
+        job, a skip with no slot that has not expired by its due time (`rules._after_ended`). The
+        run takes it: a later run does not find it again."""
+        for change in skips:
+            if change.job_key != run.job_key or change.id in self.skip_kept:
+                continue
+            if run.slot is not None:
+                found = change.slot == run.slot
+            else:
+                found = change.slot is None and change.expires_at > run.due_at
+            if found:
+                self.skip_kept.add(change.id)
+                return True
+        return False
 
     def _kept_alive(self, state: State) -> State:
         runs = tuple(

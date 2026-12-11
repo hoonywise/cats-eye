@@ -48,6 +48,7 @@ _NEEDS_ATTENTION = frozenset(
     {RunState.FAILED, RunState.TIMED_OUT, RunState.INTERRUPTED, RunState.MISSED}
 )
 _IN_LINE = frozenset({RunState.WAITING_CHECK, RunState.WAITING_TURN})
+_GOING = frozenset(state.value for state in ACTIVE)  # a plan item's state, while its run goes on
 _TRY_LOOKS = {
     RunState.SUCCEEDED.value: "ok",
     RunState.FAILED.value: "bad",
@@ -76,9 +77,9 @@ def document(
     state: State | None = None,
     boot: str = "",
 ) -> dict[str, Any]:
-    """The document for `day`: today when None, else a day from the oldest kept (today less
-    `store.RUNS_KEPT`) to today; any other raises NoSuchDay. Today's plan is made from `state`
-    when given, else from the state in the database.
+    """The document for `day`: today when None, else a day from the oldest kept whole (the day
+    after today less `store.RUNS_KEPT`) to today; any other raises NoSuchDay. Today's plan is made
+    from `state` when given, else from the state in the database.
 
     Everything in it is read at one moment (`store.one_reading`): a run that ends while the
     document is made is in it once, as it was when its reading began."""
@@ -97,7 +98,9 @@ def _document(
 ) -> dict[str, Any]:
     this_day = times.local_day(now, tz)
     shown_day = this_day if day is None else day
-    oldest = this_day - store.RUNS_KEPT
+    # `store.clean_up` removes ended runs by the moment RUNS_KEPT ago, at the scheduler's first
+    # tick of a day: the day that far back may already be missing its early hours.
+    oldest = this_day - store.RUNS_KEPT + timedelta(days=1)
     if shown_day > this_day:
         raise NoSuchDay(NOT_YET)
     if shown_day < oldest:
@@ -198,11 +201,12 @@ def _row(
 
 
 def _piece(entry: today.Entry, marks: list[Mark]) -> dict[str, Any]:
-    if entry.run is not None:
-        state = entry.run.state.value
+    run, item = entry.run, entry.item
+    if run is not None and not _waits_but_the_plan_ends_it(run, item):
+        state = run.state.value
     else:
-        assert entry.item is not None  # an entry is a run, a plan item, or both
-        state = entry.item.state
+        assert item is not None  # an entry is a run, a plan item, or both
+        state = item.state  # so the symbol says what the words say
     words = entry.row.what
     when = f", {entry.row.time}" if entry.row.time else ""
     label_at: Moment = None
@@ -229,19 +233,13 @@ def _marks(
     """What to draw for one entry: what its run did, then what the plan expects of it."""
     run, item = entry.run, entry.item
     if run is None:
-        # It ends in the plan without starting (skipped, missed): drawn as one that ended so. A
-        # planned run with no start is not one: the plan cannot say when it starts.
-        if (
-            item is not None
-            and item.start is None
-            and item.due is not None
-            and item.state != forecast.PLANNED
-        ):
+        # It ends in the plan without starting (skipped, missed): drawn as one that ended so.
+        if item is not None and item.due is not None and _ends_unstarted(item):
             return [("none", item.due, None)]
         return _to_start(item, job)
     if run.started_at is None:
-        if run.state not in ACTIVE:  # it ended without starting
-            return [("none", run.due_at, None)]
+        if run.state not in ACTIVE or _waits_but_the_plan_ends_it(run, item):
+            return [("none", run.due_at, None)]  # it ended without starting
         planned_start = item.start if item is not None else None
         return _wait(run.due_at, planned_start or NOW, now) + _to_start(item, job)
 
@@ -264,6 +262,25 @@ def _marks(
     elif run.state in _IN_LINE:  # put back in line after an interruption
         marks += _to_start(item, job)
     return marks
+
+
+def _ends_unstarted(item: forecast.PlanItem) -> bool:
+    """The plan ends the run without a start: skipped, stopped or missed. A planned run with no
+    start is not one: the plan cannot say when it starts."""
+    return item.start is None and item.state != forecast.PLANNED and item.state not in _GOING
+
+
+def _waits_but_the_plan_ends_it(run: Run, item: forecast.PlanItem | None) -> bool:
+    """A run that never started and still waits in the database, whose plan item ends it without
+    a start. With no scheduler running a request is answered at once and nothing ticks, so the
+    database can still say waiting for a run the plan's first tick stops or skips. It is drawn
+    as the plan has it: as a run that ended without starting."""
+    return (
+        run.started_at is None
+        and run.state in ACTIVE
+        and item is not None
+        and _ends_unstarted(item)
+    )
 
 
 def _wait(due: datetime, start: datetime | str, now: datetime) -> list[Mark]:

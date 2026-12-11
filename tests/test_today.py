@@ -260,6 +260,17 @@ def test_exit_words():
     assert today.exit_words([_try(1, "timed_out", None)]) == ""
 
 
+def test_exit_words_when_some_tries_have_no_exit_code():
+    # Each failed try is named, in order.
+    no_code_then_1 = [_try(1, "failed", None), _try(2, "failed", 1)]
+    assert today.exit_words(no_code_then_1) == "no exit code, then exit code 1"
+    mixed = [_try(1, "failed", 3), _try(2, "succeeded", 0), _try(3, "failed", None)]
+    assert today.exit_words(mixed) == "exit code 3, then no exit code"
+    three = [_try(1, "failed", None), _try(2, "failed", 1), _try(3, "failed", 1)]
+    assert today.exit_words(three) == "no exit code, then exit code 1, then exit code 1"
+    assert today.exit_words([_try(1, "failed", None), _try(2, "failed", None)]) == "no exit code"
+
+
 def test_shares_words():
     plain, sharing = job("a"), job("b", shares=("bi-token", "disk"))
     assert today.shares_words(plain, {}) == ""

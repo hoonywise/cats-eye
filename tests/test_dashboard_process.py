@@ -2,6 +2,7 @@ import logging
 import os
 import signal
 import socket
+import sqlite3
 import urllib.request
 from collections.abc import Callable
 from contextlib import closing
@@ -21,6 +22,7 @@ from cats_eye.dashboard import (
     HOST,
     PORT_SETTING,
     PROBLEM,
+    SERVING_PORT,
     address,
     process,
 )
@@ -132,6 +134,7 @@ def test_a_server_that_stops_by_itself_ends_the_dashboard(
     assert _setting(home, PROBLEM) == "its server stopped"
     assert dash_beat(home) is None
     assert _setting(home, ENDED_AT) == to_text(clk.now())
+    assert _setting(home, SERVING_PORT) is None
     assert capsys.readouterr().out == "The dashboard ended: its server stopped.\n"
     monkeypatch.setattr(waitress, "create_server", REAL_CREATE_SERVER)
     assert run_once(home, port=free_port(), max_loops=1) == 0
@@ -146,15 +149,18 @@ def test_a_server_that_cannot_be_closed_still_ends_and_says_so(
     stand_in = _stand_in(made, run=lambda: None, close=_cannot_close)
     monkeypatch.setattr(waitress, "create_server", stand_in)
     clk = FakeClock(START)
-    assert run_once(home, clk, port=free_port(), max_loops=50) == 6
-    assert _setting(home, PROBLEM) == "its server stopped"
-    assert dash_beat(home) is None
-    assert _setting(home, ENDED_AT) == to_text(clk.now())
-    printed = capsys.readouterr()
-    log = (paths.logs_dir(home) / "dashboard.log").read_text(encoding="utf-8")
-    assert "could not close its server (OSError)" in log
-    assert "secret-text" not in log + printed.out + printed.err
-    _really_close(made[0])
+    try:
+        assert run_once(home, clk, port=free_port(), max_loops=50) == 6
+        assert _setting(home, PROBLEM) == "its server stopped"
+        assert dash_beat(home) is None
+        assert _setting(home, ENDED_AT) == to_text(clk.now())
+        printed = capsys.readouterr()
+        log = (paths.logs_dir(home) / "dashboard.log").read_text(encoding="utf-8")
+        assert "could not close its server (OSError)" in log
+        assert "secret-text" not in log + printed.out + printed.err
+    finally:
+        for server in made:
+            _really_close(server)
 
 
 def test_a_server_that_cannot_be_closed_still_ends_when_asked(
@@ -164,29 +170,80 @@ def test_a_server_that_cannot_be_closed_still_ends_when_asked(
     text if the error reached it."""
     made: list[Any] = []
     monkeypatch.setattr(waitress, "create_server", _stand_in(made, close=_cannot_close))
-    with a_dashboard(home, port=free_port()) as dash:
-        assert dash.end() == 0
-    assert dash_beat(home) is None
-    assert _setting(home, ENDED_AT) == to_text(dash.clk.now())
+    try:
+        with a_dashboard(home, port=free_port()) as dash:
+            assert dash.end() == 0
+        assert dash_beat(home) is None
+        assert _setting(home, ENDED_AT) == to_text(dash.clk.now())
+        printed = capsys.readouterr()
+        log = (paths.logs_dir(home) / "dashboard.log").read_text(encoding="utf-8")
+        assert "could not close its server (OSError)" in log
+        assert "secret-text" not in log + printed.out + printed.err
+    finally:
+        for server in made:
+            _really_close(server)
+
+
+def test_an_error_in_its_own_loop_ends_it_and_says_why(
+    home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    real = store.beat
+    beats: list[int] = []
+
+    def locked_after_the_first(*args: Any, **kwargs: Any) -> None:
+        beats.append(1)
+        if len(beats) > 1:  # the database is locked past its wait during a beat
+            raise sqlite3.OperationalError("secret-text")
+        real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "beat", locked_after_the_first)
+    port = free_port()
+    clk = FakeClock(START)
+    assert run_once(home, clk, port=port, max_loops=50) == 7
+    assert len(beats) == 2  # it ended at the first beat that failed
+    socket.create_server(("127.0.0.1", port)).close()  # the server was closed
+    assert dash_beat(home) is None  # so doctor and the keep-alive do not see it running
+    assert _setting(home, PROBLEM) == "it ended with an error (OperationalError)"
+    assert _setting(home, ENDED_AT) == to_text(clk.now())
+    assert _setting(home, SERVING_PORT) is None
     printed = capsys.readouterr()
+    assert printed.out == "The dashboard ended: it ended with an error (OperationalError).\n"
     log = (paths.logs_dir(home) / "dashboard.log").read_text(encoding="utf-8")
-    assert "could not close its server (OSError)" in log
+    assert "OperationalError" in log and "_serve" in log  # its class and where it was raised
     assert "secret-text" not in log + printed.out + printed.err
-    _really_close(made[0])
+
+
+def test_a_server_that_stopped_is_closed_even_when_its_end_cannot_be_saved(
+    home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    monkeypatch.setattr(waitress, "create_server", _stand_in([], run=lambda: None))
+    real = store.set_setting
+
+    def locked_at_the_end(conn: sqlite3.Connection, key: str, value: str | None) -> None:
+        if key == PROBLEM and value is not None:  # only the write that says why it ended fails
+            raise sqlite3.OperationalError("secret-text")
+        real(conn, key, value)
+
+    monkeypatch.setattr(store, "set_setting", locked_at_the_end)
+    port = free_port()
+    assert run_once(home, FakeClock(START), port=port, max_loops=50) == 6
+    socket.create_server(("127.0.0.1", port)).close()  # the server was closed
+    printed = capsys.readouterr()
+    assert printed.out == "The dashboard ended: its server stopped.\n"
+    log = (paths.logs_dir(home) / "dashboard.log").read_text(encoding="utf-8")
+    assert "OperationalError" in log
+    assert "secret-text" not in log + printed.out + printed.err
 
 
 def test_it_listens_on_the_local_address_only(home, monkeypatch: pytest.MonkeyPatch):
-    seen: list[dict[str, Any]] = []
-    real = waitress.create_server  # pyright: ignore[reportAttributeAccessIssue]
-
-    def recording(app: Any, **kwargs: Any) -> Any:
-        seen.append(kwargs)
-        return real(app, **kwargs)
-
-    monkeypatch.setattr(waitress, "create_server", recording)
+    made: list[Any] = []
+    monkeypatch.setattr(waitress, "create_server", _stand_in(made))
     port = free_port()
     assert run_once(home, port=port, max_loops=1) == 0
-    assert [(made["host"], made["port"]) for made in seen] == [("127.0.0.1", port)]
+    # What the server's socket is bound to, as Waitress reads it back: numbers, as text.
+    assert [(server.effective_host, server.effective_port) for server in made] == [
+        ("127.0.0.1", str(port))
+    ]
 
 
 def test_it_ends_when_asked_and_removes_its_heartbeat(home):
@@ -199,6 +256,17 @@ def test_it_ends_when_asked_and_removes_its_heartbeat(home):
     assert _setting(home, END_ASKED) is None
     assert _setting(home, ENDED_AT) == to_text(dash.clk.now())  # so doctor says when it ended
     socket.create_server(("127.0.0.1", port)).close()  # the port is free again
+
+
+def test_a_serving_dashboard_saves_the_port_it_opened_until_it_ends(home):
+    save_setting(home, PORT_SETTING, "8080")
+    port = free_port()
+    with a_dashboard(home, port=port) as dash:  # for this run only, as `dashboard --port` is
+        dash.wait_until_beating()
+        assert _setting(home, SERVING_PORT) == str(port)
+        assert dash.end() == 0
+    assert _setting(home, SERVING_PORT) is None
+    assert _setting(home, PORT_SETTING) == "8080"
 
 
 def test_a_start_that_opens_the_port_forgets_when_the_last_one_ended(home):
@@ -369,6 +437,7 @@ def test_sigterm_ends_it_removing_its_heartbeat_and_handlers_are_put_back(home):
     assert signal.getsignal(signal.SIGTERM) == before
     assert dash_beat(home) is None  # a start right after it is not refused as a second one
     assert _setting(home, ENDED_AT) == to_text(START)
+    assert _setting(home, SERVING_PORT) is None
 
 
 def test_without_the_time_zone_it_does_not_start(
