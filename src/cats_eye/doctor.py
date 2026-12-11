@@ -15,7 +15,18 @@ from datetime import UTC, tzinfo
 from pathlib import Path
 from typing import Any, Literal
 
-from cats_eye import alerts, db, durations, keeper, mail, paths, scheduler, secrets, store
+from cats_eye import (
+    alerts,
+    dashboard,
+    db,
+    durations,
+    keeper,
+    mail,
+    paths,
+    scheduler,
+    secrets,
+    store,
+)
 from cats_eye.clock import Clock, from_text, local_zone, show
 from cats_eye.model import After, Job
 from cats_eye.scheduler import heartbeat_is_fresh
@@ -254,6 +265,24 @@ def _scheduler(conn: sqlite3.Connection, clock: Clock, tz: tzinfo) -> list[Resul
     return [_fail(f"Scheduler: not running; it was last seen {show(beat.beat_at, tz)}")]
 
 
+def _dashboard(conn: sqlite3.Connection, clock: Clock, tz: tzinfo) -> list[Result]:
+    """Every orderly end of a dashboard (`restart dashboard`, a signal, its server stopping)
+    removes its heartbeat and saves when it ended (`dashboard.ENDED_AT`, unset by a start that
+    opens the port); with neither, no dashboard has ever run on this data folder. A heartbeat
+    that is still there but not fresh is a dashboard that died. The address shown is the port the
+    dashboard opened (`dashboard.SERVING_PORT`), else the saved port's."""
+    beat = store.heartbeat(conn, "dashboard")
+    if beat is None:
+        ended = store.get_setting(conn, dashboard.ENDED_AT)
+        if ended is not None:
+            return [_fail(f"Dashboard: not running; it ended at {show(from_text(ended), tz)}")]
+        return [_fail("Dashboard: not running, and it has never run")]
+    if heartbeat_is_fresh(beat.beat_at, clock.now()):
+        at = dashboard.address(dashboard.serving_port(conn) or dashboard.port_of(conn))
+        return [_ok(f"Dashboard: running since {show(beat.started_at, tz)}, at {at}")]
+    return [_fail(f"Dashboard: not running; it was last seen {show(beat.beat_at, tz)}")]
+
+
 def _keeper(conn: sqlite3.Connection, clock: Clock, platform: str) -> list[Result]:
     beat = store.heartbeat(conn, "keeper")
     if beat is None:
@@ -360,9 +389,11 @@ def _problems(conn: sqlite3.Connection) -> list[Result]:
     results: list[Result] = []
     for name, who in (
         (keeper.PROBLEM, "keep-alive"),
+        (keeper.DASHBOARD_PROBLEM, "keep-alive"),
         (scheduler.PROBLEM, "scheduler"),
         (scheduler.CLOCK_PROBLEM, "scheduler"),
         (scheduler.KEEPALIVE_PROBLEM, "scheduler"),
+        (dashboard.PROBLEM, "dashboard"),
     ):
         problem = store.get_setting(conn, name)
         if problem:
@@ -409,6 +440,7 @@ def checks(
             results.append(_fail(f"{label}: not checked, because the database did not open"))
 
     needs_db("Scheduler", lambda conn: _scheduler(conn, clock, zone))
+    needs_db("Dashboard", lambda conn: _dashboard(conn, clock, zone))
     needs_db("Keep-alive", lambda conn: _keeper(conn, clock, platform))
     results += _safe("Keep-alive task", lambda: _task(home, run, platform))
     needs_db("Password store", _password_store)

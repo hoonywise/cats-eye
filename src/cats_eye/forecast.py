@@ -9,7 +9,13 @@ when a run starts, so the plan is the one the scheduler follows when the day goe
   "until it succeeds" with "not yet" codes) ends with its lowest "not yet" code instead: it is
   assumed to keep saying "not yet". A run whose usual length is longer than its job's time limit
   is stopped at the limit and times out, as the runner would stop it. A run with no usual length
-  never ends.
+  never ends. So that a job's later runs are not called skipped only because the job has no
+  length to go on, a run the rules drop while an earlier run of its job runs with no expected end
+  is planned at its due time, with no estimate (note 6.3); not a run the owner asked to skip, which
+  stays as the rules dropped it.
+- A run asked to stop while it runs ends the moment the plan is made, stopped, as its runner
+  ends it at once; the rules then do to the jobs after it what they do after a stop. A run of a
+  removed job is the exception: with no job to end it with, the plan leaves it as it was.
 - A check passes the moment it is asked.
 - No runner vanishes: in the copy, every running run's heartbeat is beyond the end of the plan,
   so the rules never call it interrupted and `rules.next_time` does not step once a minute.
@@ -27,6 +33,7 @@ from cats_eye.model import (
     ACTIVE,
     After,
     AskCheck,
+    Change,
     Effect,
     Every,
     Job,
@@ -40,6 +47,7 @@ PLANNED = "planned"
 LONGER_THAN_USUAL = "running longer than usual"
 NO_ESTIMATE = "no estimate yet"
 WAITS_ITS_TURN = "waits its turn"
+BEING_STOPPED = "being stopped"
 
 _HISTORY = 10  # a usual length is worked out from the newest lengths only
 _MAX_STEPS = 20_000  # ticks; a plan that needs more raises instead of looping
@@ -49,16 +57,25 @@ _ALIVE_PAST_THE_PLAN = timedelta(days=1)
 _KEPT = frozenset({RunState.RUNNING, RunState.WAITING_CHECK, RunState.RETRYING})
 
 
+class PlanTooLong(RuntimeError):
+    """The plan did not end within `_MAX_STEPS` ticks."""
+
+
 @dataclass(frozen=True)
 class PlanItem:
     job_key: str
-    # How it ends if it ends in the plan without starting (skipped, missed); else its state when
-    # the plan was made if that was running, waiting for a check or trying again; else "planned".
+    # How it ends if it ends in the plan without starting (skipped, missed), except a run planned
+    # with no estimate (note 6.3); else its state when the plan was made if that was running,
+    # waiting for a check or trying again; else "planned".
     state: str
-    start: datetime | None  # when the run started, in fact or in the plan; None if it never does
+    # When the run started, in fact or in the plan, or its due time when it is planned with no
+    # estimate (note 6.3); None if it never starts.
+    start: datetime | None
     end: datetime | None  # when it ends in the plan; None if it never starts or has no estimate
     note: str
     due: datetime | None = None  # the run's due time; None for a job that gets no run
+    run_id: int | None = None  # the run's id when it was in the state the plan was given
+    slot: datetime | None = None  # the run's slot; None for a run that has none
 
 
 def usual_length(lengths: Sequence[int], estimate_s: int | None) -> int | None:
@@ -94,7 +111,11 @@ def plan(
     day = _Day(state, now, tz, usual, alive_until=until + _ALIVE_PAST_THE_PLAN)
     since = running_since or {}
     for run in state.runs:
-        if run.state is RunState.RUNNING:
+        if run.state is not RunState.RUNNING:
+            continue
+        if run.stop_requested and run.job_key in state.jobs:
+            day.stop_now(run)
+        else:
             day.expect_end(run, since.get(run.id) or run.started_at or now)
     moment: datetime | None = now
     while moment is not None and moment <= until:
@@ -125,6 +146,12 @@ class _Day:
         self.longer: set[int] = set()  # runs already past their expected end at `now`
         self.waited: set[int] = set()  # runs seen waiting their turn once a tick had settled
         self.timing_out: set[int] = set()  # runs stopped at their job's time limit
+        self.stopping: set[int] = set()  # runs asked to stop while they ran: they end at `now`
+        # Runs the rules dropped as still busy while an earlier run of their job ran with no
+        # expected end: they are planned, not skipped (note 6.3), unless the owner asked to skip.
+        self.planned_anyway: set[int] = set()
+        # The owner's skips that a dropped run kept from being planned anyway: each is for one run.
+        self.skip_kept: set[int] = set()
         self.ticks = 0
 
     # ------------------------------------------------------------ playing
@@ -143,6 +170,11 @@ class _Day:
             end = self.now + _PAST_ITS_END
             self.longer.add(run.id)
         self.ends[run.id] = end
+
+    def stop_now(self, run: Run) -> None:
+        """A running run asked to stop ends now, stopped: its runner ends the try at once."""
+        self.stopping.add(run.id)
+        self.ends[run.id] = self.now
 
     def play(self, moment: datetime) -> None:
         """The runs expected to end by `moment` end, then the rules tick; each check they ask
@@ -171,15 +203,42 @@ class _Day:
         end = self.ends.get(run.id)
         if run.state is not RunState.RUNNING or end is None or end > moment:
             return run
-        job = self.state.jobs[run.job_key]  # a run with an expected end has a job (`_length`)
-        timed_out = run.id in self.timing_out
-        return rules.finish_try(run, job, moment, exit_code=_exit_code(job), timed_out=timed_out)
+        # A run with an expected end has a job: `_length` and `plan` give none to a removed job's.
+        job = self.state.jobs[run.job_key]
+        return rules.finish_try(
+            run,
+            job,
+            moment,
+            exit_code=expected_exit_code(job),
+            timed_out=run.id in self.timing_out,
+            stopped=run.id in self.stopping,
+        )
 
     def _tick(self, moment: datetime) -> list[Effect]:
         self.ticks += 1
         if self.ticks > _MAX_STEPS:
-            raise RuntimeError(f"the plan did not end within {_MAX_STEPS} steps, at {moment}")
+            raise PlanTooLong(f"the plan did not end within {_MAX_STEPS} steps, at {moment}")
+        # The jobs running with no expected end before the tick. `rules._turns` gives no turn while
+        # an ended run is still unhandled, and once a turn is given nothing new ends within that
+        # tick (the plan's runs end only in `play`). So a run that is running at the end of the
+        # tick but was waiting before it started after every drop of the tick, and is not counted.
+        known = {r.id for r in self.state.runs}
+        endless = {
+            r.job_key
+            for r in self.state.runs
+            if r.state is RunState.RUNNING and r.id not in self.ends
+        }
+        skips = [c for c in self.state.changes if c.kind == "skip" and not c.used]
         self.state, effects = rules.tick(self.state, moment, self.tz)
+        for run in self.state.runs:
+            if (
+                run.id not in known
+                and run.state is RunState.SKIPPED
+                and run.reason == rules.STILL_BUSY
+                and run.job_key in endless
+                and not self._takes_a_skip(run, skips)
+            ):
+                self.planned_anyway.add(run.id)
         started = {e.run_id for e in effects if isinstance(e, StartTry)}
         for run in self.state.runs:
             if run.id in started:
@@ -190,6 +249,24 @@ class _Day:
                 self.waited.add(run.id)
         self.state = self._kept_alive(self.state)
         return effects
+
+    def _takes_a_skip(self, run: Run, skips: Sequence[Change]) -> bool:
+        """Whether one of the owner's skips (unused, from the state before the tick) is for this
+        dropped run: the skip the rules would have used for it had its job not been busy. A run
+        made for a time has the skip of its slot (`rules._due_for`); a run made after another
+        job, a skip with no slot that has not expired by its due time (`rules._after_ended`). The
+        run takes it: a later run does not find it again."""
+        for change in skips:
+            if change.job_key != run.job_key or change.id in self.skip_kept:
+                continue
+            if run.slot is not None:
+                found = change.slot == run.slot
+            else:  # as `rules._after_ended` takes a skip, `used` there being `skip_kept` here
+                found = change.slot is None and change.expires_at > run.due_at
+            if found:
+                self.skip_kept.add(change.id)
+                return True
+        return False
 
     def _kept_alive(self, state: State) -> State:
         runs = tuple(
@@ -207,11 +284,14 @@ class _Day:
             before = given.get(run.id)
             if before is not None and before.state not in ACTIVE:
                 continue  # it had ended when the plan was made
-            state, note = self._state(run, before), self._note(run)
+            if run.id in self.planned_anyway:
+                state, start, end, note = PLANNED, run.due_at, None, NO_ESTIMATE
+            else:
+                state, start, end = self._state(run, before), run.started_at, self.ends.get(run.id)
+                note = self._note(run)
+            run_id = None if before is None else run.id
             found.append(
-                PlanItem(
-                    run.job_key, state, run.started_at, self.ends.get(run.id), note, run.due_at
-                )
+                PlanItem(run.job_key, state, start, end, note, run.due_at, run_id, run.slot)
             )
         listed = {item.job_key for item in found}
         follows = {
@@ -244,8 +324,11 @@ class _Day:
         return PLANNED
 
     def _note(self, run: Run) -> str:
-        """For a run that never runs, its reason. Otherwise the first that applies: running
-        longer than usual, no estimate yet, waits its turn."""
+        """Being stopped, for a run asked to stop while it ran. Then, for a run that never runs,
+        its reason. Otherwise the first that applies: running longer than usual, no estimate yet,
+        waits its turn."""
+        if run.id in self.stopping:
+            return BEING_STOPPED
         if run.id in self.longer:
             return LONGER_THAN_USUAL
         if _never_runs(run):
@@ -287,7 +370,7 @@ def _never_runs(run: Run) -> bool:
     return run.started_at is None and run.state not in ACTIVE
 
 
-def _exit_code(job: Job) -> int:
+def expected_exit_code(job: Job) -> int:
     """0, or for a watcher its lowest "not yet" code: it is assumed to keep saying "not yet"."""
     if isinstance(job.start, Every) and job.start.until_success and job.not_yet:
         return min(job.not_yet)

@@ -17,6 +17,7 @@ import pytest
 
 from cats_eye import (
     alerts,
+    ask,
     cli,
     db,
     keeper,
@@ -42,7 +43,7 @@ from tests.helpers import (
     scheduler_with,
     wait_until,
 )
-from tests.test_keeper import started
+from tests.test_keeper import dashboard_running, started
 
 RESTARTING = "The scheduler is stopping. The keep-alive starts it again within 5 minutes.\n"
 
@@ -711,6 +712,7 @@ def test_the_keeper_emails_by_itself_once_when_it_cannot_start_the_scheduler(hom
     clk = FakeClock(local(8))
     sent = []
     for _ in range(2):
+        dashboard_running(home, clk.now())  # each pass is about the scheduler only
         keeper.run(
             home,
             clk,
@@ -723,6 +725,7 @@ def test_the_keeper_emails_by_itself_once_when_it_cannot_start_the_scheduler(hom
 
 def test_the_keepers_email_says_what_and_when(home, monkeypatch):
     clk = FakeClock(local(8))
+    dashboard_running(home, clk.now())  # so no wait for a dashboard moves the clock on
     sent: list[tuple[str, str]] = []
 
     def send(conn, subject, body):
@@ -739,6 +742,7 @@ def test_the_keepers_email_says_what_and_when(home, monkeypatch):
 
     monkeypatch.setattr(keeper, "local_zone", unreadable)
     clk.advance(minutes=5)
+    dashboard_running(home, clk.now())
     keeper.run(home, clk, spawn=started(home, clk, beats=False), sleep=advance(clk), send=send)
     assert sent == [
         (
@@ -757,6 +761,7 @@ def test_the_keepers_email_says_what_and_when(home, monkeypatch):
 def test_a_healthy_keeper_pass_clears_both_settings(home):
     clk = FakeClock(local(8))
     conn = db.connect(home)
+    dashboard_running(home, clk.now())  # still fresh at the second pass, 30 seconds on
     keeper.run(
         home, clk, spawn=started(home, clk, beats=False), sleep=advance(clk), send=lambda *a: None
     )
@@ -778,6 +783,7 @@ def test_the_keepers_email_failing_does_not_raise_and_is_not_retried(home):
         raise mail.SendFailed("could not connect to the mail server (OSError)")
 
     for _ in range(2):
+        dashboard_running(home, clk.now())
         code = keeper.run(
             home, clk, spawn=started(home, clk, beats=False), sleep=advance(clk), send=failing
         )
@@ -794,6 +800,7 @@ def test_an_unexpected_mail_error_does_not_stop_the_keeper_and_its_text_is_not_l
     def broken(conn, subject, body):
         raise RuntimeError("smtp said: password=hunter2")
 
+    dashboard_running(home, clk.now())
     code = keeper.run(
         home, clk, spawn=started(home, clk, beats=False), sleep=advance(clk), send=broken
     )
@@ -1344,6 +1351,7 @@ def test_after_restart_there_is_no_heartbeat_so_the_keeper_starts_the_scheduler_
     assert store.heartbeat(conn, "scheduler") is None
     conn.close()
     clk = FakeClock(SystemClock().now())
+    dashboard_running(home, clk.now())
     spawn = started(home, clk)
     keeper.run(home, clk, spawn=spawn, sleep=advance(clk), send=lambda *a: None)
     assert len(spawn.calls) == 1
@@ -1404,6 +1412,7 @@ def test_a_restart_the_keeper_brings_back_after_five_minutes_sends_nothing(home)
     clk = FakeClock(local(5))
     stopped_for_a_restart(home, clk, job("a", command="x", start=at("08:45")))
     clk.set(local(5, 5))  # the keep-alive's next pass, five minutes later
+    dashboard_running(home, clk.now())  # it brings back the scheduler only
 
     def brings_it_back(args: list[str], log: Path) -> proc.Spawned:
         scheduler_again(home, clock=clk, spawn=fake_spawn).tick()  # the scheduler it starts
@@ -1684,6 +1693,7 @@ def restart_with(
 ) -> tuple[int, str]:
     """`restart`, waiting on the pretend clock of `paced`."""
     monkeypatch.setattr(cli, "time", paced)
+    monkeypatch.setattr(ask, "time", paced)  # the request is sent with `ask.send`
     try:
         return run_cli(home, "restart", clk=FakeClock(local(9)))
     finally:
@@ -1739,7 +1749,7 @@ def test_a_restart_answered_by_another_command_with_no_scheduler_running_is_refu
 
 
 def test_restart_that_no_scheduler_answers_is_cancelled(home, monkeypatch):
-    monkeypatch.setattr(cli, "ANSWER_WAIT_S", 0.3)
+    monkeypatch.setattr(ask, "ANSWER_WAIT_S", 0.3)
     keeper_checked_in(home)
     held = proc.Lock.acquire(paths.lock_file(home))
     assert held is not None

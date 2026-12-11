@@ -1,9 +1,19 @@
 from dataclasses import replace
 
-from cats_eye import alerts, db, store, today
-from cats_eye.model import Check, Run, RunState, State
-from tests.builders import LA, World, at, job, local
-from tests.cli_helpers import morning_in_the_database, save_try, saved
+import pytest
+
+from cats_eye import alerts, db, forecast, store, today
+from cats_eye.clock import FakeClock
+from cats_eye.model import Check, Run, RunState, State, Try
+from tests.builders import LA, TUE, WED, World, at, job, local
+from tests.cli_helpers import (
+    ended_elsewhere,
+    morning_in_the_database,
+    run_cli,
+    save_try,
+    saved,
+)
+from tests.test_forecast import USUAL, morning
 
 
 def test_todays_rows(home):  # the morning from the forecast tests, saved to the database
@@ -17,6 +27,118 @@ def test_todays_rows(home):  # the morning from the forecast tests, saved to the
         today.Row("12:00 PM", "Download", "planned, ends about 12:01 PM"),
         today.Row("6:00 PM", "Download", "planned, ends about 6:01 PM"),
         today.Row("", "Load", "after Download"),
+    ]
+
+
+def test_shown_is_the_rows_with_their_runs_and_items(home):
+    conn = morning_in_the_database(home)
+    shown = today.shown(conn, local(9, 30), LA)
+    assert [entry.row for entry in shown.entries] == today.rows(conn, local(9, 30), LA)
+    assert not shown.plan_failed
+    (refresh,) = [entry for entry in shown.entries if entry.job_key == "refresh"]
+    assert refresh.run is not None and refresh.run.state is RunState.RUNNING
+    assert refresh.item is not None and refresh.item.run_id == refresh.run.id
+    assert (refresh.job, refresh.moment) == ("Refresh", local(8, 45))
+    (report,) = [entry for entry in shown.entries if entry.job_key == "report"]
+    assert report.run is None and report.item is not None
+    (build,) = [entry for entry in shown.entries if entry.job_key == "build"]
+    assert build.run is not None and build.item is None  # it had ended: no plan item
+    (load,) = [entry for entry in shown.entries if entry.job_key == "load"]
+    assert load.moment is None
+
+
+def test_today_says_when_the_plan_could_not_be_made(home, monkeypatch):
+    conn = morning_in_the_database(home)
+    monkeypatch.setattr(forecast, "_MAX_STEPS", 1)
+    shown = today.shown(conn, local(9, 30), LA)
+    assert shown.plan_failed
+    assert [(entry.job, entry.row.what, entry.item) for entry in shown.entries] == [
+        ("Build", "succeeded (42m)", None),
+        ("Download", "not yet (1m)", None),
+    ]
+    code, out = run_cli(home, "today", clk=FakeClock(local(9, 30)))
+    assert code == 0
+    assert out.splitlines()[:4] == [
+        "Tuesday, December 8. 1 running, 1 waiting.",
+        "The scheduler is not running.",
+        today.PLAN_FAILED,
+        "",
+    ]
+
+
+def test_only_a_plan_too_long_is_said_any_other_error_goes_on_up(home, monkeypatch):
+    conn = morning_in_the_database(home)
+
+    def broken(*args, **kwargs):
+        raise NotImplementedError  # a RuntimeError, but not the forecast's own
+
+    monkeypatch.setattr(forecast, "plan", broken)
+    with pytest.raises(NotImplementedError):
+        today.shown(conn, local(9, 30), LA)
+
+
+def test_shown_reads_the_database_at_one_moment(home, monkeypatch):
+    conn = morning_in_the_database(home)
+    real = store.load_state
+    calls = []
+
+    def refresh_ends_first(*args, **kwargs):
+        if not calls:  # its runner ends Refresh after the day's runs were read
+            ended_elsewhere(home, "refresh", local(9, 30))
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "load_state", refresh_ends_first)
+    shown = today.shown(conn, local(9, 30), LA)
+    assert calls and not conn.in_transaction
+    assert [entry.row for entry in shown.entries if entry.job_key == "refresh"] == [
+        today.Row("8:45 AM", "Refresh", "running, ends about 10:02 AM")
+    ]
+
+
+def test_shown_inside_a_transaction_leaves_it_to_its_owner(home):
+    conn = morning_in_the_database(home)
+    with db.transaction(conn):
+        assert today.shown(conn, local(9, 30), LA).entries
+        assert conn.in_transaction
+    assert not conn.in_transaction
+
+
+def test_an_earlier_day_is_its_runs_and_no_plan(home):
+    w = World(job("build", start=at("07:00")), job("late", start=at("23:30")), start=local(6))
+    w.to(local(7, 20))
+    w.finish("build")
+    w.to(local(23, 45))  # "late" is still running after midnight
+    conn = saved(home, w, {"build": 600, "late": 600})
+    shown = today.shown(conn, local(0, 15, day=WED), LA, TUE)
+    assert not shown.plan_failed
+    assert [(e.row, e.item, e.run is not None) for e in shown.entries] == [
+        (today.Row("7:00 AM to 7:20 AM", "Build", "succeeded (20m)"), None, True),
+        (today.Row("11:30 PM", "Late", "running"), None, True),
+    ]
+
+
+def test_shown_plans_from_a_given_state(home):
+    conn = saved(home, World(job("build", start=at("08:00")), start=local(7)), {"build": 600})
+    loaded = store.load_state(conn, local(7))
+    moved = replace(loaded, jobs={"build": replace(loaded.jobs["build"], start=at("10:00"))})
+    shown = today.shown(conn, local(7), LA, state=moved)
+    assert [entry.row for entry in shown.entries] == [
+        today.Row("10:00 AM", "Build", "planned, ends about 10:10 AM")
+    ]
+    assert store.jobs(conn)["build"].start == at("08:00")  # the database is unchanged
+    assert today.rows(conn, local(7), LA) == [
+        today.Row("8:00 AM", "Build", "planned, ends about 8:10 AM")
+    ]
+
+
+def test_a_run_being_stopped_says_so(home):
+    w = morning()
+    assert w.request("stop", "refresh") is None
+    conn = saved(home, w, dict(USUAL))
+    rows = today.rows(conn, local(9, 30), LA)
+    assert [row for row in rows if row.job == "Refresh"] == [
+        today.Row("8:45 AM", "Refresh", "running, being stopped")
     ]
 
 
@@ -77,6 +199,15 @@ def test_a_skipped_run_shows_its_due_time_and_why(home):
     ]
 
 
+def test_a_first_day_shows_its_later_run_as_planned(home):
+    w = World(job("a", start=at("07:00", "12:00")), start=local(6))
+    conn = saved(home, w)  # no estimate and no runs yet
+    assert today.rows(conn, local(6), LA) == [
+        today.Row("7:00 AM", "A", "planned, no estimate yet"),
+        today.Row("12:00 PM", "A", "planned, no estimate yet"),
+    ]
+
+
 def test_a_run_waiting_for_its_check_shows_its_due_time(home):
     w = World(job("a", start=at("08:45"), waits_for=Check("ready")), start=local(7))
     w.to(local(8, 45))
@@ -114,3 +245,35 @@ def test_a_run_on_its_second_try_is_judged_from_that_try(home):
     assert today.rows(conn, local(8, 25), LA) == [
         today.Row("8:00 AM", "A", "running, ends about 8:30 AM")
     ]
+
+
+def _try(number, result, exit_code):
+    return Try(number, 1, number, local(9), local(9, 1), exit_code, result, "o")
+
+
+def test_exit_words():
+    assert today.exit_words([_try(1, "succeeded", 0)]) == ""
+    assert today.exit_words([_try(1, "failed", 3)]) == "exit code 3"
+    assert today.exit_words([_try(1, "failed", 3), _try(2, "failed", 3)]) == "exit code 3"
+    assert today.exit_words([_try(1, "failed", 3), _try(2, "failed", 1)]) == "exit codes 3, 1"
+    assert today.exit_words([_try(1, "failed", None)]) == "no exit code"
+    assert today.exit_words([_try(1, "timed_out", None)]) == ""
+
+
+def test_exit_words_when_some_tries_have_no_exit_code():
+    # Each failed try is named, in order.
+    no_code_then_1 = [_try(1, "failed", None), _try(2, "failed", 1)]
+    assert today.exit_words(no_code_then_1) == "no exit code, then exit code 1"
+    mixed = [_try(1, "failed", 3), _try(2, "succeeded", 0), _try(3, "failed", None)]
+    assert today.exit_words(mixed) == "exit code 3, then no exit code"
+    three = [_try(1, "failed", None), _try(2, "failed", 1), _try(3, "failed", 1)]
+    assert today.exit_words(three) == "no exit code, then exit code 1, then exit code 1"
+    assert today.exit_words([_try(1, "failed", None), _try(2, "failed", None)]) == "no exit code"
+
+
+def test_shares_words():
+    plain, sharing = job("a"), job("b", shares=("bi-token", "disk"))
+    assert today.shares_words(plain, {}) == ""
+    assert today.shares_words(sharing, {"bi-token": "BI token", "disk": None}) == (
+        "shares BI token, disk"
+    )

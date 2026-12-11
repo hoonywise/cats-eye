@@ -70,6 +70,10 @@ _ENDS_EVERY_CHAIN = frozenset({RunState.STOPPED, RunState.INTERRUPTED})
 # ---------------------------------------------------------------- the tick
 
 
+class DidNotSettle(RuntimeError):
+    """The rules did not settle within `_MAX_PASSES` passes of one tick."""
+
+
 def tick(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]]:
     effects: list[Effect] = []
     for _ in range(_MAX_PASSES):
@@ -80,7 +84,7 @@ def tick(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]]:
         if state == before:
             break
     else:
-        raise RuntimeError(f"the rules did not settle after {_MAX_PASSES} passes at {now}")
+        raise DidNotSettle(f"the rules did not settle after {_MAX_PASSES} passes at {now}")
     # Only now, with every pass done, are expired changes dropped: a change's slot is never
     # later than its expiry, so `scheduled_through = now` has already gone past it. Dropping one
     # inside the loop would let a later pass see its slot again, with the old scheduled_through.

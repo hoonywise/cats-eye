@@ -1,4 +1,5 @@
-"""The keep-alive pass: start the scheduler if it is not running, and email when it cannot."""
+"""The keep-alive pass: start the scheduler if it is not running, and email when it cannot; then
+start the dashboard if it is not running."""
 
 import logging
 import os
@@ -19,6 +20,9 @@ PROBLEM = "keeper.problem"  # what the last pass could not do; unset after a hea
 ALERTED = "keeper.alerted"  # the moment the keeper emailed about its problem; unset likewise
 DID_NOT_START = "the scheduler did not start"
 NOT_RESPONDING = "the scheduler is running but not responding"
+# why the last pass could not start the dashboard; unset by a pass that finds it running
+DASHBOARD_PROBLEM = "keeper.dashboard_problem"
+DASHBOARD_DID_NOT_START = "the dashboard did not start"
 
 Spawn = Callable[[list[str], Path], proc.Spawned]
 Send = Callable[[sqlite3.Connection, str, str], None]
@@ -34,10 +38,14 @@ def run(
     send: Send = mail.send_now,
     tz: tzinfo | None = None,
 ) -> int:
-    """One pass, then exit, unless the scheduler could not leave this process's group: then keep
-    passing every STAY_EVERY_S seconds (max_passes ends that, for tests). While it stays, a pass
-    that fails is logged and the next one follows: ending would end the scheduler with it. `tz`
-    is the zone its email shows the time in: the PC's when not given."""
+    """One pass, then exit, unless the scheduler or the dashboard could not leave this process's
+    group: then keep passing every STAY_EVERY_S seconds (max_passes ends that, for tests). While
+    it stays, a pass that fails is logged and the next one follows: ending would end what it
+    started with it. `tz` is the zone its email shows the time in: the PC's when not given.
+
+    The database is opened here, before either part is started, so the two never make a new
+    database together. The dashboard is looked at after the scheduler, and nothing in its part can
+    stop or fail the pass."""
     home.mkdir(parents=True, exist_ok=True)
     log = logs.setup(home, "keeper")
     conn = db.connect(home)
@@ -55,6 +63,8 @@ def run(
                 if not stays:
                     raise
                 log.exception("a pass failed; the next one is in %d seconds", STAY_EVERY_S)
+            if _look_after_the_dashboard(home, clock, conn, spawn, sleep, log):
+                stays = True
             passes += 1
             if not stays:
                 store.set_setting(conn, "keeper.mode", "exits")
@@ -95,25 +105,98 @@ def _pass(
         return NOT_RESPONDING, False
     lock.release()
     before = clock.now()
-    command = [sys.executable, "-m", "cats_eye", "--home", str(home), "scheduler"]
     try:
-        spawned = spawn(command, paths.logs_dir(home) / "scheduler.out")
+        spawned = _spawn("scheduler", home, spawn)
     except (proc.CannotStart, OSError) as problem:
         log.error("could not start the scheduler: %s", problem)
         return DID_NOT_START, False
+    if _first_beat("scheduler", before, clock, conn, sleep):
+        log.info("started the scheduler (process %d)", spawned.pid)
+        return None, not spawned.left_parent_group
+    log.error("started the scheduler (process %d) but it never beat", spawned.pid)
+    return DID_NOT_START, not spawned.left_parent_group
+
+
+def _spawn(part: str, home: Path, spawn: Spawn) -> proc.Spawned:
+    """Start `python -m cats_eye <part>` on this data folder, its output to logs/<part>.out."""
+    command = [sys.executable, "-m", "cats_eye", "--home", str(home), part]
+    return spawn(command, paths.logs_dir(home) / f"{part}.out")
+
+
+def _first_beat(
+    part: str,
+    before: datetime,
+    clock: Clock,
+    conn: sqlite3.Connection,
+    sleep: Callable[[float], None],
+) -> bool:
+    """Wait up to START_WAIT_S seconds for a fresh heartbeat of the part from `before` on."""
     for waited in range(START_WAIT_S + 1):
-        beat = store.heartbeat(conn, "scheduler")
+        beat = store.heartbeat(conn, part)
         if (
             beat is not None
             and beat.beat_at >= before
             and heartbeat_is_fresh(beat.beat_at, clock.now())
         ):
-            log.info("started the scheduler (process %d)", spawned.pid)
-            return None, not spawned.left_parent_group
+            return True
         if waited < START_WAIT_S:
             sleep(1)
-    log.error("started the scheduler (process %d) but it never beat", spawned.pid)
-    return DID_NOT_START, not spawned.left_parent_group
+    return False
+
+
+def _look_after_the_dashboard(
+    home: Path,
+    clock: Clock,
+    conn: sqlite3.Connection,
+    spawn: Spawn,
+    sleep: Callable[[float], None],
+    log: logging.Logger,
+) -> bool:
+    """The dashboard's part of a pass: whether it started a dashboard that Windows would not let
+    leave the group, so the keeper must stay.
+
+    Nothing in it can stop or fail the pass: an error is logged by its class name and where it was
+    raised, never its text, and the pass goes on. What it could not do is kept in
+    DASHBOARD_PROBLEM for `doctor`; nothing is emailed."""
+    stays = False
+    try:
+        problem, stays = _dashboard_pass(home, clock, conn, spawn, sleep, log)
+        if stays:  # first, so a failure noting the problem cannot end the keeper
+            store.set_setting(conn, "keeper.mode", "stays")
+        store.set_setting(conn, DASHBOARD_PROBLEM, problem)
+    except Exception as error:
+        log.error(
+            "could not look after the dashboard (%s)\n%s", type(error).__name__, logs.where(error)
+        )
+    return stays
+
+
+def _dashboard_pass(
+    home: Path,
+    clock: Clock,
+    conn: sqlite3.Connection,
+    spawn: Spawn,
+    sleep: Callable[[float], None],
+    log: logging.Logger,
+) -> tuple[str | None, bool]:
+    """Start the dashboard when its heartbeat is missing or not fresh. What it could not do (None
+    when the dashboard is running), and whether it started a dashboard that Windows would not let
+    leave the group."""
+    beat = store.heartbeat(conn, "dashboard")
+    if beat is not None and heartbeat_is_fresh(beat.beat_at, clock.now()):
+        log.info("the dashboard is running")
+        return None, False
+    before = clock.now()
+    try:
+        spawned = _spawn("dashboard", home, spawn)
+    except (proc.CannotStart, OSError) as error:
+        log.error("could not start the dashboard (%s)", type(error).__name__)
+        return DASHBOARD_DID_NOT_START, False
+    if _first_beat("dashboard", before, clock, conn, sleep):
+        log.info("started the dashboard (process %d)", spawned.pid)
+        return None, not spawned.left_parent_group
+    log.error("started the dashboard (process %d) but it never beat", spawned.pid)
+    return DASHBOARD_DID_NOT_START, not spawned.left_parent_group
 
 
 def _note(

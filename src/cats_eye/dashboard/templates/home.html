@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block scripts %}<script type="module" src="{{ url_for('static', filename='home.js') }}"></script>{% endblock %}
+{% block eye %}<span class="ce-eye" id="eye" role="img"></span>{% endblock %}
+{% block top %}
+<span class="ce-eye-words" id="eye-words"></span>
+<span class="ce-sum" id="summary"></span>
+<span class="ce-sp"></span>
+<span class="ce-sum" id="top-title"></span>
+<span class="ce-seg" role="group" aria-label="Theme">
+<button type="button" data-theme-choice="system">System</button>
+<button type="button" data-theme-choice="light">Light</button>
+<button type="button" data-theme-choice="dark">Dark</button>
+</span>
+{% endblock %}
+{% block main %}
+<noscript><p class="ce-noscript">This page needs JavaScript to show the day. Turn JavaScript on for it, then reload the page.</p></noscript>
+<ul class="ce-notices" id="notices" hidden></ul>
+<section class="ce-sec" aria-labelledby="day-title">
+<div class="ce-sech">
+<h2 id="day-title"></h2>
+<span class="ce-ranges" id="ranges" role="group" aria-label="Hours shown"></span>
+<span class="ce-sp"></span>
+<a class="ce-btn" id="day-before" hidden></a>
+<a class="ce-btn" id="day-after" hidden></a>
+<a class="ce-btn" id="today" href="/">Today</a>
+<select class="ce-btn" id="earlier" aria-label="An earlier day" hidden>
+<option value="">Earlier days</option>
+</select>
+<form class="ce-pick" action="/" method="get">
+<input class="ce-btn" type="date" name="day" id="pick-day" required aria-label="Any day kept">
+<button class="ce-btn" type="submit">Show</button>
+</form>
+</div>
+<div class="ce-timeline" id="timeline"></div>
+</section>
+<section class="ce-sec" aria-labelledby="jobs-title">
+<h2 id="jobs-title">Jobs</h2>
+<table class="ce-list" id="jobs">
+<thead>
+<tr><th scope="col">Job</th><th scope="col">Starts</th><th scope="col">Shares</th><th scope="col">Usually takes</th><th scope="col">Last 5 days</th><th scope="col">On or off</th><th scope="col">Last run</th></tr>
+</thead>
+<tbody></tbody>
+</table>
+</section>
+{% endblock %}

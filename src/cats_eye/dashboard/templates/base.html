@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="darkreader-lock">
+<meta name="cats-eye-token" content="{{ token }}">
+<title>{% block title %}cats-eye{% endblock %}</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='cats-eye.css') }}">
+<link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='eye.svg') }}">
+<script src="{{ url_for('static', filename='theme.js') }}"></script>
+{% block scripts %}{% endblock %}
+</head>
+<body>
+<header class="ce-top">
+{% block eye %}<span class="ce-eye" aria-hidden="true"></span>{% endblock %}
+<span class="ce-brand">cats-eye</span>
+{% block top %}{% endblock %}
+</header>
+<main>
+{% block main %}{% endblock %}
+</main>
+</body>
+</html>

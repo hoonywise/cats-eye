@@ -1,18 +1,34 @@
-"""What the commands `today`, `jobs list` and `runs` print: the lines, as plain sentences."""
+"""What the commands `today`, `jobs list` and `runs` print: the lines, as plain sentences. The
+dashboard's day document is made from the same entries (`shown`) and words."""
 
 import sqlite3
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, time, timedelta, tzinfo
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 
-from cats_eye import alerts, durations, forecast, store, times
+from cats_eye import alerts, durations, forecast, rules, store, times
 from cats_eye.clock import show, show_time
 from cats_eye.jobsfile import DAY_NAMES
 from cats_eye.keeper import PROBLEM as KEEPER_PROBLEM
-from cats_eye.model import ACTIVE, ALL_DAYS, WORDS, After, At, Every, Job, Run, RunState
+from cats_eye.model import (
+    ACTIVE,
+    ALL_DAYS,
+    WORDS,
+    After,
+    At,
+    Every,
+    Job,
+    Run,
+    RunState,
+    State,
+    Try,
+)
 from cats_eye.scheduler import CLOCK_PROBLEM, KEEPALIVE_PROBLEM, heartbeat_is_fresh
 from cats_eye.scheduler import PROBLEM as SCHEDULER_PROBLEM
 
 NO_ESTIMATE = "no estimate yet"
+NO_JOBS = "No jobs are loaded."
+PLAN_FAILED = "The plan for the rest of the day could not be worked out."
 
 _WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 _MONTHS = (
@@ -39,6 +55,24 @@ class Row:
     what: str
 
 
+@dataclass(frozen=True)
+class Entry:
+    """One row of the day, with what it was made from: a run, a plan item, or both."""
+
+    job_key: str
+    job: str  # the job's name
+    moment: datetime | None  # the moment it is shown at; None for a row with no time
+    row: Row
+    run: Run | None  # the run, when it exists; None for a run the plan makes
+    item: forecast.PlanItem | None  # its plan item, for one that is going or still to come
+
+
+@dataclass(frozen=True)
+class Shown:
+    entries: tuple[Entry, ...]
+    plan_failed: bool  # the plan could not be made; the entries are what has ended
+
+
 def _sentence(text: str) -> str:
     return text if text.endswith(".") else f"{text}."
 
@@ -60,16 +94,27 @@ class _Names:
 # ---------------------------------------------------------------- today
 
 
+def counts(runs: Iterable[Run]) -> tuple[int, int]:
+    """How many of the runs are running, and how many are waiting (trying again counts)."""
+    states = [run.state for run in runs]
+    return (
+        sum(1 for state in states if state is RunState.RUNNING),
+        sum(1 for state in states if state in _WAITING),
+    )
+
+
+def scheduler_is_running(conn: sqlite3.Connection, now: datetime) -> bool:
+    beat = store.heartbeat(conn, "scheduler")
+    return beat is not None and heartbeat_is_fresh(beat.beat_at, now)
+
+
 def header(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> list[str]:
     """The date and the counts; then, only when true, what needs attention."""
     local = now.astimezone(tz)
-    active = store.load_state(conn, now).runs
-    running = sum(1 for run in active if run.state is RunState.RUNNING)
-    waiting = sum(1 for run in active if run.state in _WAITING)
+    running, waiting = counts(store.load_state(conn, now).runs)
     day = f"{_WEEKDAYS[local.weekday()]}, {_MONTHS[local.month - 1]} {local.day}"
     lines = [f"{day}. {running} running, {waiting} waiting."]
-    beat = store.heartbeat(conn, "scheduler")
-    if beat is None or not heartbeat_is_fresh(beat.beat_at, now):
+    if not scheduler_is_running(conn, now):
         lines.append("The scheduler is not running.")
     for name in (SCHEDULER_PROBLEM, CLOCK_PROBLEM):
         if (problem := store.get_setting(conn, name)) is not None:
@@ -84,33 +129,101 @@ def header(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> list[str]:
     return lines
 
 
-def rows(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> list[Row]:
-    """The day's runs: those that ended, then the plan from now to the end of the local day, each
-    in order of the moment shown (the start, or the due time when there is none); a row with no
-    time comes last, by job name."""
+def shown(
+    conn: sqlite3.Connection,
+    now: datetime,
+    tz: tzinfo,
+    day: date | None = None,
+    *,
+    state: State | None = None,
+) -> Shown:
+    """The day's entries, each in order of the moment shown (the start, or the due time when
+    there is none); an entry with no time comes last, by job name.
+
+    Today (`day` None or the local day of `now`): the runs due today that ended, then the plan
+    from now to the end of the local day, made from `state` when given, else from the state in
+    the database. When the plan cannot be made (`forecast.PlanTooLong`, or the rules did not
+    settle: `rules.DidNotSettle`), only the runs that ended, with `plan_failed`; any other error
+    from the plan goes on up.
+    An earlier day: the runs due that day and no plan; a run still going says its state.
+
+    Everything is read at one moment (`store.one_reading`), in the caller's transaction when one
+    is open: a run that ends meanwhile is neither left out nor shown twice."""
+    with store.one_reading(conn):
+        return _shown(conn, now, tz, day, state)
+
+
+def _shown(
+    conn: sqlite3.Connection, now: datetime, tz: tzinfo, day: date | None, state: State | None
+) -> Shown:
     name = _Names(conn)
-    day_start, day_end = times.day_bounds(times.local_day(now, tz), tz)
-    shown = [
-        _ended_row(run, name(run.job_key), tz)
-        for run in store.runs_between(conn, day_start, day_end)
-        if run.state not in ACTIVE
-    ]
-    state = store.load_state(conn, now)
-    usual = {
-        key: forecast.usual_length(store.success_lengths(conn, key), job.usual_length_s)
-        for key, job in state.jobs.items()
-    }
+    if day is None:
+        day = times.local_day(now, tz)
+    day_start, day_end = times.day_bounds(day, tz)
+    due = store.runs_between(conn, day_start, day_end)
+    if day != times.local_day(now, tz):
+        found = [_run_entry(run, name(run.job_key), tz) for run in due]
+        return Shown(_in_order(found, now), plan_failed=False)
+    found = [_run_entry(run, name(run.job_key), tz) for run in due if run.state not in ACTIVE]
+    if state is None:
+        state = store.load_state(conn, now)
     started = {
         run.id: tries[-1].started_at
         for run in state.runs
         if run.state is RunState.RUNNING and (tries := store.tries(conn, run.id))
     }
-    plan = forecast.plan(
-        state, now, day_end - timedelta(seconds=1), tz, usual, running_since=started
+    try:
+        plan = forecast.plan(
+            state,
+            now,
+            day_end - timedelta(seconds=1),
+            tz,
+            usual_lengths(conn, state.jobs),
+            running_since=started,
+        )
+    except (forecast.PlanTooLong, rules.DidNotSettle):
+        return Shown(_in_order(found, now), plan_failed=True)
+    runs = {run.id: run for run in state.runs}
+    for item in plan:
+        job = name(item.job_key)
+        moment, row = _plan_row(item, job, tz)
+        run = None if item.run_id is None else runs.get(item.run_id)
+        found.append(Entry(item.job_key, job, moment, row, run, item))
+    return Shown(_in_order(found, now), plan_failed=False)
+
+
+def rows(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> list[Row]:
+    """The rows of today's entries (`shown`)."""
+    return [entry.row for entry in shown(conn, now, tz).entries]
+
+
+def usual_lengths(conn: sqlite3.Connection, jobs: Mapping[str, Job]) -> dict[str, int | None]:
+    """Each job's usual length in seconds, from its newest successful tries or its estimate."""
+    return {
+        key: forecast.usual_length(store.success_lengths(conn, key), job.usual_length_s)
+        for key, job in jobs.items()
+    }
+
+
+def _in_order(found: list[Entry], now: datetime) -> tuple[Entry, ...]:
+    return tuple(
+        sorted(
+            found,
+            key=lambda e: (e.moment is None, e.moment or now, e.job if e.moment is None else ""),
+        )
     )
-    shown += [_plan_row(item, name(item.job_key), tz) for item in plan]
-    shown.sort(key=lambda s: (s[0] is None, s[0] or now, s[1].job if s[0] is None else ""))
-    return [row for _, row in shown]
+
+
+def _run_entry(run: Run, job: str, tz: tzinfo) -> Entry:
+    """A run with no plan item: one that ended, as `_ended_row` words it; one still going (on
+    an earlier day) by its state's words, at its start or else its due time."""
+    if run.state in ACTIVE:
+        moment = run.started_at or run.due_at
+        return Entry(
+            run.job_key, job, moment, Row(show_time(moment, tz), job, WORDS[run.state]), run, None
+        )
+    moment, row = _ended_row(run, job, tz)
+    return Entry(run.job_key, job, moment, row, run, None)
 
 
 def _ended_row(run: Run, job: str, tz: tzinfo) -> tuple[datetime | None, Row]:
@@ -129,7 +242,9 @@ def _plan_row(item: forecast.PlanItem, job: str, tz: tzinfo) -> tuple[datetime |
     ends = f"ends about {show_time(item.end, tz)}" if item.end else ""
     match item.state:
         case RunState.RUNNING.value:
-            if item.note == forecast.LONGER_THAN_USUAL:
+            if item.note == forecast.BEING_STOPPED:
+                what = "running, being stopped"
+            elif item.note == forecast.LONGER_THAN_USUAL:
                 what = item.note
             elif item.note == forecast.NO_ESTIMATE:
                 what = "running, no estimate yet"
@@ -178,26 +293,46 @@ def start_words(job: Job, names: dict[str, str]) -> str:
     return "by hand"
 
 
+def on_words(job: Job) -> str:
+    """Whether the job is on, in a word."""
+    return "on" if job.on else "off"
+
+
+def shares_words(job: Job, shared: Mapping[str, str | None]) -> str:
+    """What the job shares, in words; nothing when it shares nothing."""
+    if not job.shares:
+        return ""
+    return "shares " + ", ".join(shared.get(key) or key for key in job.shares)
+
+
+def last_words(conn: sqlite3.Connection, job_key: str, tz: tzinfo) -> str:
+    """How the job's latest run that ended ended, and when; "never ran" when none has (among
+    its newest 10)."""
+    ended = [r for r in store.recent_runs(conn, job_key, 10) if r.state not in ACTIVE]
+    if not ended:
+        return "never ran"
+    when = ended[0].ended_at or ended[0].due_at
+    return f"{WORDS[ended[0].state]} {show(when, tz)}"
+
+
 def job_lines(conn: sqlite3.Connection, tz: tzinfo) -> list[str]:
     """One line for each job that is not removed, in order of name."""
     jobs = store.jobs(conn)
     names = {key: job.name for key, job in jobs.items()}
+    shared = store.shared(conn)
+    usual = usual_lengths(conn, jobs)
     lines: list[str] = []
     for key, job in jobs.items():
-        usual = forecast.usual_length(store.success_lengths(conn, key), job.usual_length_s)
-        ended = [r for r in store.recent_runs(conn, key, 10) if r.state not in ACTIVE]
-        last = "never ran"
-        if ended:
-            when = ended[0].ended_at or ended[0].due_at
-            last = f"{WORDS[ended[0].state]} {show(when, tz)}"
+        length = usual[key]
         parts = (
             f"{job.name} ({key})",
-            "on" if job.on else "off",
+            on_words(job),
             start_words(job, names),
-            NO_ESTIMATE if usual is None else durations.show(usual),
-            last,
+            shares_words(job, shared),
+            NO_ESTIMATE if length is None else durations.show(length),
+            last_words(conn, key, tz),
         )
-        lines.append("   ".join(parts))
+        lines.append("   ".join(part for part in parts if part))
     return lines
 
 
@@ -219,6 +354,23 @@ def run_lines(
     ]
 
 
+def exit_words(tries: Sequence[Try]) -> str:
+    """The exit codes of the failed tries; nothing when no try failed. When every one has a code,
+    the codes in the order they first happened (`exit codes 3, 1`); when none has, `no exit code`;
+    otherwise each failed try in order (`no exit code, then exit code 1`)."""
+    codes = [found.exit_code for found in tries if found.result == "failed"]
+    if not codes:
+        return ""
+    if all(code is None for code in codes):
+        return "no exit code"
+    if None in codes:
+        return ", then ".join(
+            "no exit code" if code is None else f"exit code {code}" for code in codes
+        )
+    distinct = list(dict.fromkeys(str(code) for code in codes))
+    return ("exit code " if len(distinct) == 1 else "exit codes ") + ", ".join(distinct)
+
+
 def _moment(moment: datetime, now: datetime, tz: tzinfo) -> str:
     """The time, with the day when it is not today."""
     same_day = times.local_day(moment, tz) == times.local_day(now, tz)
@@ -233,12 +385,18 @@ def _run_line(
         words = f"{words}: {run.reason}" if run.reason else words
         started, length, output = "never started", "-", "-"
     else:
+        tries = store.tries(conn, run.id)
+        if exits := exit_words(tries):
+            words += (
+                f" ({exits})"
+                if run.state is RunState.FAILED
+                else f" (an earlier try failed: {exits})"
+            )
         started = f"started {_moment(run.started_at, now, tz)}"
         ended = run.ended_at
         length = (
             "-" if ended is None else durations.show(int((ended - run.started_at).total_seconds()))
         )
-        tries = store.tries(conn, run.id)
         output = tries[-1].output if tries else "-"
     parts = [words, f"due {_moment(run.due_at, now, tz)}", started, length, output]
     return "   ".join(parts if job is None else [job, *parts])

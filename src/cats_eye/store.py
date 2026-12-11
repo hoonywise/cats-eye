@@ -3,14 +3,16 @@ the daily clean-up of what is past its time, run output included.
 
 Every writing function takes its own transaction (db.transaction), so call it outside one. The
 one exception is `save_state`: the caller holds the transaction, so that loading the state,
-running the rules and saving what changed happen as one step."""
+running the rules and saving what changed happen as one step. Several reads that must agree go
+inside `one_reading`."""
 
 import json
 import logging
 import os
 import shutil
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -30,6 +32,22 @@ from cats_eye.model import (
 )
 
 _log = logging.getLogger("cats_eye.scheduler")  # clean_up runs in the scheduler, so its log
+
+
+@contextmanager
+def one_reading(conn: sqlite3.Connection) -> Iterator[None]:
+    """Every read inside sees the database at one moment: one read transaction, ended without
+    writing anything, also when the block raises. Nothing inside may write. Inside a transaction
+    that is already open it joins that one, which its owner ends."""
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
 
 
 @dataclass(frozen=True)
