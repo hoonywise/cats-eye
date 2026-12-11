@@ -342,6 +342,18 @@ def test_an_earlier_day_shows_what_happened_and_no_plan(home):
     assert all(not row["pieces"] for row in doc["rows"])
 
 
+def test_an_earlier_day_carries_the_notices_of_now(home):
+    w = World(job("build", start=at("08:00")), start=local(7))
+    w.to(local(8, 10))
+    w.finish("build")
+    conn = saved(home, w)  # no scheduler beats
+    doc = day.document(conn, local(9, day=WED), LA, TUE)
+    assert doc["notices"] == ["The scheduler is not running."]
+    assert doc["eye"] == "good"  # the eye of an earlier day looks only at that day's runs
+    store.beat(conn, "scheduler", 1, local(8, 59, 30, day=WED))
+    assert day.document(conn, local(9, day=WED), LA, TUE)["notices"] == []
+
+
 def test_the_job_list(home):
     conn = morning_in_the_database(home)
     (refresh,) = [j for j in day.document(conn, local(9, 30), LA)["jobs"] if j["key"] == "refresh"]
