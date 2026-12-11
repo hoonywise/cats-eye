@@ -139,7 +139,7 @@ Designer's call: these are small, they are the same facts the page shows, and th
 
 Designer's call. Today, a job with no usual length and no runs yet is planned as never ending, so its own later runs that day are shown as skipped. From this stage, the plan does not skip a later run of a job only because an earlier run of the same job has no length to go on. The later run is shown as planned, with the note "no estimate yet".
 
-Nothing else changes. A job that starts after it is still shown without a time, with "no estimate yet". A job that shares something with it still waits. What the scheduler really does is not touched: it skips a run only when the earlier one is in fact still going. The change is in `forecast.py` and its tests.
+Nothing else changes. A job that starts after it is still shown without a time: with "no estimate yet", or with "after" and that job's name when it has a usual length of its own. A job that shares something with it still waits. What the scheduler really does is not touched: it skips a run only when the earlier one is in fact still going. The change is in `forecast.py` and its tests.
 
 ### 6.4 The sentence before a change
 
@@ -186,7 +186,7 @@ Designer's call. The main design says stage 2 is done when everything in the sta
 - How the dashboard notices that nothing changed, so that asking every few seconds stays cheap.
 - The shape of the request that adds, changes or removes one job, and how cats-eye remembers that a job was last changed on the page.
 - How the dashboard is told to end itself for `restart dashboard`.
-- How the page's own behaviour is tested. Server behaviour is tested with Flask's test client. A browser test tool may be added for development only, if it runs on macOS and Windows without Node.
+- How the page's own behaviour is tested. Server behaviour is tested with Flask's test client. A browser test tool may be added for development only, if it runs on macOS and Windows without Node being installed (the tool may bring its own driver program).
 - The exact words on the page, in plain language.
 
 ## 8. Done when

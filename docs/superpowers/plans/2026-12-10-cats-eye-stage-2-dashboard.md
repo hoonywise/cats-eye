@@ -10,6 +10,90 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-10-cats-eye-stage-2-dashboard-design.md` (called "the note" below), which adds to `docs/superpowers/specs/2026-12-08-cats-eye-design.md` (called "the main design"), sections 7, 8, 9, 11, 13, 14 and 15. Where the two disagree the note wins. Executors read both. The three prototypes in `docs/design/prototypes/` are the reference for layout and behaviour.
 
+## As built: pull request A
+
+This part was written when pull request A was finished. Where it differs from the text below, it is what the code does. Tasks 9 and 10 were done in pull request A, while Task 1 waited for the owner; pull request B starts at Task 11.
+
+Order of the work
+- Tasks 10 and 9 were done right after Task 3, on the branch of pull request A, while the check on the target PC (Task 1) was waiting. They belong to pull request A now.
+
+The forecast (`forecast.py`), after Tasks 2 and 10
+- `PlanItem` ends with `run_id` (the run's id when the run was in the state the plan was given, else None) and `slot` (the run's slot). `forecast.expected_exit_code(job)` is public.
+- A job's first day: a run the plan drops as "its earlier run had not finished" while that job's earlier run is running with no expected end is shown as planned, at its due time, with the note `no estimate yet`. The check is made on the state before the tick that drops it.
+- A stop request: a run that is running when the plan is made and has `stop_requested` ends at `now`, stopped. Its item keeps the state `running`, has `end == now` and the note `forecast.BEING_STOPPED` ("being stopped"), checked before every other note; `today` words it `running, being stopped`. A removed job's running run is left as it was (running, no end): the plan has no Job for it.
+- For anything that draws a running run: no "expected" part when the item's note is `forecast.LONGER_THAN_USUAL` or `forecast.BEING_STOPPED`.
+
+The command line (`today.py`, `cli.py`), after Task 3
+- `today.exit_words(tries)`, `today.shares_words(job, shared)`, `today.NO_JOBS`. In `runs`: `failed (exit code 3)`; any other state with a failed try: `<words> (an earlier try failed: exit code 3)`.
+
+The dashboard part (`dashboard/process.py`, `dashboard/app.py`), after Task 4
+- `process.run` returns 0 (ended when asked, or on a signal), 3 (another process's `dashboard` heartbeat is fresh, whatever port was asked for; or the port is taken by one), 4 (no time zone), 5 (the port could not be opened), 6 (its server stopped by itself). `dashboard.PROBLEM` holds `port <n> could not be opened (<class name>)`, `its server stopped (<class name>)` or `its server stopped`; a start that opens the port unsets it.
+- Every orderly end (asked, a signal, the server stopped) removes the `dashboard` heartbeat. A heartbeat that is still there and stale means the process died.
+- `dashboard.END_ASKED` names a dashboard as `f"{pid}:{clock.to_text(heartbeat.started_at)}"`. The dashboard clears its heartbeat before its first beat, so `started_at` is that process's own start. An END_ASKED naming another process is removed once the port is open.
+- Waitress sets SO_REUSEADDR on every system, so before `waitress.create_server(app, host=HOST, port=port, threads=4)` `run` opens and closes a plain `socket.create_server((HOST, port))` to find a port in use (Windows would otherwise share it). The server is closed inside Waitress's own loop thread; an error while closing is logged by class name only.
+- The app: the Host and Origin names leave the port out when it is 80 (Werkzeug and browsers do). `app.debug` is set False explicitly. An error in a view is logged as `<method> <path> failed: <class name>` with frames through `logs.where(error)`, never the error's text. `create_app(home, clock, tz, *, port, token, boot)` gives every template the token; `base.html` has a `main` block.
+- `tests/dash_helpers.py`: `PORT`, `TOKEN`, `ORIGIN`, `app_for`, `client_of`, `client_for`, `post`, `free_port`. Tests that run a real dashboard make the database first (`db.connect(home).close()`): two connections making a brand-new database at the same moment can fail in stage 1's `db.connect`.
+- The two parts must never make a brand-new database together: the keeper opens the database itself before it starts either part.
+
+The keep-alive, `doctor` and `restart`, after Task 5
+- `dashboard.ENDED_AT = "dashboard.ended_at"`: set to `to_text(clock.now())` at every orderly end of a dashboard, in the write that removes its heartbeat; unset by a start that opens the port. `doctor` with no dashboard heartbeat says `Dashboard: not running; it ended at <moment>` when it is set, and `Dashboard: not running, and it has never run` when it is not.
+- `keeper.DASHBOARD_PROBLEM`, `keeper.DASHBOARD_DID_NOT_START`. The keeper looks at the scheduler first, then at the dashboard inside its own `try`; nothing about the dashboard can stop or fail the scheduler's part. A test that runs `keeper.run` and is not about the dashboard saves a fresh dashboard heartbeat first (`dashboard_running(home, now)` in the tests), before each pass when it loops.
+- `restart [scheduler|dashboard|all]`; `restart` alone is the scheduler. `restart dashboard` writes `dashboard.END_ASKED` and waits up to `cli.DASHBOARD_STOP_WAIT_S` (15 s).
+
+The day document (`today.py`, `dashboard/day.py`, `GET /api/day`), after Task 6
+- `today.Entry`, `today.Shown`, `today.shown(conn, now, tz, day=None, *, state=None)`, `today.PLAN_FAILED`, `today.usual_lengths`. `today.shown` catches exactly `forecast.PlanTooLong` and `rules.DidNotSettle` (both `RuntimeError`s) and then gives the ended runs with `plan_failed` true; any other error goes up. `clock.show_day(day)` gives `Tue Dec 8`.
+- `day.document(conn, now, tz, day=None, *, state=None, boot="")` has the shape in the plan's Task 6 (task-6-brief.md, "The document"), with these differences and additions:
+  - It raises `day.NoSuchDay(ValueError)` for a day after today (`day.NOT_YET`, "That day has not come yet.") or before `oldest` (`day.NOT_KEPT`, "That day is no longer kept."). Its text is made to be shown. The route answers 400 `{"error": <that text>}`, and 400 with `app.NOT_A_DAY` for a value that is not a date.
+  - `day_before` is null on the oldest kept day; `day_after` is null on today.
+  - `notices` holds `today.header`'s lines after the first on every day shown (they describe cats-eye now); `PLAN_FAILED` only on today. The eye follows its rules for the day shown.
+  - When the plan could not be made, today's summary is the counts only (`1 running, 1 waiting`, or `nothing running`).
+  - A removed job that has an entry on the day has a row with `"on": false`.
+  - Marks: while a run is running, its last try is the current one (one `run` mark from that try's start to `"now"`), whatever the try's own end. No `expected` mark when the item's note is `forecast.LONGER_THAN_USUAL` or `forecast.BEING_STOPPED`. A try with no end that is not a running run's current try is `bad` from its start to the next try's start, or to the run's end; no mark when neither exists. The one-minute threshold applies to every `wait` mark.
+  - For today, rows and the job list use the jobs of the state the plan was made from (a given `state` shows a changed job's new rule).
+- Known and left as built, waiting for the owner: a run put back in line after an interruption that then waits its turn has a plan item starting at its FIRST start, so `today` and the document show a planned bar from there. Do not work around it in `dashboard/`.
+  - Added in Task 7: the document carries `"today"` (the local day of `now`, as `YYYY-MM-DD`) on every day shown, and each entry of `jobs` carries `"on_words"` (`on` or `off`, from `today.on_words`, which `today.job_lines` also uses). No script does date arithmetic or makes a word.
+
+The home page (`templates/home.html`, `static/*.js`), after Task 7
+- `api.js`: `get(path)`, `post(path, body)`. `timeline.js`: `draw(root, doc, rangeId, nowMs)`, `position(range, ms)`. The chosen day is in `?day=YYYY-MM-DD`; the chosen range in `localStorage["cats-eye-range"]`; the theme in `localStorage["cats-eye-theme"]`.
+- The app sends `.js`, `.css` and `.svg` with their own content types (Windows would otherwise take them from the registry, and `nosniff` would refuse a script sent as text/plain).
+- A piece's label sits after its last mark; when the end of the track would cut it and the full label fits on the left of the piece's first mark, it sits there; otherwise it is cut short. Its `title` always holds the full tip.
+- Browser tests: `tests/browser/conftest.py` gives `served` (url, clock, home) and `page` (1280 by 900, headless; it fails a test on a console error or a page error). `pytest.importorskip("playwright.sync_api")` is at the top of each browser test file, not in the conftest. The helpers that run a real dashboard in a thread are in `tests/dash_helpers.py`.
+
+After pull request A's fixes 1 (they override the lines above where they differ)
+- `store.one_reading(conn)`: a read transaction (BEGIN ... ROLLBACK) so that every read that makes one document sees the same moment. `day.document` uses it, and `today.shown` when it is called outside a transaction. Nothing is written inside it.
+- `dashboard.PROBLEM` is unset by a start that opens the port AND by every beat of a serving dashboard: it always means "why no dashboard is serving".
+- Marks: a run the plan makes that ends in the plan without starting (no run yet, a due time, no start, state not `forecast.PLANNED`: skipped or missed) has one `none` mark at its due time. A planned item with no start has no marks.
+- Summary: an item whose note is `forecast.LONGER_THAN_USUAL` counts as having no end, so the summary reads `..., no estimate yet for when all is done`.
+- An eye with none of the classes `good`, `busy`, `bad` is a neutral grey (the page knows nothing yet, or the dashboard is not answering).
+
+After pull request A's fixes 2 (the review of pull request #6; they override the lines above where they differ)
+- `process.run` also returns 7: an error in its own once-a-second loop. It is logged by class name and frames, the server is closed, the heartbeat removed with `ENDED_AT` set, `PROBLEM` is `it ended with an error (<class name>)`, and it prints `The dashboard ended: <that problem>.`. Each step of that last bookkeeping is guarded, so a failing database cannot stop the close.
+- `dashboard.SERVING_PORT = "dashboard.serving_port"`, `dashboard.serving_port(conn) -> int | None`: the port the running dashboard opened; set by a start that opens the port, unset at every orderly end. `doctor`'s running line shows it. `port` with no number, when a dashboard is serving on another port than the saved one: `The dashboard is at http://127.0.0.1:<serving>. It will be at http://127.0.0.1:<saved> once it restarts. Run: python -m cats_eye restart dashboard`.
+- `oldest` is `today - store.RUNS_KEPT + 1 day`: only whole days are offered (2026-09-10 in the fixture whose today is 2026-12-08).
+- `today.exit_words`, mixed case: every failed try in order, joined by `, then `: `failed (no exit code, then exit code 1)`.
+- Marks: a run that has not started, is still active in the database, and whose plan item ends without starting (no scheduler has ticked since a stop was asked, or its check's time ran out) takes the item's state and has one `none` mark at its due time.
+- The forecast's first-day rule leaves a dropped run skipped when the owner asked to skip that run (a slot skip, or an "after" job's skip, taken once as `rules._after_ended` takes it).
+- The command `today` does all its reads in one `store.one_reading`.
+- The `keeper` command's help: `start the scheduler and the dashboard if they are not running`.
+
+After pull request A's fixes 3 (the page)
+- Labels in a row: every label has an anchor after its piece's last mark; a piece with no marks is anchored after everything else drawn in its row (at the left of the track when it is the row's only piece). A label's room runs to the nearest mark, or label already placed, to its right. Room is given first to pieces that are running or still to come, left to right, then to the others. A label with less than 24 px of room is not shown; its piece's marks hold the full tip as their `title`. A label lying over another piece's mark has no background. A label the end of the track would cut still moves to the left of its piece's first mark when it fits there.
+- The eye: its pupil differs by state (a slit for `good`, round for `busy`, wide with a ring for `bad`, none when nothing is known), and its words are shown as text after the name, on every state.
+- The last hour of a range is always labelled. A request that has no answer after 10 seconds is given up as `The dashboard is not answering.`, and the page asks again at its usual pace.
+
+For later tasks (found by the review of pull request A; no code yet):
+- Tasks 11, 16 and 18: a request the rules accept that leaves the state as it was (`set_shared`) must not be previewed as "Nothing would change."; its preview shows the sentences `said.will` gives for it.
+- Task 20: the refusals of a retime ("it has no run at that time", "it already has a run at that time", the repeat refusal, "that time has already passed") and the earliest time a drag may choose are schedule rules. They go in `rules.py` and are called from `forms.py` and `day.py`, as `rules.move_refusal` is.
+- The task that adds the first request that changes something: each dashboard process makes a new token, so a page left open across `restart dashboard` holds an old one. The document's `boot` is there so the page can reload itself, or say so, in place of reporting that the dashboard is not answering.
+
+Found by the review of pull request A and left for later:
+- The summary's "all done by about" ignores a planned job that has no start time. A right answer needs the plan to say whether such a job will run today.
+- A run put back in line after an interruption that then waits its turn is planned from its first start, and its cut-off try has no mark.
+- The keep-alive waits up to 30 seconds on every pass for a dashboard that cannot start, as it does for the scheduler.
+- On Windows, two dashboards started in the same instant can both open the port: Waitress's socket can be shared there. Closing this means binding the socket ourselves and handing it to Waitress.
+- One document reads the state, the usual lengths and each run's tries more than once.
+- `cli.py` builds the "keep-alive or not" sentences twice, once for the scheduler and once for the dashboard.
+
 ## Global Constraints
 
 - Nothing from any organization in the repository: test data, screenshots and examples use made-up jobs. Use the names the tests already use (Build, Refresh, Publish, Download, Load, Report, shared thing `bi-token`).
@@ -90,14 +174,14 @@ tests/
 
 | Pull request | Branch | Tasks | Then |
 |---|---|---|---|
-| A. See | `stage-2-see`, from `stage-2-design` | 1 to 8 | Owner checkpoint A on the target PC |
-| B. Act | `stage-2-act`, from `main` | 9 to 15 | Owner checkpoint B on the target PC |
+| A. See | `stage-2-see`, from `stage-2-design` | 1 to 10 | Owner checkpoint A on the target PC |
+| B. Act | `stage-2-act`, from `main` | 11 to 15 | Owner checkpoint B on the target PC |
 | C. Edit | `stage-2-edit`, from `main` | 16 to 19 | |
 | D. Drag | `stage-2-drag`, from `main` | 20 to 22 | Final check on the target PC |
 
 Each pull request ends the same way (its last task says so): the four checks green on the Mac; a quick `/code-review`; the branch run on Windows; the pull request opened; `/crosscheck:review <PR#>` once, each finding triaged as valid, wrong or minor, the valid Critical and Important ones fixed and pushed to the same pull request; then merged with a merge commit. Pushing, opening and merging need the owner's go-ahead, asked once for all four when the plan is approved.
 
-**The Windows run.** As in stage 1: a git bundle of the branch goes to the test clone on the owner's own Windows machine, which is not the target PC. There: `python -m pip install -e ".[dev,browser]"`, then `python -m pytest -q` on Python 3.13 and on 3.12, with `PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring` and `PLAYWRIGHT_BROWSERS_PATH` set to a folder inside the test clone. No scheduled task is created, the real Credential Manager is not used and nothing outside the test clone is touched. The Python tests must pass. The browser tests must pass if Chromium starts there; if it does not, say so in the pull request.
+**The Windows run.** As in stage 1: a git bundle of the branch goes to the test clone on the owner's own Windows machine, which is not the target PC. There: `python -m pip install -e ".[dev,browser]"`, once `python -m playwright install chromium` (with `PLAYWRIGHT_BROWSERS_PATH` set as below, so the browser is kept inside the test clone), then `python -m pytest -q` on Python 3.13 and on 3.12, with `PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring` and `PLAYWRIGHT_BROWSERS_PATH` set to a folder inside the test clone. No scheduled task is created, the real Credential Manager is not used and nothing outside the test clone is touched. The Python tests must pass. The browser tests must pass if Chromium starts there; if it does not, say so in the pull request.
 
 **The target PC** has no SSH. The owner's Claude session there does each step, with the owner's yes for anything that changes something, and reports back. Real job names stay on that PC.
 
@@ -761,7 +845,7 @@ Expected: all pass, the existing `today` tests unchanged.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add src/cats_eye/today.py src/cats_eye/dashboard/day.py src/cats_eye/dashboard/app.py tests/test_dashboard_day.py tests/test_today.py
+git add src/cats_eye/today.py src/cats_eye/cli.py src/cats_eye/clock.py src/cats_eye/dashboard/day.py src/cats_eye/dashboard/app.py tests/test_dashboard_day.py tests/test_today.py
 git commit -m "feat: the day document, from the same plan today prints"
 ```
 
@@ -877,7 +961,7 @@ Done by the controller.
 - [ ] **Step 3:** With the owner's go-ahead: push `stage-2-see`, open the pull request, run `/crosscheck:review <PR#>` once, triage, fix the valid Critical and Important findings in the same pull request, run the checks and the Windows run again if code changed, and merge.
 - [ ] **Step 4: Owner checkpoint A,** on the target PC, through the owner's session there. Pick a time when no job is running or about to start.
   1. `git pull`, then at once the install line Task 1 settled (`python -m pip install -e .`, or the `--no-binary markupsafe` form).
-  2. `python -m cats_eye restart`, so the scheduler runs the current version. Within 5 minutes the keep-alive has started the scheduler and the dashboard. `python -m cats_eye doctor` shows no failure, and its Dashboard line gives the address.
+  2. `python -m cats_eye restart`, so the scheduler runs the current version. Within 5 minutes the keep-alive has started the scheduler and the dashboard. `python -m cats_eye doctor` shows no failure, and its Dashboard line gives the address. If `doctor` says the keep-alive stays (it does not exit after each check), that process still holds the earlier version and will not start the dashboard: end it once, at a time when no job is running (the scheduler it started ends with it), and let the scheduled task start it again.
   3. The owner opens the address in the PC's browser: before a run, while one runs, and after it. Each time the session prints `python -m cats_eye today` and the owner compares the words.
   4. `python -m cats_eye restart dashboard`: the page stops answering; within 5 minutes it is back.
   5. `python -m cats_eye restart`: the page says the scheduler is not running, then catches up.
@@ -888,6 +972,8 @@ Done by the controller.
 ---
 
 ## Pull request B: act
+
+Tasks 9 and 10 below were done in pull request A. Pull request B starts at Task 11.
 
 ### Task 9: One way to send a request, one place for its sentences
 
