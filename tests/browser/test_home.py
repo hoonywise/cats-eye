@@ -3,7 +3,7 @@
 import re
 from contextlib import closing
 from dataclasses import replace
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -11,7 +11,7 @@ import pytest
 from cats_eye import db, store
 from cats_eye.clock import to_text
 from cats_eye.dashboard import END_ASKED
-from tests.builders import World, at, job, local
+from tests.builders import World, after, at, every, job, local
 from tests.cli_helpers import saved
 from tests.dash_helpers import asked_to_end, dash_beat, save_setting, served_from
 
@@ -25,12 +25,28 @@ CUT = "label => label.scrollWidth > label.clientWidth"  # the label is cut short
 NOT_ANSWERING = "The dashboard is not answering."
 EYE_STATES = re.compile(r"\b(good|busy|bad)\b")
 COLOUR = "found => getComputedStyle(found).backgroundColor"
+CLEAR = "rgba(0, 0, 0, 0)"  # a computed background with nothing in it
+EYE_WORDS = ".ce-brand + *"  # what is shown right after the brand name
+# The eye's pupil, as [width, border radius]; null when the eye has none.
+PUPIL = """eye => {
+    const pupil = getComputedStyle(eye, "::after");
+    return pupil.content === "none" ? null : [pupil.width, pupil.borderRadius];
+}"""
 
 
 def box(found: "Locator") -> "FloatRect":
     place = found.bounding_box()
     assert place is not None
     return place
+
+
+def right(place: "FloatRect") -> float:
+    return place["x"] + place["width"]
+
+
+def overlap(one: "FloatRect", other: "FloatRect") -> bool:
+    """The two boxes share some width (on the same line: the tests compare boxes in one row)."""
+    return one["x"] < right(other) and other["x"] < right(one)
 
 
 def test_the_morning_is_drawn(served, page):
@@ -237,28 +253,39 @@ def test_the_api_sends_the_token_and_json_and_says_what_failed(served, page, pag
     page.route("**/api/refused", lambda route: route.fulfill(status=400, json={"error": "No."}))
     page.route("**/api/broken", lambda route: route.fulfill(status=500, body="<p>broken</p>"))
     page.goto(url)
-    said = page.evaluate(
-        """async () => {
-            const api = await import("/static/api.js");
-            const said = [await api.post("/api/try", { job: "build" })];
-            for (const path of ["/api/refused", "/api/broken"]) {
-                try {
-                    await api.get(path);
-                } catch (error) {
-                    said.push(error.message);
+
+    def logged_failing(path):
+        """Waits for an error the browser logs about the path, in whatever words it uses: the
+        path may be in its text or only in where it says the error came from."""
+        return page.expect_console_message(
+            lambda message: (
+                message.type == "error"
+                and path in f"{message.text} {message.location.get('url', '')}"
+            )
+        )
+
+    with logged_failing("/api/refused"), logged_failing("/api/broken"):
+        said = page.evaluate(
+            """async () => {
+                const api = await import("/static/api.js");
+                const said = [await api.post("/api/try", { job: "build" })];
+                for (const path of ["/api/refused", "/api/broken"]) {
+                    try {
+                        await api.get(path);
+                    } catch (error) {
+                        said.push(error.message);
+                    }
                 }
-            }
-            return said;
-        }"""
-    )
+                return said;
+            }"""
+        )
     assert said == [{"done": True}, "No.", "The dashboard is not answering."]
     [request] = sent
     token = page.locator('meta[name="cats-eye-token"]').get_attribute("content")
     assert (request.method, request.headers["x-cats-eye-token"]) == ("POST", token)
     assert request.headers["content-type"] == "application/json"
     assert request.post_data_json == {"job": "build"}
-    assert len(page_errors) == 2 and all("status of" in error for error in page_errors)
-    page_errors.clear()  # the 400 and the 500, as Chromium logs them
+    page_errors.clear()  # the 400 and the 500, as the browser logs them
 
 
 def test_the_now_line_is_where_now_is(served, page):
@@ -469,22 +496,23 @@ def test_a_label_the_end_of_the_track_would_cut_moves_before_its_piece(served, p
     assert last.get_attribute("title") == row["pieces"][2]["tip"]
 
 
-LAST_DOWNLOAD_LABEL_CUT = """cut => {
-    const label = document.querySelectorAll(".ce-row[data-job=download] .ce-lab")[2];
-    return label !== undefined && (label.scrollWidth > label.clientWidth) === cut;
-}"""
-
-
 def test_the_labels_are_laid_out_again_when_the_window_changes(served, page):
     url, _, _ = served
     page.goto(url)
-    last = page.locator(".ce-row[data-job=download] .ce-lab").nth(2)
+    download = page.locator(".ce-row[data-job=download]")
+    last = download.locator(".ce-lab").nth(2)
     expect(last).to_have_text("○ planned, ends about 6:01 PM")
     assert not last.evaluate(CUT)  # in full, before its diamond
-    page.set_viewport_size({"width": 700, "height": 900})  # no room on either side
-    page.wait_for_function(LAST_DOWNLOAD_LABEL_CUT, arg=True)
+    page.set_viewport_size({"width": 700, "height": 900})
+    # Under 24 px of room after its diamond, and no room before it: not shown at all, and its
+    # diamond still holds its words.
+    expect(last).to_be_hidden()
+    doc = page.request.get(url + "/api/day").json()
+    (row,) = [row for row in doc["rows"] if row["key"] == "download"]
+    assert download.locator(".ce-dia").nth(2).get_attribute("title") == row["pieces"][2]["tip"]
     page.set_viewport_size({"width": 1280, "height": 900})
-    page.wait_for_function(LAST_DOWNLOAD_LABEL_CUT, arg=False)
+    expect(last).to_be_visible()
+    assert not last.evaluate(CUT)
     assert last.inner_text() == "○ planned, ends about 6:01 PM"
 
 
@@ -517,3 +545,238 @@ def test_a_label_sits_after_its_marks_and_stops_where_the_next_piece_begins(serv
             "labels => labels.map(label => label.title)"
         )
         assert titles == [piece["tip"] for piece in row["pieces"]]
+
+
+# ---------------------------------------------------------------- labels that share a row
+
+
+@pytest.fixture
+def served_load(home):
+    """Download runs at 6:00 AM and 11:50 PM, 15 minutes each; Load, after Download, ran 6:15 to
+    6:40 and succeeded. At 9:30 the plan gives Load one more piece, with no start: its Download
+    ends tomorrow."""
+    w = World(
+        job("download", start=at("06:00", "23:50")),
+        job("load", start=after("download")),
+        start=local(5),
+    )
+    w.to(local(6, 15))
+    w.finish("download")
+    w.to(local(6, 40))
+    w.finish("load")
+    w.to(local(9, 30))
+    saved(home, w, {"download": 15 * 60, "load": 25 * 60}).close()
+    with served_from(home) as served:
+        yield served
+
+
+def test_a_piece_with_no_marks_is_labelled_after_everything_else_in_its_row(served_load, page):
+    url, _, _ = served_load
+    page.goto(url)
+    load = page.locator(".ce-row[data-job=load]")
+    labels = load.locator(".ce-lab")
+    expect(labels).to_have_text(["✓ succeeded (25m)", "○ after Download"])
+    done, coming = box(labels.nth(0)), box(labels.nth(1))
+    assert coming["x"] > right(done)
+    bar = box(load.locator(".ce-bar.ce-ok"))
+    middle = [bar["x"] + bar["width"] / 2, bar["y"] + bar["height"] / 2]
+    on_top = "([x, y]) => document.elementFromPoint(x, y).className"
+    assert page.evaluate(on_top, middle) == "ce-bar ce-ok"  # nothing covers the green bar
+
+
+@pytest.fixture
+def served_sync(home):
+    """Sync runs every 15 minutes until it succeeds and usually takes 47 minutes. At 9:30 its
+    9:15 run is running, expected to end at 10:02; the 9:30, 9:45 and 10:00 runs are skipped,
+    each a cross at its due time."""
+    w = World(job("sync", start=every("15m", start="09:15", until_success=True)), start=local(9))
+    w.to(local(9, 15))
+    w.to(local(9, 30))
+    saved(home, w, {"sync": 47 * 60}).close()
+    with served_from(home) as served:
+        yield served
+
+
+def test_a_running_label_is_given_room_before_the_skips_under_it(served_sync, page):
+    url, _, _ = served_sync
+    page.goto(url)
+    sync = page.locator(".ce-row[data-job=sync]")
+    labels = sync.locator(".ce-lab")
+    expect(labels).to_have_count(4)  # running, then the three skips
+    running = labels.nth(0)
+    expect(running).to_be_visible()
+    expect(running).to_have_text("● running, ends about 10:02 AM")
+    assert not running.evaluate(CUT)  # its full text
+    expected = box(sync.locator(".ce-bar.ce-exp"))
+    assert box(running)["x"] >= right(expected) - 0.5
+    for n in (1, 2, 3):
+        shown = labels.nth(n).bounding_box()  # None: not shown, too little room
+        assert shown is None or not overlap(shown, expected), n
+    doc = page.request.get(url + "/api/day").json()
+    (row,) = [row for row in doc["rows"] if row["key"] == "sync"]
+    skips = [piece["tip"] for piece in row["pieces"] if piece["state"] == "skipped"]
+    assert len(skips) == 3
+    titles = sync.locator(".ce-none").evaluate_all("crosses => crosses.map(c => c.title)")
+    assert titles == skips  # the words of a label not shown are on its cross
+
+
+def _a_skip_under_a_running_run() -> dict[str, Any]:
+    """A day document with one row: a run running from 9 AM, expected to end at 2 PM, and a skip
+    at 10 AM (now), with nothing to the right of the skip's label before the running label."""
+
+    def at(h: int) -> str:
+        return to_text(local(h))
+
+    ticks = [{"at": to_text(local(0) + timedelta(hours=n)), "label": str(n)} for n in range(25)]
+    piece = {"run": None, "symbol": "○", "tip": "its tip"}
+    running = [("run", at(9), "now"), ("expected", "now", at(14))]
+    skip = [("none", at(10), None)]
+    return {
+        "now": at(10),
+        "is_today": True,
+        "now_label": "now, 10:00 AM",
+        "ranges": [
+            {
+                "id": "day",
+                "label": "Whole day",
+                "start": at(0),
+                "end": ticks[-1]["at"],
+                "ticks": ticks,
+            }
+        ],
+        "rows": [
+            {
+                "key": "sync",
+                "name": "Sync",
+                "on": True,
+                "rule": "",
+                "pieces": [
+                    {
+                        **piece,
+                        "state": state,
+                        "words": words,
+                        "label_at": drawn[-1][2] or at(10),
+                        "marks": [{"look": look, "start": s, "end": e} for look, s, e in drawn],
+                    }
+                    for state, words, drawn in (
+                        ("running", "running", running),
+                        ("skipped", "skipped", skip),
+                    )
+                ],
+            }
+        ],
+    }
+
+
+def test_a_label_over_another_pieces_mark_does_not_hide_it(served, page):
+    url, _, _ = served
+    page.goto(url)
+    page.evaluate(
+        """async (doc) => {
+            const { draw } = await import("/static/timeline.js");
+            const root = document.createElement("div");
+            root.id = "drawn";
+            document.body.append(root);
+            draw(root, doc, "day", Date.parse(doc.now));
+        }""",
+        _a_skip_under_a_running_run(),
+    )
+    running, skip = page.locator("#drawn .ce-lab").all()
+    expected = box(page.locator("#drawn .ce-bar.ce-exp"))
+    assert overlap(box(skip), expected)  # its room runs to the running label
+    assert skip.evaluate(COLOUR) == CLEAR  # so the expected bar shows through it
+    assert running.evaluate(COLOUR) != CLEAR  # over no mark: its background as before
+
+
+# ---------------------------------------------------------------- the eye in shape and words
+
+
+def test_the_eye_says_its_state_in_words_after_the_brand(served, page):
+    url, _, _ = served
+    page.goto(url)
+    expect(page.locator(EYE_WORDS)).to_have_text("running or waiting")
+    expect(page.locator(".ce-eye")).to_have_attribute("title", "running or waiting")
+
+
+def test_after_a_failure_the_eye_says_it_needs_attention(served_looks, page):
+    url, _, _ = served_looks
+    page.goto(url)
+    expect(page.locator(EYE_WORDS)).to_have_text("needs attention")
+    expect(page.locator(".ce-eye")).to_have_attribute("title", "needs attention")
+
+
+def test_each_state_of_the_eye_has_a_pupil_of_its_own(served, page, page_errors):
+    url, _, _ = served
+    eye = page.locator(".ce-eye")
+    shown = {"eye": "busy"}
+
+    def rewritten(route):  # the document Python made, with the eye's state changed
+        doc = route.fetch().json()
+        doc["eye"] = shown["eye"]
+        route.fulfill(json=doc)
+
+    page.route("**/api/day", rewritten)
+    pupils = {}
+    for state in ("good", "busy", "bad"):
+        shown["eye"] = state
+        page.goto(url)
+        expect(eye).to_have_class(re.compile(rf"\b{state}\b"))
+        pupils[state] = eye.evaluate(PUPIL)
+    assert None not in pupils.values()
+    widths = {width for width, _ in pupils.values()}
+    radii = {radius for _, radius in pupils.values()}
+    assert len(widths) == 3 and len(radii) == 3, pupils
+
+    page.unroute("**/api/day")
+    page.route("**/api/day", lambda route: route.abort())  # no answer comes
+    page.reload()
+    expect(page.locator(EYE_WORDS)).to_have_text(NOT_ANSWERING)
+    expect(eye).not_to_have_class(EYE_STATES)
+    assert eye.evaluate(PUPIL) is None  # the grey eye with no pupil
+    page_errors.clear()  # the refused requests, as the browser logs them
+
+
+# ---------------------------------------------------------------- the hours
+
+
+@pytest.fixture
+def served_nothing(home):
+    """A dashboard with no jobs."""
+    db.connect(home).close()
+    with served_from(home) as served:
+        yield served
+
+
+@pytest.mark.parametrize("shown", ["2026-03-08", "2026-11-01"])  # 23 hours, 25 hours
+def test_the_last_hour_of_a_short_or_long_day_is_labelled(served_nothing, page, shown):
+    url, clock, _ = served_nothing
+    clock.set(local(12, day=date.fromisoformat(shown) + timedelta(days=1)))  # a day still kept
+    page.goto(f"{url}/?day={shown}")
+    page.get_by_role("button", name="Whole day", exact=True).click()
+    labels = page.locator(".ce-hours span")
+    expect(labels.first).to_have_text("12 AM")
+    expect(labels.last).to_have_text("12 AM")
+    track, last = box(page.locator(".ce-hours")), box(labels.last)
+    assert abs(right(last) - right(track)) <= 1  # at the right edge
+    before = box(labels.nth(labels.count() - 2))
+    assert right(before) <= last["x"]  # the label before it is not drawn over it
+
+
+# ---------------------------------------------------------------- a request with no answer
+
+
+def test_a_request_that_never_answers_is_given_up(served, page, page_errors):
+    url, _, _ = served
+    page.goto(url)
+    eye, notices = page.locator(".ce-eye"), page.locator("#notices")
+    expect(eye).to_have_class(re.compile(r"\bbusy\b"))
+    page.evaluate("document.documentElement.dataset.answerWithinMs = '300'")
+    held = []
+    page.route("**/api/day", lambda route: held.append(route))  # never answered
+    expect(notices).to_have_text(NOT_ANSWERING, timeout=6000)
+    expect(eye).to_have_attribute("title", NOT_ANSWERING)
+    assert held  # the page asked, and gave up waiting
+    page.unroute("**/api/day")  # the answers come back
+    expect(eye).to_have_class(re.compile(r"\bbusy\b"), timeout=6000)
+    expect(notices).to_be_hidden()
+    page_errors.clear()  # requests given up, if the browser logs them

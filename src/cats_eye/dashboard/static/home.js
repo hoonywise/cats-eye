@@ -52,11 +52,18 @@ function rangeOf(doc) {
 
 // ---------------------------------------------------------------- the parts of the page
 
-function drawHeader(doc) {
+// The eye in its state's colour and shape (none: grey, with no pupil), with its words as its
+// title, its label and the text after the brand name.
+function drawEye(state, words) {
   const eye = byId("eye");
-  eye.className = `ce-eye ${doc.eye}`;
-  eye.title = doc.eye_words;
-  eye.setAttribute("aria-label", doc.eye_words);
+  eye.className = state === null ? "ce-eye" : `ce-eye ${state}`;
+  eye.title = words;
+  eye.setAttribute("aria-label", words);
+  byId("eye-words").textContent = words;
+}
+
+function drawHeader(doc) {
+  drawEye(doc.eye, doc.eye_words);
   byId("summary").textContent = doc.summary;
   byId("top-title").textContent = doc.title;
 }
@@ -64,10 +71,7 @@ function drawHeader(doc) {
 // No answer: the header no longer says what it last knew. The eye has no state, and its words
 // and the only notice are the sentence the failure gave; the next answer puts all back.
 function drawUnanswered(sentence) {
-  const eye = byId("eye");
-  eye.className = "ce-eye";
-  eye.title = sentence;
-  eye.setAttribute("aria-label", sentence);
+  drawEye(null, sentence);
   byId("summary").textContent = "";
   drawNotices([sentence]);
 }

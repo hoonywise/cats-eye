@@ -64,8 +64,11 @@ select {
   border-bottom: 1px solid var(--grid);
 }
 
-/* The eye: grey while it knows no state (before the first answer, or with none coming), else
-   the colour of its state. Its words are its title and its label. */
+/* The eye: grey with no pupil while it knows no state (before the first answer, or with none
+   coming); else the colour of its state and a pupil of its own shape: a thin upright slit when
+   nothing needs attention, round while something runs or waits, wide with a ring around the eye
+   when something needs attention. Its words are its title, its label, and the text after the
+   brand name. */
 .ce-eye {
   width: 28px;
   height: 17px;
@@ -75,33 +78,65 @@ select {
   flex: none;
 }
 
-.ce-eye::after {
+.ce-eye.good::after,
+.ce-eye.busy::after,
+.ce-eye.bad::after {
   content: "";
   position: absolute;
   left: 50%;
-  top: 2px;
-  bottom: 2px;
-  width: 4px;
-  margin-left: -2px;
+  top: 50%;
+  transform: translate(-50%, -50%);
   background: #0b0b0b;
-  border-radius: 50%;
 }
 
 .ce-eye.good {
   background: var(--good);
 }
 
+.ce-eye.good::after {
+  width: 4px;
+  height: 13px;
+  border-radius: 2px / 6.5px;
+}
+
 .ce-eye.busy {
   background: var(--warn);
 }
 
+.ce-eye.busy::after {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
 .ce-eye.bad {
   background: var(--crit);
+  outline: 2px solid var(--crit);
+  outline-offset: 2px;
+}
+
+.ce-eye.bad::after {
+  width: 13px;
+  height: 13px;
+  border-radius: 6.5px;
 }
 
 .ce-brand {
   font-weight: 700;
   font-size: 15px;
+}
+
+/* The eye's words, right after the brand name. */
+.ce-eye-words {
+  color: var(--ink2);
+  font-size: 12px;
+  border: 1px solid var(--grid);
+  border-radius: 999px;
+  padding: 0 8px;
+}
+
+.ce-eye-words:empty {
+  display: none;
 }
 
 .ce-sum {
@@ -428,6 +463,11 @@ main {
 
 .ce-lab.dim {
   color: var(--ink2);
+}
+
+/* A label over another piece's mark: no background, so the mark shows through it. */
+.ce-lab.clear {
+  background: transparent;
 }
 
 /* A label the end of the track would cut, moved before its piece: it ends at its left. */
