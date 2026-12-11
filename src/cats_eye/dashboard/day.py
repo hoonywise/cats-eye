@@ -325,9 +325,11 @@ def _summary(shown: today.Shown, is_today: bool, running: int, waiting: int, tz:
     if not is_today:
         counted = Counter(entry.run.state for entry in shown.entries if entry.run is not None)
         return ", ".join(f"{counted[s]} {WORDS[s]}" for s in WORDS if counted[s]) or "no runs"
+    counts = f"{running} running, {waiting} waiting" if running or waiting else "nothing running"
+    if shown.plan_failed:  # nothing is known of what comes: the PLAN_FAILED notice says why
+        return counts
     items = [entry.item for entry in shown.entries if entry.item is not None]
     if running or waiting:
-        counts = f"{running} running, {waiting} waiting"
         timed = [item for item in items if item.start is not None]
         ends = [item.end for item in timed if item.end is not None]
         if timed and len(ends) == len(timed):

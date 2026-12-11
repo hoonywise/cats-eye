@@ -484,6 +484,15 @@ def test_a_plan_that_cannot_be_made_still_shows_the_day(home, monkeypatch):
     assert today.PLAN_FAILED in doc["notices"]
 
 
+def test_a_summary_claims_nothing_when_the_plan_could_not_be_made(home, monkeypatch):
+    monkeypatch.setattr(forecast, "_MAX_STEPS", 1)
+    assert morning_document(home)["summary"] == "1 running, 1 waiting"
+    quiet = World(job("build", start=at("08:00")), start=local(7))
+    doc = day.document(saved(home / "quiet", quiet, {"build": 600}), local(7), LA)
+    assert doc["summary"] == "nothing running"
+    assert today.PLAN_FAILED in doc["notices"]
+
+
 def test_a_busy_day_takes_under_a_second(home):
     jobs = [
         job(f"job{n:02d}", start=at(f"{6 + n // 2:02d}:{n % 2 * 30:02d}"), usual_length_s=600)
