@@ -34,6 +34,8 @@ SYMBOLS = {
 }
 WAIT_SHOWN_S = 60  # a wait shorter than this before a start draws no line
 EARLIER_DAYS = 5
+NOT_YET = "That day has not come yet."
+NOT_KEPT = "That day is no longer kept."
 
 NOW = "now"
 NO_RUN = "–"
@@ -45,7 +47,7 @@ _EYE_WORDS = {
 _NEEDS_ATTENTION = frozenset(
     {RunState.FAILED, RunState.TIMED_OUT, RunState.INTERRUPTED, RunState.MISSED}
 )
-_WAITING = frozenset({RunState.WAITING_CHECK, RunState.WAITING_TURN})
+_IN_LINE = frozenset({RunState.WAITING_CHECK, RunState.WAITING_TURN})
 _TRY_LOOKS = {
     RunState.SUCCEEDED.value: "ok",
     RunState.FAILED.value: "bad",
@@ -61,6 +63,10 @@ type Moment = datetime | str | None  # a moment, the word "now", or none
 type Mark = tuple[str, Moment, Moment]  # its look, its start and its end
 
 
+class NoSuchDay(ValueError):
+    """A day after today, or before the oldest day kept. Its text is a sentence to show."""
+
+
 def document(
     conn: sqlite3.Connection,
     now: datetime,
@@ -70,10 +76,16 @@ def document(
     state: State | None = None,
     boot: str = "",
 ) -> dict[str, Any]:
-    """The document for `day`: today when None, else a day before today. Today's plan is made
-    from `state` when given, else from the state in the database."""
+    """The document for `day`: today when None, else a day from the oldest kept (today less
+    `store.RUNS_KEPT`) to today; any other raises NoSuchDay. Today's plan is made from `state`
+    when given, else from the state in the database."""
     this_day = times.local_day(now, tz)
     shown_day = this_day if day is None else day
+    oldest = this_day - store.RUNS_KEPT
+    if shown_day > this_day:
+        raise NoSuchDay(NOT_YET)
+    if shown_day < oldest:
+        raise NoSuchDay(NOT_KEPT)
     is_today = shown_day == this_day
     if is_today:
         state = state if state is not None else store.load_state(conn, now)
@@ -115,10 +127,10 @@ def document(
         "day": shown_day.isoformat(),
         "title": show_day(shown_day),
         "is_today": is_today,
-        "day_before": _day(shown_day - timedelta(days=1)),
+        "day_before": None if shown_day == oldest else _day(shown_day - timedelta(days=1)),
         "day_after": None if is_today else _day(shown_day + timedelta(days=1)),
         "earlier": [_day(this_day - timedelta(days=n)) for n in range(1, EARLIER_DAYS + 1)],
-        "oldest": (this_day - store.RUNS_KEPT).isoformat(),
+        "oldest": oldest.isoformat(),
         "eye": eye,
         "eye_words": _EYE_WORDS[eye],
         "summary": _summary(shown, is_today, running, waiting, tz),
@@ -140,6 +152,7 @@ def _earliest(first: today.Entry, now: datetime) -> tuple[bool, datetime, str]:
 
 
 def _by_name(jobs: Iterable[Job]) -> list[Job]:
+    # Sorted here: a given state's jobs need not be in the order `store.jobs` gives.
     return sorted(jobs, key=lambda job: (job.name.lower(), job.name, job.key))
 
 
@@ -207,7 +220,9 @@ def _marks(
         return _wait(run.due_at, planned_start or NOW, now) + _to_start(item, job)
 
     tries = store.tries(conn, run.id)
-    going = run.state is RunState.RUNNING and bool(tries) and tries[-1].ended_at is None
+    # While the run is running its last try is the current one, even when the runner has written
+    # that try's end and the scheduler has not yet ticked: the words say running, so does the bar.
+    going = run.state is RunState.RUNNING and bool(tries)
     done = tries[:-1] if going else tries
     marks = _wait(run.due_at, tries[0].started_at if tries else run.started_at, now)
     for number, found in enumerate(done):
@@ -220,7 +235,7 @@ def _marks(
     elif run.state is RunState.RETRYING:
         if run.retry_at is not None:
             marks.append(("planned", run.retry_at, None))
-    elif run.state in _WAITING:  # put back in line after an interruption
+    elif run.state in _IN_LINE:  # put back in line after an interruption
         marks += _to_start(item, job)
     return marks
 

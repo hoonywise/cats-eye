@@ -55,6 +55,10 @@ _ALIVE_PAST_THE_PLAN = timedelta(days=1)
 _KEPT = frozenset({RunState.RUNNING, RunState.WAITING_CHECK, RunState.RETRYING})
 
 
+class PlanTooLong(RuntimeError):
+    """The plan did not end within `_MAX_STEPS` ticks."""
+
+
 @dataclass(frozen=True)
 class PlanItem:
     job_key: str
@@ -209,7 +213,7 @@ class _Day:
     def _tick(self, moment: datetime) -> list[Effect]:
         self.ticks += 1
         if self.ticks > _MAX_STEPS:
-            raise RuntimeError(f"the plan did not end within {_MAX_STEPS} steps, at {moment}")
+            raise PlanTooLong(f"the plan did not end within {_MAX_STEPS} steps, at {moment}")
         # The jobs running with no expected end before the tick. `rules._turns` gives no turn while
         # an ended run is still unhandled, and once a turn is given nothing new ends within that
         # tick (the plan's runs end only in `play`). So a run that is running at the end of the

@@ -16,14 +16,13 @@ from flask import Flask, Response, abort, render_template, request
 from flask.typing import ResponseReturnValue
 from werkzeug.exceptions import HTTPException
 
-from cats_eye import db, logs, times
+from cats_eye import db, logs
 from cats_eye.clock import Clock
 from cats_eye.dashboard import HOST, day
 
 TOKEN_HEADER = "X-Cats-Eye-Token"
 FAILED = "Something went wrong. The dashboard log has details."
 NOT_A_DAY = "The day must be a date written as YYYY-MM-DD."
-NOT_YET = "That day has not come yet."
 _EVERY_ANSWER = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
@@ -100,7 +99,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
 
     @app.get("/api/day")
     def day_document() -> ResponseReturnValue:
-        """The day document: today's, or with `?day=YYYY-MM-DD` that of a day before today."""
+        """The day document: today's, or with `?day=YYYY-MM-DD` that of a day kept before it."""
         now = clock.now()
         asked = request.args.get("day")
         shown_day = None
@@ -111,11 +110,11 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
                 return {"error": NOT_A_DAY}, 400
             if shown_day.isoformat() != asked:  # another ISO form, such as 2026-W50-1
                 return {"error": NOT_A_DAY}, 400
-            if shown_day > times.local_day(now, tz):
-                return {"error": NOT_YET}, 400
         conn = db.connect(home)
         try:
             return day.document(conn, now, tz, shown_day, boot=boot)
+        except day.NoSuchDay as refused:  # its text is a sentence made to be shown
+            return {"error": str(refused)}, 400
         finally:
             conn.close()
 

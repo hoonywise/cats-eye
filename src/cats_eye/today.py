@@ -6,7 +6,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 
-from cats_eye import alerts, durations, forecast, store, times
+from cats_eye import alerts, durations, forecast, rules, store, times
 from cats_eye.clock import show, show_time
 from cats_eye.jobsfile import DAY_NAMES
 from cats_eye.keeper import PROBLEM as KEEPER_PROBLEM
@@ -142,7 +142,9 @@ def shown(
 
     Today (`day` None or the local day of `now`): the runs due today that ended, then the plan
     from now to the end of the local day, made from `state` when given, else from the state in
-    the database. When the plan cannot be made, only the runs that ended, with `plan_failed`.
+    the database. When the plan cannot be made (`forecast.PlanTooLong`, or the rules did not
+    settle: `rules.DidNotSettle`), only the runs that ended, with `plan_failed`; any other error
+    from the plan goes on up.
     An earlier day: the runs due that day and no plan; a run still going says its state."""
     name = _Names(conn)
     if day is None:
@@ -169,7 +171,7 @@ def shown(
             usual_lengths(conn, state.jobs),
             running_since=started,
         )
-    except RuntimeError:
+    except (forecast.PlanTooLong, rules.DidNotSettle):
         return Shown(_in_order(found, now), plan_failed=True)
     runs = {run.id: run for run in state.runs}
     for item in plan:

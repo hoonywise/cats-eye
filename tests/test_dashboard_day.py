@@ -6,7 +6,7 @@ from datetime import date
 
 import pytest
 
-from cats_eye import db, forecast, store, today
+from cats_eye import db, forecast, rules, store, today
 from cats_eye.clock import to_text
 from cats_eye.dashboard import day
 from cats_eye.model import Run, RunState, State
@@ -233,6 +233,71 @@ def test_a_try_whose_runner_was_gone_is_bad_up_to_what_came_next(home):
     assert marks_of(day.document(conn, local(9), LA))["refresh"] == [
         [("bad", t(8, 45), t(8, 51)), ("run", t(8, 51), "now"), ("expected", "now", t(9, 51))]
     ]
+
+
+def test_a_running_run_whose_try_just_ended_is_drawn_once(home):
+    # The runner has written its try's end; the scheduler has not ticked yet, so the run runs.
+    one = World(job("build", start=at("08:00")), start=local(7))
+    one.to(local(8, 10))
+    conn = saved(home / "one", one, {"build": 3600})
+    (run,) = store.recent_runs(conn, "build", 1)
+    (only,) = store.tries(conn, run.id)
+    store.end_try(conn, only.id, local(8, 10), 3, "failed")  # not a success: no history
+    assert marks_of(day.document(conn, local(8, 10), LA))["build"] == [
+        [("run", t(8), "now"), ("expected", "now", t(9))]
+    ]
+
+    two = World(job("build", start=at("08:00"), tries=1, retry_wait_s=300), start=local(7))
+    two.to(local(8, 10))
+    two.finish("build", exit_code=3)  # tries again at 8:15
+    two.to(local(8, 20))
+    conn = saved(home / "two", two, {"build": 3600})
+    (run,) = store.recent_runs(conn, "build", 1)
+    (first,) = store.tries(conn, run.id)
+    store.end_try(conn, first.id, local(8, 10), 3, "failed")
+    save_try(conn, replace(run, started_at=local(8, 15)), run.id, number=2)
+    second = store.tries(conn, run.id)[-1]
+    store.end_try(conn, second.id, local(8, 20), 3, "failed")
+    assert marks_of(day.document(conn, local(8, 20), LA))["build"] == [
+        [("bad", t(8), t(8, 10)), ("run", t(8, 15), "now"), ("expected", "now", t(9, 15))]
+    ]
+
+
+def test_a_run_the_owner_stopped_and_a_try_that_timed_out(home):
+    stopped = World(job("build", start=at("08:00")), start=local(7))
+    stopped.to(local(8, 10))
+    assert stopped.request("stop", "build") is None
+    stopped.finish("build", stopped=True)
+    doc = day.document(saved(home / "stopped", stopped), local(9), LA)
+    (piece,) = pieces_of(doc, "build")
+    assert (piece["state"], piece["symbol"], piece["words"]) == ("stopped", "■", "stopped (10m)")
+    assert marks_of(doc)["build"] == [[("stopped", t(8), t(8, 10))]]
+
+    slow = World(job("build", start=at("08:00"), too_long_s=1800), start=local(7))
+    slow.to(local(8, 30))
+    slow.finish("build", timed_out=True)
+    doc = day.document(saved(home / "slow", slow), local(9), LA)
+    (piece,) = pieces_of(doc, "build")
+    assert (piece["state"], piece["symbol"], piece["words"]) == (
+        "timed_out",
+        "✕",
+        "timed out (30m)",
+    )
+    assert marks_of(doc)["build"] == [[("bad", t(8), t(8, 30))]]
+
+
+def test_a_given_state_is_drawn_in_place_of_the_database(home):
+    conn = saved(home, World(job("build", start=at("08:00")), start=local(7)), {"build": 600})
+    loaded = store.load_state(conn, local(7))
+    moved = replace(loaded, jobs={"build": replace(loaded.jobs["build"], start=at("10:00"))})
+    doc = day.document(conn, local(7), LA, state=moved)
+    assert [row["rule"] for row in doc["rows"]] == ["at 10:00 AM"]
+    assert [j["starts"] for j in doc["jobs"]] == ["at 10:00 AM"]
+    assert marks_of(doc)["build"] == [[("planned", t(10), t(10, 10))]]
+    assert doc["summary"] == "nothing running, next: Build at 10:00 AM"
+    # The database is unchanged.
+    assert store.jobs(conn)["build"].start == at("08:00")
+    assert marks_of(day.document(conn, local(7), LA))["build"] == [[("planned", t(8), t(8, 10))]]
 
 
 def test_a_wait_before_a_start_draws_a_line_only_when_it_is_a_minute_or_more(home):
@@ -493,6 +558,36 @@ def test_a_summary_claims_nothing_when_the_plan_could_not_be_made(home, monkeypa
     assert today.PLAN_FAILED in doc["notices"]
 
 
+def test_a_day_that_is_not_kept_is_refused(home):
+    conn = morning_in_the_database(home)
+    oldest = day.document(conn, local(9, 30), LA)["oldest"]
+    assert oldest == "2026-09-09"
+    for shown in (WED, date(2026, 9, 8), date(1, 1, 1)):
+        with pytest.raises(ValueError):
+            day.document(conn, local(9, 30), LA, shown)
+    assert day.document(conn, local(9, 30), LA, date(2026, 9, 9))["day"] == oldest
+
+
+def test_the_oldest_kept_day_has_no_day_before(home):
+    conn = morning_in_the_database(home)
+    assert day.document(conn, local(9, 30), LA, date(2026, 9, 9))["day_before"] is None
+    assert day.document(conn, local(9, 30), LA, date(2026, 9, 10))["day_before"] == {
+        "day": "2026-09-09",
+        "title": "Wed Sep 9",
+    }
+
+
+def test_rules_that_do_not_settle_are_a_plan_that_could_not_be_made(home, monkeypatch):
+    conn = morning_in_the_database(home)
+    monkeypatch.setattr(rules, "_MAX_PASSES", 0)  # the rules' own guard trips on the first tick
+    shown = today.shown(conn, local(9, 30), LA)
+    assert shown.plan_failed
+    assert [entry.job for entry in shown.entries] == ["Build", "Download"]
+    doc = day.document(conn, local(9, 30), LA)
+    assert today.PLAN_FAILED in doc["notices"]
+    assert doc["summary"] == "1 running, 1 waiting"
+
+
 def test_a_busy_day_takes_under_a_second(home):
     jobs = [
         job(f"job{n:02d}", start=at(f"{6 + n // 2:02d}:{n % 2 * 30:02d}"), usual_length_s=600)
@@ -532,3 +627,17 @@ def test_the_day_route(home, monkeypatch):
         refused = client.get(f"/api/day?day={asked}")
         assert refused.status_code == 400
         assert refused.get_json()["error"]
+
+
+def test_the_day_route_refuses_a_day_that_is_not_kept(home):
+    morning_in_the_database(home).close()
+    client = client_for(home)
+    for asked, why in (
+        ("0001-01-01", day.NOT_KEPT),
+        ("2026-09-08", day.NOT_KEPT),
+        ("2026-12-09", day.NOT_YET),
+    ):
+        refused = client.get(f"/api/day?day={asked}")
+        assert (refused.status_code, refused.get_json()) == (400, {"error": why})
+    assert day.NOT_KEPT == "That day is no longer kept."
+    assert client.get("/api/day?day=2026-09-09").status_code == 200

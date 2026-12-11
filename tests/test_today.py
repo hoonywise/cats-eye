@@ -1,5 +1,7 @@
 from dataclasses import replace
 
+import pytest
+
 from cats_eye import alerts, db, forecast, store, today
 from cats_eye.clock import FakeClock
 from cats_eye.model import Check, Run, RunState, State, Try
@@ -58,6 +60,17 @@ def test_today_says_when_the_plan_could_not_be_made(home, monkeypatch):
     ]
 
 
+def test_only_a_plan_too_long_is_said_any_other_error_goes_on_up(home, monkeypatch):
+    conn = morning_in_the_database(home)
+
+    def broken(*args, **kwargs):
+        raise NotImplementedError  # a RuntimeError, but not the forecast's own
+
+    monkeypatch.setattr(forecast, "plan", broken)
+    with pytest.raises(NotImplementedError):
+        today.shown(conn, local(9, 30), LA)
+
+
 def test_an_earlier_day_is_its_runs_and_no_plan(home):
     w = World(job("build", start=at("07:00")), job("late", start=at("23:30")), start=local(6))
     w.to(local(7, 20))
@@ -69,6 +82,20 @@ def test_an_earlier_day_is_its_runs_and_no_plan(home):
     assert [(e.row, e.item, e.run is not None) for e in shown.entries] == [
         (today.Row("7:00 AM to 7:20 AM", "Build", "succeeded (20m)"), None, True),
         (today.Row("11:30 PM", "Late", "running"), None, True),
+    ]
+
+
+def test_shown_plans_from_a_given_state(home):
+    conn = saved(home, World(job("build", start=at("08:00")), start=local(7)), {"build": 600})
+    loaded = store.load_state(conn, local(7))
+    moved = replace(loaded, jobs={"build": replace(loaded.jobs["build"], start=at("10:00"))})
+    shown = today.shown(conn, local(7), LA, state=moved)
+    assert [entry.row for entry in shown.entries] == [
+        today.Row("10:00 AM", "Build", "planned, ends about 10:10 AM")
+    ]
+    assert store.jobs(conn)["build"].start == at("08:00")  # the database is unchanged
+    assert today.rows(conn, local(7), LA) == [
+        today.Row("8:00 AM", "Build", "planned, ends about 8:10 AM")
     ]
 
 
