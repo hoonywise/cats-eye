@@ -18,7 +18,15 @@ from typing import Any
 
 from cats_eye import db, logs, scheduler, store
 from cats_eye.clock import Clock, local_zone, to_text
-from cats_eye.dashboard import BEAT_EVERY_S, END_ASKED, HOST, PROBLEM, address, port_of
+from cats_eye.dashboard import (
+    BEAT_EVERY_S,
+    END_ASKED,
+    ENDED_AT,
+    HOST,
+    PROBLEM,
+    address,
+    port_of,
+)
 
 END_WAIT_S = 5  # how long an ending dashboard waits for its server's loop to close
 
@@ -38,7 +46,8 @@ def run(
     PC's time zone could not be read; 5: the port could not be opened; 6: its server stopped by
     itself. For 5 and 6, PROBLEM says why until a start that opens the port. An end asked for, by
     a signal, or by its server stopping removes the heartbeat, so the keep-alive or a person can
-    start a new one at once."""
+    start a new one at once, and saves when in ENDED_AT (for `doctor`) until a start that opens
+    the port."""
     home.mkdir(parents=True, exist_ok=True)
     try:
         tz = local_zone()
@@ -131,6 +140,7 @@ def _serve(
     me = f"{pid}:{to_text(started)}"
     with db.transaction(conn):
         store.set_setting(conn, PROBLEM, None)
+        store.set_setting(conn, ENDED_AT, None)
         # This process starts now, even when an earlier one that had its process id left a beat.
         store.clear_heartbeat(conn, "dashboard")
         store.beat(conn, "dashboard", pid, started)
@@ -182,27 +192,29 @@ def _serve(
         for sig, handler in previous.items():
             signal.signal(sig, handler)  # type: ignore[arg-type]
         if stopped:  # said before the close is tried, so nothing in the close can keep it unsaid
-            _say_the_server_stopped(conn, log, ended_by[0] if ended_by else None)
+            _say_the_server_stopped(conn, log, ended_by[0] if ended_by else None, clock.now())
         _end_serving(server, serving, log)
         if not stopped and (asked or stopping):
             # Once the port is closed, so a dashboard started as the heartbeat goes finds it free.
             with db.transaction(conn):
                 store.clear_heartbeat(conn, "dashboard")
+                store.set_setting(conn, ENDED_AT, to_text(clock.now()))
                 if asked:
                     store.set_setting(conn, END_ASKED, None)
         log.info("ended%s", " when asked" if asked else "")
 
 
 def _say_the_server_stopped(
-    conn: sqlite3.Connection, log: logging.Logger, error: Exception | None
+    conn: sqlite3.Connection, log: logging.Logger, error: Exception | None, now: datetime
 ) -> None:
     """Its server stopped by itself: PROBLEM says so, and the heartbeat goes, so the keep-alive
-    starts a new dashboard. The log gets the error's class name and where it was raised, never
-    its text."""
+    starts a new dashboard; ENDED_AT says when. The log gets the error's class name and where it
+    was raised, never its text."""
     problem = "its server stopped" + ("" if error is None else f" ({type(error).__name__})")
     with db.transaction(conn):
         store.clear_heartbeat(conn, "dashboard")
         store.set_setting(conn, PROBLEM, problem)
+        store.set_setting(conn, ENDED_AT, to_text(now))
     if error is None:
         log.error("ended: %s", problem)
     else:

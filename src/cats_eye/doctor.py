@@ -267,10 +267,15 @@ def _scheduler(conn: sqlite3.Connection, clock: Clock, tz: tzinfo) -> list[Resul
 
 def _dashboard(conn: sqlite3.Connection, clock: Clock, tz: tzinfo) -> list[Result]:
     """Every orderly end of a dashboard (`restart dashboard`, a signal, its server stopping)
-    removes its heartbeat, so after one this says "never run" until the keep-alive starts it
-    again. The address shown is the saved port's."""
+    removes its heartbeat and saves when it ended (`dashboard.ENDED_AT`, unset by a start that
+    opens the port); with neither, no dashboard has ever run on this data folder. A heartbeat
+    that is still there but not fresh is a dashboard that died. The address shown is the saved
+    port's."""
     beat = store.heartbeat(conn, "dashboard")
     if beat is None:
+        ended = store.get_setting(conn, dashboard.ENDED_AT)
+        if ended is not None:
+            return [_fail(f"Dashboard: not running; it ended at {show(from_text(ended), tz)}")]
         return [_fail("Dashboard: not running, and it has never run")]
     if heartbeat_is_fresh(beat.beat_at, clock.now()):
         at = dashboard.address(dashboard.port_of(conn))

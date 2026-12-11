@@ -17,7 +17,15 @@ import waitress
 
 from cats_eye import db, paths, scheduler, store
 from cats_eye.clock import FakeClock, to_text
-from cats_eye.dashboard import END_ASKED, HOST, PORT_SETTING, PROBLEM, address, process
+from cats_eye.dashboard import (
+    END_ASKED,
+    ENDED_AT,
+    HOST,
+    PORT_SETTING,
+    PROBLEM,
+    address,
+    process,
+)
 from tests.builders import local
 from tests.dash_helpers import free_port
 from tests.helpers import wait_until
@@ -174,9 +182,11 @@ def test_a_server_that_fails_ends_the_dashboard_and_says_why(
 
     monkeypatch.setattr(waitress, "create_server", _stand_in([], run=fails))
     port = free_port()
-    assert run_once(home, port=port, max_loops=50) == 6
+    clk = FakeClock(START)
+    assert run_once(home, clk, port=port, max_loops=50) == 6
     assert _setting(home, PROBLEM) == "its server stopped (RuntimeError)"
     assert _heartbeat(home) is None  # so the keep-alive starts a new one
+    assert _setting(home, ENDED_AT) == to_text(clk.now())  # so doctor says when it ended
     assert capsys.readouterr().out == "The dashboard ended: its server stopped (RuntimeError).\n"
     log = (paths.logs_dir(home) / "dashboard.log").read_text(encoding="utf-8")
     assert "RuntimeError" in log and "secret-text" not in log
@@ -187,13 +197,16 @@ def test_a_server_that_stops_by_itself_ends_the_dashboard(
     home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     monkeypatch.setattr(waitress, "create_server", _stand_in([], run=lambda: None))
-    assert run_once(home, port=free_port(), max_loops=50) == 6
+    clk = FakeClock(START)
+    assert run_once(home, clk, port=free_port(), max_loops=50) == 6
     assert _setting(home, PROBLEM) == "its server stopped"
     assert _heartbeat(home) is None
+    assert _setting(home, ENDED_AT) == to_text(clk.now())
     assert capsys.readouterr().out == "The dashboard ended: its server stopped.\n"
     monkeypatch.setattr(waitress, "create_server", REAL_CREATE_SERVER)
     assert run_once(home, port=free_port(), max_loops=1) == 0
     assert _setting(home, PROBLEM) is None
+    assert _setting(home, ENDED_AT) is None
 
 
 def test_a_server_that_cannot_be_closed_still_ends_and_says_so(
@@ -202,9 +215,11 @@ def test_a_server_that_cannot_be_closed_still_ends_and_says_so(
     made: list[Any] = []
     stand_in = _stand_in(made, run=lambda: None, close=_cannot_close)
     monkeypatch.setattr(waitress, "create_server", stand_in)
-    assert run_once(home, port=free_port(), max_loops=50) == 6
+    clk = FakeClock(START)
+    assert run_once(home, clk, port=free_port(), max_loops=50) == 6
     assert _setting(home, PROBLEM) == "its server stopped"
     assert _heartbeat(home) is None
+    assert _setting(home, ENDED_AT) == to_text(clk.now())
     printed = capsys.readouterr()
     log = (paths.logs_dir(home) / "dashboard.log").read_text(encoding="utf-8")
     assert "could not close its server (OSError)" in log
@@ -222,6 +237,7 @@ def test_a_server_that_cannot_be_closed_still_ends_when_asked(
     with a_dashboard(home, port=free_port()) as dash:
         assert dash.end() == 0
     assert _heartbeat(home) is None
+    assert _setting(home, ENDED_AT) == to_text(dash.clk.now())
     printed = capsys.readouterr()
     log = (paths.logs_dir(home) / "dashboard.log").read_text(encoding="utf-8")
     assert "could not close its server (OSError)" in log
@@ -251,7 +267,18 @@ def test_it_ends_when_asked_and_removes_its_heartbeat(home):
         assert dash.code() == 0
     assert _heartbeat(home) is None
     assert _setting(home, END_ASKED) is None
+    assert _setting(home, ENDED_AT) == to_text(dash.clk.now())  # so doctor says when it ended
     socket.create_server(("127.0.0.1", port)).close()  # the port is free again
+
+
+def test_a_start_that_opens_the_port_forgets_when_the_last_one_ended(home):
+    _set(home, ENDED_AT, to_text(START - timedelta(minutes=5)))
+    port = free_port()
+    with socket.create_server(("127.0.0.1", port)):
+        assert run_once(home, port=port, max_loops=1) == 5
+    assert _setting(home, ENDED_AT) == to_text(START - timedelta(minutes=5))  # nothing ran
+    assert run_once(home, port=port, max_loops=1) == 0
+    assert _setting(home, ENDED_AT) is None
 
 
 def test_an_end_asked_of_an_earlier_dashboard_is_forgotten(home):
@@ -378,6 +405,7 @@ def test_sigterm_ends_it_removing_its_heartbeat_and_handlers_are_put_back(home):
     assert len(slept) == 2
     assert signal.getsignal(signal.SIGTERM) == before
     assert _heartbeat(home) is None  # a start right after it is not refused as a second one
+    assert _setting(home, ENDED_AT) == to_text(START)
 
 
 def test_without_the_time_zone_it_does_not_start(

@@ -14,6 +14,8 @@ PORT_SETTING = "dashboard.port"
 PROBLEM = "dashboard.problem"
 # "<pid>:<started_at as clock.to_text>": that dashboard should end
 END_ASKED = "dashboard.end_asked"
+# when a dashboard last ended in an orderly way (as clock.to_text); unset after a good start
+ENDED_AT = "dashboard.ended_at"
 BEAT_EVERY_S = 5
 
 

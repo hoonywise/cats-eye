@@ -155,6 +155,12 @@ def test_the_dashboard_check(home: Path, fake_keyring: FakeKeyring) -> None:
         "fail", "Dashboard: not running, and it has never run"
     )
     conn = db.connect(home)
+    # What an orderly end leaves (asked, a signal, its server stopping): no heartbeat, and when.
+    store.set_setting(conn, dashboard.ENDED_AT, "2026-12-08T15:25:00Z")
+    assert dashboard_line(home) == doctor.Result(
+        "fail", "Dashboard: not running; it ended at Tue Dec 8, 7:25 AM"
+    )
+    store.set_setting(conn, dashboard.ENDED_AT, None)  # as a start that opens the port does
     store.set_setting(conn, dashboard.PORT_SETTING, "8080")
     store.beat(conn, "dashboard", 9, utc(2026, 12, 8, 15, 30))  # it started at 7:30 AM
     store.beat(conn, "dashboard", 9, utc(2026, 12, 8, 15, 59, 58))
