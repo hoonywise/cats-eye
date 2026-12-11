@@ -6,21 +6,15 @@ test module then skips itself with `pytest.importorskip`. Chromium is the one in
 headless."""
 
 import os
-import threading
 from collections.abc import Iterator
-from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
-from cats_eye import store
 from cats_eye.clock import FakeClock
-from cats_eye.dashboard import address, process
-from tests.builders import LA, local
 from tests.cli_helpers import morning_in_the_database
-from tests.dash_helpers import START, a_dashboard, free_port
-from tests.helpers import wait_until
+from tests.dash_helpers import served_from
 
 if TYPE_CHECKING:
     from playwright.sync_api import Browser, ConsoleMessage, Page
@@ -34,33 +28,12 @@ WIDTH, HEIGHT = 1280, 900
 
 
 @pytest.fixture
-def served(home: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[str, FakeClock, Path]]:
-    """(url, clock, home): a real dashboard on a free port, in the zone LA, showing the forecast
-    tests' morning (Build done, Download said "not yet", Refresh running since 8:45, Publish
-    waiting its turn), with the scheduler's heartbeat fresh. The pretend clock stays at 9:30
-    unless a test moves it. Afterwards the dashboard has ended and left no thread behind."""
-    monkeypatch.setattr(process, "local_zone", lambda: LA)
-    with closing(morning_in_the_database(home)) as conn:
-        store.beat(conn, "scheduler", 1, local(9, 29, 30))
-    before = set(threading.enumerate())
-    clock = FakeClock(START)
-    port = free_port()
-    with a_dashboard(home, clock, still=True, port=port) as dash:
-        dash.wait_until_beating()
-        yield address(port), clock, home
-    assert dash.code() == 0
-    wait_until(lambda: not _serving_threads(before))
-
-
-def _serving_threads(before: set[threading.Thread]) -> list[threading.Thread]:
-    """The threads of the dashboard's server still alive: its loop and Waitress's workers. (The
-    dashboard's own thread has ended: `code` waited for it.)"""
-    return [
-        thread
-        for thread in threading.enumerate()
-        if thread not in before
-        and (thread.name == "dashboard server" or thread.name.startswith("waitress-"))
-    ]
+def served(home: Path) -> Iterator[tuple[str, FakeClock, Path]]:
+    """(url, clock, home), as `served_from` gives them, for the forecast tests' morning: Build
+    done, Download said "not yet", Refresh running since 8:45, Publish waiting its turn."""
+    morning_in_the_database(home).close()
+    with served_from(home) as served:
+        yield served
 
 
 @pytest.fixture(scope="session")
@@ -75,12 +48,18 @@ def browser() -> Iterator["Browser"]:
         with sync_playwright() as playwright:
             try:
                 chromium = playwright.chromium.launch(headless=True)
-            except Error:
-                pytest.skip(NO_CHROMIUM)
+            except Error as error:
+                pytest.skip(f"{NO_CHROMIUM} It said: {_said(error)}")
             try:
                 yield chromium
             finally:
                 chromium.close()
+
+
+def _said(error: Exception) -> str:
+    """The error's class name and the first line of its text."""
+    lines = str(error).strip().splitlines()
+    return type(error).__name__ + (f": {lines[0]}" if lines else "")
 
 
 @pytest.fixture

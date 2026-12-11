@@ -29,7 +29,8 @@ const NO_MARKS_GAP = 8; // a piece with no marks has its label this far into the
 const CUT_GAP = 2; // pixels left between a label cut short and the mark it stops at
 const MOST_HOURS_LABELLED = 16; // with more hours than this, every other hour is labelled
 
-function make(tag, className = "", text = null) {
+// A new element, with its class and its text (set as text, never read as HTML).
+export function make(tag, className = "", text = null) {
   const made = document.createElement(tag);
   if (className) made.className = className;
   if (text !== null) made.textContent = text;

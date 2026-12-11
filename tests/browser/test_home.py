@@ -11,8 +11,9 @@ import pytest
 from cats_eye import db, store
 from cats_eye.clock import to_text
 from cats_eye.dashboard import END_ASKED
-from tests.builders import local
-from tests.dash_helpers import asked_to_end, dash_beat, save_setting
+from tests.builders import World, at, job, local
+from tests.cli_helpers import saved
+from tests.dash_helpers import asked_to_end, dash_beat, save_setting, served_from
 
 expect: Any = pytest.importorskip("playwright.sync_api").expect
 
@@ -21,6 +22,8 @@ if TYPE_CHECKING:
 
 
 CUT = "label => label.scrollWidth > label.clientWidth"  # the label is cut short
+NOT_ANSWERING = "The dashboard is not answering."
+EYE_STATES = re.compile(r"\b(good|busy|bad)\b")
 
 
 def box(found: "Locator") -> "FloatRect":
@@ -120,6 +123,49 @@ def _every_look() -> dict[str, Any]:
         "ranges": [{**day, "ticks": ticks}],
         "rows": rows,
     }
+
+
+@pytest.fixture
+def served_looks(home):
+    """A dashboard whose day has a run that succeeded (Build), one that failed (Refresh), one the
+    owner stopped (Publish) and one running (Report), at 9:30."""
+    w = World(
+        job("build", start=at("05:30")),
+        job("refresh", start=at("06:30")),
+        job("publish", start=at("07:30")),
+        job("report", start=at("09:00")),
+        start=local(5),
+    )
+    w.to(local(6, 12))
+    w.finish("build")
+    w.to(local(7))
+    w.finish("refresh", exit_code=3)
+    w.to(local(7, 50))
+    assert w.request("stop", "publish") is None
+    w.finish("publish", stopped=True)
+    w.to(local(9, 30))
+    saved(home, w, {"report": 3600}).close()
+    with served_from(home) as served:
+        yield served
+
+
+def test_failed_and_stopped_bars_have_a_shape_of_their_own(served_looks, page):
+    url, _, _ = served_looks
+    page.goto(url)
+
+    def computed(key, look, name):
+        bar = page.locator(f".ce-row[data-job={key}] .ce-bar.{look}")
+        return bar.evaluate(f"bar => getComputedStyle(bar).{name}")
+
+    for theme in ("Light", "Dark"):
+        page.get_by_role("button", name=theme, exact=True).click()
+        expect(page.locator(".ce-row[data-job=report] .ce-bar.ce-exp")).to_have_count(1)
+        assert computed("build", "ce-ok", "backgroundImage") == "none"  # solid
+        bad = computed("refresh", "ce-bad", "backgroundImage")
+        assert bad != "none" and bad != computed("report", "ce-exp", "backgroundImage")
+        assert computed("publish", "ce-stop", "backgroundColor") == "rgba(0, 0, 0, 0)"  # hollow
+        assert computed("publish", "ce-stop", "borderTopStyle") != "none"
+        assert computed("publish", "ce-stop", "borderTopWidth") != "0px"
 
 
 def test_every_look_has_its_own_shape(served, page):
@@ -342,9 +388,34 @@ def test_a_dashboard_that_does_not_answer_is_said(served, page, page_errors):
     beat = dash_beat(home)
     assert beat is not None
     save_setting(home, END_ASKED, asked_to_end(beat))
-    expect(page.locator("#notices")).to_have_text("The dashboard is not answering.", timeout=10_000)
+    expect(page.locator("#notices")).to_have_text(NOT_ANSWERING, timeout=10_000)
+    expect(page.locator(".ce-eye")).to_have_attribute("title", NOT_ANSWERING)
     expect(page.locator(".ce-row[data-job=refresh] .ce-lab")).to_be_visible()  # still shown
     page_errors.clear()  # the failed requests, as Chromium logs them
+
+
+def test_the_header_says_what_it_knows_only_while_the_dashboard_answers(served, page, page_errors):
+    url, _, _ = served
+    page.goto(url)
+    eye, summary, notices = (
+        page.locator(".ce-eye"),
+        page.locator("#summary"),
+        page.locator("#notices"),
+    )
+    expect(eye).to_have_class(re.compile(r"\bbusy\b"))
+    page.route("**/api/day", lambda route: route.abort())  # no answer comes
+    expect(eye).to_have_attribute("title", NOT_ANSWERING, timeout=4000)
+    expect(eye).not_to_have_class(EYE_STATES)
+    expect(eye).to_have_attribute("aria-label", NOT_ANSWERING)
+    expect(summary).to_have_text("")
+    expect(notices).to_have_text(NOT_ANSWERING)
+    page.unroute("**/api/day")  # the answers come back
+    expect(eye).to_have_class(re.compile(r"\bbusy\b"), timeout=4000)
+    expect(eye).to_have_attribute("title", "running or waiting")
+    expect(eye).to_have_attribute("aria-label", "running or waiting")
+    expect(summary).to_have_text(re.compile(r"^1 running, 1 waiting"))
+    expect(notices).to_be_hidden()
+    page_errors.clear()  # the refused requests, as Chromium logs them
 
 
 def test_a_job_name_with_html_in_it_is_shown_as_typed(served, page):
@@ -391,6 +462,25 @@ def test_a_label_the_end_of_the_track_would_cut_moves_before_its_piece(served, p
     doc = page.request.get(url + "/api/day").json()
     (row,) = [row for row in doc["rows"] if row["key"] == "download"]
     assert last.get_attribute("title") == row["pieces"][2]["tip"]
+
+
+LAST_DOWNLOAD_LABEL_CUT = """cut => {
+    const label = document.querySelectorAll(".ce-row[data-job=download] .ce-lab")[2];
+    return label !== undefined && (label.scrollWidth > label.clientWidth) === cut;
+}"""
+
+
+def test_the_labels_are_laid_out_again_when_the_window_changes(served, page):
+    url, _, _ = served
+    page.goto(url)
+    last = page.locator(".ce-row[data-job=download] .ce-lab").nth(2)
+    expect(last).to_have_text("○ planned, ends about 6:01 PM")
+    assert not last.evaluate(CUT)  # in full, before its diamond
+    page.set_viewport_size({"width": 700, "height": 900})  # no room on either side
+    page.wait_for_function(LAST_DOWNLOAD_LABEL_CUT, arg=True)
+    page.set_viewport_size({"width": 1280, "height": 900})
+    page.wait_for_function(LAST_DOWNLOAD_LABEL_CUT, arg=False)
+    assert last.inner_text() == "○ planned, ends about 6:01 PM"
 
 
 def test_a_label_sits_after_its_marks_and_stops_where_the_next_piece_begins(served, page):

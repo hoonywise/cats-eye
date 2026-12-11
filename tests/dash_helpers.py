@@ -10,13 +10,14 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
+import pytest
 from flask import Flask
 from flask.testing import FlaskClient
 from werkzeug.test import TestResponse
 
 from cats_eye import db, store
 from cats_eye.clock import Clock, FakeClock, to_text
-from cats_eye.dashboard import END_ASKED, process
+from cats_eye.dashboard import END_ASKED, address, process
 from cats_eye.dashboard.app import TOKEN_HEADER, create_app
 from tests.builders import LA, local
 from tests.helpers import wait_until
@@ -146,3 +147,33 @@ def a_dashboard(home: Path, clk: FakeClock | None = None, **kwargs: Any) -> Iter
         yield dash
     finally:
         dash.end()
+
+
+@contextmanager
+def served_from(home: Path) -> Iterator[tuple[str, FakeClock, Path]]:
+    """(url, clock, home): a real dashboard on a free port, in the zone LA, showing the database
+    already in `home`, with the scheduler's heartbeat fresh. The pretend clock stays at 9:30 unless
+    a test moves it. Afterwards the dashboard has ended and left no thread behind."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(process, "local_zone", lambda: LA)
+        with closing(db.connect(home)) as conn:
+            store.beat(conn, "scheduler", 1, local(9, 29, 30))
+        before = set(threading.enumerate())
+        clock = FakeClock(START)
+        port = free_port()
+        with a_dashboard(home, clock, still=True, port=port) as dash:
+            dash.wait_until_beating()
+            yield address(port), clock, home
+        assert dash.code() == 0
+        wait_until(lambda: not _serving_threads(before))
+
+
+def _serving_threads(before: set[threading.Thread]) -> list[threading.Thread]:
+    """The threads of the dashboard's server still alive: its loop and Waitress's workers. (The
+    dashboard's own thread has ended: `code` waited for it.)"""
+    return [
+        thread
+        for thread in threading.enumerate()
+        if thread not in before
+        and (thread.name == "dashboard server" or thread.name.startswith("waitress-"))
+    ]

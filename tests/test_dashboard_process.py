@@ -189,11 +189,11 @@ def test_it_listens_on_the_local_address_only(home, monkeypatch: pytest.MonkeyPa
     assert [(made["host"], made["port"]) for made in seen] == [("127.0.0.1", port)]
 
 
-def test_it_ends_when_asked_and_removes_itsdash_beat(home):
+def test_it_ends_when_asked_and_removes_its_heartbeat(home):
     port = free_port()
     with a_dashboard(home, port=port) as dash:
         beat = dash.wait_until_beating()
-        save_setting(home, END_ASKED, f"{beat.pid}:{to_text(beat.started_at)}")
+        save_setting(home, END_ASKED, asked_to_end(beat))
         assert dash.code() == 0
     assert dash_beat(home) is None
     assert _setting(home, END_ASKED) is None

@@ -3,7 +3,7 @@
 // shown is the page's ?day=YYYY-MM-DD (today without it); the range chosen is kept in
 // localStorage. Every word and time comes from the document.
 import { get } from "./api.js";
-import { draw } from "./timeline.js";
+import { draw, make } from "./timeline.js";
 
 const EVERY_MS = 3000;
 const RANGE_KEY = "cats-eye-range";
@@ -18,13 +18,6 @@ let dayFieldFilled = false;
 
 function byId(id) {
   return document.getElementById(id);
-}
-
-function make(tag, className = "", text = null) {
-  const made = document.createElement(tag);
-  if (className) made.className = className;
-  if (text !== null) made.textContent = text;
-  return made;
 }
 
 function dayLink(day) {
@@ -52,6 +45,7 @@ function chooseRange(id) {
   }
 }
 
+// The range whose button is pressed: the one chosen, else the document's first (as `draw` does).
 function rangeOf(doc) {
   return doc.ranges.some((range) => range.id === rangeChoice) ? rangeChoice : doc.ranges[0].id;
 }
@@ -65,6 +59,17 @@ function drawHeader(doc) {
   eye.setAttribute("aria-label", doc.eye_words);
   byId("summary").textContent = doc.summary;
   byId("top-title").textContent = doc.title;
+}
+
+// No answer: the header no longer says what it last knew. The eye has no state, and its words
+// and the only notice are the sentence the failure gave; the next answer puts all back.
+function drawUnanswered(sentence) {
+  const eye = byId("eye");
+  eye.className = "ce-eye";
+  eye.title = sentence;
+  eye.setAttribute("aria-label", sentence);
+  byId("summary").textContent = "";
+  drawNotices([sentence]);
 }
 
 function drawNotices(lines) {
@@ -137,7 +142,7 @@ function drawRanges(doc) {
 }
 
 function drawTimeline(doc) {
-  draw(byId("timeline"), doc, rangeOf(doc), Date.parse(doc.now));
+  draw(byId("timeline"), doc, rangeChoice, Date.parse(doc.now));
 }
 
 function drawJobs(jobs) {
@@ -179,8 +184,8 @@ async function update() {
   try {
     doc = await get(source);
   } catch (error) {
-    shownText = ""; // so the document is drawn again, with its own notices, once it comes
-    drawNotices([error.message]);
+    shownText = ""; // so the next document is drawn in full, whatever it says
+    drawUnanswered(error.message);
     return;
   }
   const text = JSON.stringify(doc);
@@ -207,6 +212,16 @@ async function keepUpdating() {
 byId("ranges").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-range]");
   if (button !== null) chooseRange(button.dataset.range);
+});
+// A new width lays the labels out again, from the document already here.
+let resizing = false;
+window.addEventListener("resize", () => {
+  if (resizing || shown === null) return;
+  resizing = true;
+  window.requestAnimationFrame(() => {
+    resizing = false;
+    drawTimeline(shown);
+  });
 });
 byId("earlier").addEventListener("change", (event) => {
   if (event.target.value) window.location.assign(dayLink(event.target.value));

@@ -317,12 +317,19 @@ main {
   background: var(--good);
 }
 
+/* Failed: its red, cross-hatched (two crossing patterns, never expected's one diagonal). */
 .ce-bad {
-  background: var(--crit);
+  background-color: var(--crit);
+  background-image:
+    repeating-linear-gradient(45deg, var(--hatch) 0 1.5px, transparent 1.5px 6px),
+    repeating-linear-gradient(-45deg, var(--hatch) 0 1.5px, transparent 1.5px 6px);
+  --hatch: color-mix(in srgb, var(--surface) 70%, transparent);
 }
 
+/* Stopped: hollow, a border in its colour and no fill. */
 .ce-stop {
-  background: var(--ink2);
+  background: transparent;
+  border: 2px solid var(--ink2);
 }
 
 .ce-run {
