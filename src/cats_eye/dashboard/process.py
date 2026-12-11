@@ -44,10 +44,10 @@ def run(
 
     0: it ended; 3: a dashboard is already running, on whatever port (nothing is changed); 4: the
     PC's time zone could not be read; 5: the port could not be opened; 6: its server stopped by
-    itself. For 5 and 6, PROBLEM says why until a start that opens the port. An end asked for, by
-    a signal, or by its server stopping removes the heartbeat, so the keep-alive or a person can
-    start a new one at once, and saves when in ENDED_AT (for `doctor`) until a start that opens
-    the port."""
+    itself. For 5 and 6, PROBLEM says why until a dashboard serves: a start that opens the port,
+    or the next beat of one already serving, unsets it. An end asked for, by a signal, or by its
+    server stopping removes the heartbeat, so the keep-alive or a person can start a new one at
+    once, and saves when in ENDED_AT (for `doctor`) until a start that opens the port."""
     home.mkdir(parents=True, exist_ok=True)
     try:
         tz = local_zone()
@@ -182,7 +182,7 @@ def _serve(
             now = clock.now()
             # Also when the clock stepped back, so a beat is never held up by it.
             if now < last_beat or now - last_beat >= timedelta(seconds=BEAT_EVERY_S):
-                store.beat(conn, "dashboard", pid, now)
+                _beat(conn, pid, now)
                 last_beat = now
             loops += 1
             if not stopping and (max_loops is None or loops < max_loops):
@@ -202,6 +202,15 @@ def _serve(
                 if asked:
                     store.set_setting(conn, END_ASKED, None)
         log.info("ended%s", " when asked" if asked else "")
+
+
+def _beat(conn: sqlite3.Connection, pid: int, now: datetime) -> None:
+    """Beat, and unset PROBLEM in the same write: it says why no dashboard serves, and this one
+    does. (A second start that found this one's heartbeat stale for a moment, as after the PC
+    slept, saves one and ends.)"""
+    with db.transaction(conn):
+        store.beat(conn, "dashboard", pid, now)
+        store.set_setting(conn, PROBLEM, None)
 
 
 def _say_the_server_stopped(

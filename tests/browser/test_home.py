@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 CUT = "label => label.scrollWidth > label.clientWidth"  # the label is cut short
 NOT_ANSWERING = "The dashboard is not answering."
 EYE_STATES = re.compile(r"\b(good|busy|bad)\b")
+COLOUR = "found => getComputedStyle(found).backgroundColor"
 
 
 def box(found: "Locator") -> "FloatRect":
@@ -403,9 +404,13 @@ def test_the_header_says_what_it_knows_only_while_the_dashboard_answers(served, 
         page.locator("#notices"),
     )
     expect(eye).to_have_class(re.compile(r"\bbusy\b"))
+    busy = eye.evaluate(COLOUR)
     page.route("**/api/day", lambda route: route.abort())  # no answer comes
     expect(eye).to_have_attribute("title", NOT_ANSWERING, timeout=4000)
     expect(eye).not_to_have_class(EYE_STATES)
+    knows_nothing = eye.evaluate(COLOUR)
+    assert knows_nothing != busy
+    assert len(set(re.findall(r"\d+", knows_nothing))) == 1  # a grey: red, green and blue alike
     expect(eye).to_have_attribute("aria-label", NOT_ANSWERING)
     expect(summary).to_have_text("")
     expect(notices).to_have_text(NOT_ANSWERING)

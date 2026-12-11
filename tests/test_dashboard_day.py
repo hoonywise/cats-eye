@@ -11,7 +11,7 @@ from cats_eye.clock import to_text
 from cats_eye.dashboard import day
 from cats_eye.model import Run, RunState, State
 from tests.builders import LA, TUE, WED, World, at, every, job, local
-from tests.cli_helpers import morning_in_the_database, save_try, saved
+from tests.cli_helpers import ended_elsewhere, morning_in_the_database, save_try, saved
 from tests.dash_helpers import client_for
 from tests.test_forecast import USUAL, morning
 
@@ -350,6 +350,30 @@ def test_a_run_that_never_started_has_a_none_mark_at_its_due_time(home):
     assert piece["label_at"] == t(8)
 
 
+def test_a_run_the_plan_skips_has_a_none_mark_at_its_due_time(home):
+    w = World(job("often", start=every("5m", start="07:00")), start=local(6, 58))
+    w.to(local(7, 1))  # the 7:00 run is running, and takes 10 minutes
+    doc = day.document(saved(home, w, {"often": 600}), local(7, 1), LA)
+    pieces = pieces_of(doc, "often")
+    assert [p["state"] for p in pieces[:4]] == ["running", "skipped", "planned", "skipped"]
+    for piece, due in ((pieces[1], t(7, 5)), (pieces[3], t(7, 15))):
+        assert (piece["run"], piece["words"]) == (None, "skipped: its earlier run had not finished")
+        assert [(m["look"], m["start"], m["end"]) for m in piece["marks"]] == [("none", due, None)]
+        assert piece["label_at"] == due
+
+
+def test_a_planned_run_with_no_start_has_no_marks(home):
+    w = World(
+        job("a", start=at("08:00"), shares=("t",)),
+        job("b", start=at("08:05"), shares=("t",)),
+        start=local(7),
+    )
+    doc = day.document(saved(home, w, {"b": 60}), local(7), LA)  # A has no estimate: B waits
+    (piece,) = pieces_of(doc, "b")
+    assert (piece["state"], piece["symbol"], piece["words"]) == ("planned", "○", "waits its turn")
+    assert (piece["marks"], piece["label_at"]) == ([], None)
+
+
 def test_a_run_longer_than_usual_has_no_expected_mark(home):
     conn = morning_in_the_database(home)
     doc = day.document(conn, local(10, 30), LA)
@@ -366,6 +390,26 @@ def test_a_run_being_stopped_has_no_expected_mark(home):
     (piece,) = pieces_of(doc, "refresh")
     assert (piece["state"], piece["words"]) == ("running", "running, being stopped")
     assert marks_of(doc)["refresh"] == [[("run", t(8, 45), "now")]]
+
+
+def test_a_run_past_its_expected_end_gives_no_time_for_when_all_is_done(home):
+    # The plan has it end a minute from now only so that what comes after it can be planned.
+    late = World(job("build", start=at("08:00")), start=local(7))
+    late.to(local(8, 10))
+    doc = day.document(saved(home / "late", late, {"build": 600}), local(8, 30), LA)
+    assert doc["summary"] == "1 running, 0 waiting, no estimate yet for when all is done"
+
+    # Report has an estimate here: with none it would leave the summary with no time by itself.
+    conn = saved(home / "morning", morning(), {**USUAL, "report": 3 * 60})
+    doc = day.document(conn, local(10, 30), LA)  # Refresh was expected to end at 10:02
+    assert doc["summary"] == "1 running, 1 waiting, no estimate yet for when all is done"
+
+    # A run being stopped ends now in the plan, and that end is known.
+    stopping = World(job("build", start=at("08:00")), start=local(7))
+    stopping.to(local(8, 10))
+    assert stopping.request("stop", "build") is None
+    doc = day.document(saved(home / "stopping", stopping, {"build": 3600}), local(8, 10), LA)
+    assert doc["summary"] == "1 running, 0 waiting, all done by about 8:10 AM"
 
 
 def test_an_earlier_day_shows_what_happened_and_no_plan(home):
@@ -580,7 +624,7 @@ def test_a_day_that_is_not_kept_is_refused(home):
     oldest = day.document(conn, local(9, 30), LA)["oldest"]
     assert oldest == "2026-09-09"
     for shown in (WED, date(2026, 9, 8), date(1, 1, 1)):
-        with pytest.raises(ValueError):
+        with pytest.raises(day.NoSuchDay):
             day.document(conn, local(9, 30), LA, shown)
     assert day.document(conn, local(9, 30), LA, date(2026, 9, 9))["day"] == oldest
 
@@ -616,6 +660,43 @@ def test_a_busy_day_takes_under_a_second(home):
     doc = day.document(conn, local(5), LA)
     assert timer.perf_counter() - began < 1.0
     assert len(pieces_of(doc, "often")) == 75  # 5:15 AM to 11:45 PM
+
+
+def test_a_document_is_one_reading_of_the_database(home, monkeypatch):
+    conn = morning_in_the_database(home)
+    (refresh,) = store.recent_runs(conn, "refresh", 1)
+    real = store.runs_between
+    calls = []
+
+    def refresh_ends_first(*args, **kwargs):
+        if not calls:  # its runner ends Refresh between two of the document's reads
+            ended_elsewhere(home, "refresh", local(9, 30))
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "runs_between", refresh_ends_first)
+    doc = day.document(conn, local(9, 30), LA)
+    assert not conn.in_transaction
+    ended = store.get_run(conn, refresh.id)
+    assert ended is not None and ended.state is RunState.SUCCEEDED  # it did end meanwhile
+    # The document is the moment its reading began: Refresh is drawn once, running.
+    found = [p for row in doc["rows"] for p in row["pieces"] if p["run"] == refresh.id]
+    assert [p["state"] for p in found] == ["running"]
+
+
+def test_a_document_that_fails_ends_its_reading(home, monkeypatch):
+    conn = morning_in_the_database(home)
+    reading: list[bool] = []
+
+    def broken(found: sqlite3.Connection) -> None:
+        reading.append(found.in_transaction)
+        raise NotImplementedError
+
+    monkeypatch.setattr(store, "shared", broken)
+    with pytest.raises(NotImplementedError):
+        day.document(conn, local(9, 30), LA)
+    assert reading == [True]
+    assert not conn.in_transaction
 
 
 def test_the_day_route(home, monkeypatch):

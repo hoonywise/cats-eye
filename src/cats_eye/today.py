@@ -145,7 +145,17 @@ def shown(
     the database. When the plan cannot be made (`forecast.PlanTooLong`, or the rules did not
     settle: `rules.DidNotSettle`), only the runs that ended, with `plan_failed`; any other error
     from the plan goes on up.
-    An earlier day: the runs due that day and no plan; a run still going says its state."""
+    An earlier day: the runs due that day and no plan; a run still going says its state.
+
+    Everything is read at one moment (`store.one_reading`), in the caller's transaction when one
+    is open: a run that ends meanwhile is neither left out nor shown twice."""
+    with store.one_reading(conn):
+        return _shown(conn, now, tz, day, state)
+
+
+def _shown(
+    conn: sqlite3.Connection, now: datetime, tz: tzinfo, day: date | None, state: State | None
+) -> Shown:
     name = _Names(conn)
     if day is None:
         day = times.local_day(now, tz)

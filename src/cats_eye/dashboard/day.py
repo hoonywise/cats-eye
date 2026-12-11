@@ -78,7 +78,23 @@ def document(
 ) -> dict[str, Any]:
     """The document for `day`: today when None, else a day from the oldest kept (today less
     `store.RUNS_KEPT`) to today; any other raises NoSuchDay. Today's plan is made from `state`
-    when given, else from the state in the database."""
+    when given, else from the state in the database.
+
+    Everything in it is read at one moment (`store.one_reading`): a run that ends while the
+    document is made is in it once, as it was when its reading began."""
+    with store.one_reading(conn):
+        return _document(conn, now, tz, day, state=state, boot=boot)
+
+
+def _document(
+    conn: sqlite3.Connection,
+    now: datetime,
+    tz: tzinfo,
+    day: date | None,
+    *,
+    state: State | None,
+    boot: str,
+) -> dict[str, Any]:
     this_day = times.local_day(now, tz)
     shown_day = this_day if day is None else day
     oldest = this_day - store.RUNS_KEPT
@@ -213,6 +229,15 @@ def _marks(
     """What to draw for one entry: what its run did, then what the plan expects of it."""
     run, item = entry.run, entry.item
     if run is None:
+        # It ends in the plan without starting (skipped, missed): drawn as one that ended so. A
+        # planned run with no start is not one: the plan cannot say when it starts.
+        if (
+            item is not None
+            and item.start is None
+            and item.due is not None
+            and item.state != forecast.PLANNED
+        ):
+            return [("none", item.due, None)]
         return _to_start(item, job)
     if run.started_at is None:
         if run.state not in ACTIVE:  # it ended without starting
@@ -347,7 +372,13 @@ def _summary(shown: today.Shown, is_today: bool, running: int, waiting: int, tz:
     items = [entry.item for entry in shown.entries if entry.item is not None]
     if running or waiting:
         timed = [item for item in items if item.start is not None]
-        ends = [item.end for item in timed if item.end is not None]
+        # A run past its expected end has an end in the plan only so that what follows can be
+        # planned: it is no estimate of when it ends.
+        ends = [
+            item.end
+            for item in timed
+            if item.end is not None and item.note != forecast.LONGER_THAN_USUAL
+        ]
         if timed and len(ends) == len(timed):
             return f"{counts}, all done by about {show_time(max(ends), tz)}"
         return f"{counts}, no estimate yet for when all is done"

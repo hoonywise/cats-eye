@@ -6,7 +6,13 @@ from cats_eye import alerts, db, forecast, store, today
 from cats_eye.clock import FakeClock
 from cats_eye.model import Check, Run, RunState, State, Try
 from tests.builders import LA, TUE, WED, World, at, job, local
-from tests.cli_helpers import morning_in_the_database, run_cli, save_try, saved
+from tests.cli_helpers import (
+    ended_elsewhere,
+    morning_in_the_database,
+    run_cli,
+    save_try,
+    saved,
+)
 from tests.test_forecast import USUAL, morning
 
 
@@ -69,6 +75,33 @@ def test_only_a_plan_too_long_is_said_any_other_error_goes_on_up(home, monkeypat
     monkeypatch.setattr(forecast, "plan", broken)
     with pytest.raises(NotImplementedError):
         today.shown(conn, local(9, 30), LA)
+
+
+def test_shown_reads_the_database_at_one_moment(home, monkeypatch):
+    conn = morning_in_the_database(home)
+    real = store.load_state
+    calls = []
+
+    def refresh_ends_first(*args, **kwargs):
+        if not calls:  # its runner ends Refresh after the day's runs were read
+            ended_elsewhere(home, "refresh", local(9, 30))
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "load_state", refresh_ends_first)
+    shown = today.shown(conn, local(9, 30), LA)
+    assert calls and not conn.in_transaction
+    assert [entry.row for entry in shown.entries if entry.job_key == "refresh"] == [
+        today.Row("8:45 AM", "Refresh", "running, ends about 10:02 AM")
+    ]
+
+
+def test_shown_inside_a_transaction_leaves_it_to_its_owner(home):
+    conn = morning_in_the_database(home)
+    with db.transaction(conn):
+        assert today.shown(conn, local(9, 30), LA).entries
+        assert conn.in_transaction
+    assert not conn.in_transaction
 
 
 def test_an_earlier_day_is_its_runs_and_no_plan(home):

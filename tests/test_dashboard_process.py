@@ -278,6 +278,39 @@ def test_a_second_dashboard_on_another_port_is_refused(
     assert _setting(home, PROBLEM) is None
 
 
+def test_a_dashboard_that_started_since_the_check_is_not_a_problem(
+    home, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    """Between the check in `run` and the open, another dashboard starts and takes the port."""
+    clk = FakeClock(START)
+    real = process._refuse_if_taken
+
+    def another_starts_first(port: int) -> None:
+        with closing(db.connect(home)) as conn:
+            store.beat(conn, "dashboard", os.getpid() + 1, clk.now())
+        real(port)
+
+    monkeypatch.setattr(process, "_refuse_if_taken", another_starts_first)
+    port = free_port()
+    with socket.create_server(("127.0.0.1", port)):
+        assert run_once(home, clk, port=port, max_loops=1) == 3
+    assert capsys.readouterr().out == "The dashboard is already running.\n"
+    assert _setting(home, PROBLEM) is None
+    beat = dash_beat(home)
+    assert beat is not None and beat.pid == os.getpid() + 1  # left as it was
+
+
+def test_a_serving_dashboard_unsets_a_problem_at_its_next_beat(home):
+    """A second start that found the port taken saved a problem; the first one serves on."""
+    with a_dashboard(home, port=free_port()) as dash:
+        dash.wait_until_beating()
+        save_setting(home, PROBLEM, "port 2287 could not be opened (OSError)")
+        known = dash_beat(home)  # the latest beat once the problem is there
+        assert known is not None
+        wait_until(lambda: (beat := dash_beat(home)) is not None and beat.beat_at > known.beat_at)
+        assert _setting(home, PROBLEM) is None
+
+
 def test_a_port_held_by_waitress_itself_is_found(home):
     """Waitress sets SO_REUSEADDR on its socket: on Windows the case the port check exists for."""
 

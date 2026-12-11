@@ -64,12 +64,13 @@ select {
   border-bottom: 1px solid var(--grid);
 }
 
-/* The eye: amber unless its state says otherwise. Its words are its title and its label. */
+/* The eye: grey while it knows no state (before the first answer, or with none coming), else
+   the colour of its state. Its words are its title and its label. */
 .ce-eye {
   width: 28px;
   height: 17px;
   border-radius: 50%;
-  background: var(--warn);
+  background: var(--ink2);
   position: relative;
   flex: none;
 }
@@ -88,6 +89,10 @@ select {
 
 .ce-eye.good {
   background: var(--good);
+}
+
+.ce-eye.busy {
+  background: var(--warn);
 }
 
 .ce-eye.bad {
