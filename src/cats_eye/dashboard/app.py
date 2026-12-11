@@ -10,7 +10,7 @@ The rules hold for every answer, the files under /static/ and the errors include
 
 import hmac
 from datetime import date, tzinfo
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from flask import Flask, Response, abort, render_template, request
 from flask.typing import ResponseReturnValue
@@ -32,6 +32,9 @@ _EVERY_ANSWER = {
         "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
     ),
 }
+# The types of the files under /static/, whatever the PC says: Python takes them from the Windows
+# registry, where .js can be text/plain, and with nosniff a browser then refuses the file.
+_STATIC_TYPES = {".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml"}
 
 
 def _named(host: str, port: int) -> str:
@@ -72,6 +75,9 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         response.headers.update(_EVERY_ANSWER)
         static = request.path.startswith("/static/")
         response.headers["Cache-Control"] = "no-cache" if static else "no-store"
+        kind = _STATIC_TYPES.get(PurePosixPath(request.path).suffix) if static else None
+        if kind is not None and response.status_code == 200:
+            response.mimetype = kind
         return response
 
     @app.errorhandler(Exception)
@@ -95,7 +101,8 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
 
     @app.get("/")
     def home_page() -> str:
-        return render_template("base.html")
+        """The home screen: a shell its scripts fill from the day document."""
+        return render_template("home.html")
 
     @app.get("/api/day")
     def day_document() -> ResponseReturnValue:

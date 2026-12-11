@@ -1,6 +1,12 @@
-"""Helpers for the dashboard's tests: a test app, a client that sends the token, a free port."""
+"""Helpers for the dashboard's tests: a test app, a client that sends the token, a free port, and
+a real dashboard running in a thread."""
 
+import os
 import socket
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -8,19 +14,23 @@ from flask import Flask
 from flask.testing import FlaskClient
 from werkzeug.test import TestResponse
 
-from cats_eye.clock import Clock, FakeClock
+from cats_eye import db, store
+from cats_eye.clock import Clock, FakeClock, to_text
+from cats_eye.dashboard import END_ASKED, process
 from cats_eye.dashboard.app import TOKEN_HEADER, create_app
 from tests.builders import LA, local
+from tests.helpers import wait_until
 
 PORT = 2287
 TOKEN = "test-token"
 ORIGIN = f"http://127.0.0.1:{PORT}"
+START = local(9, 30)
 
 
 def app_for(home: Path, clk: Clock | None = None) -> Flask:
     """The dashboard's app on PORT with TOKEN: the clock at 9:30 on the builders' Tuesday unless
     given, the zone LA, boot "test"."""
-    return create_app(home, clk or FakeClock(local(9, 30)), LA, port=PORT, token=TOKEN, boot="test")
+    return create_app(home, clk or FakeClock(START), LA, port=PORT, token=TOKEN, boot="test")
 
 
 class _LocalClient(FlaskClient):
@@ -56,3 +66,83 @@ def free_port() -> int:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
+
+
+# ---------------------------------------------------------------- a real dashboard
+
+
+def dash_beat(home: Path) -> store.Heartbeat | None:
+    with closing(db.connect(home)) as conn:
+        return store.heartbeat(conn, "dashboard")
+
+
+def save_setting(home: Path, key: str, value: str | None) -> None:
+    with closing(db.connect(home)) as conn:
+        store.set_setting(conn, key, value)
+
+
+def asked_to_end(beat: store.Heartbeat) -> str:
+    """What `restart dashboard` writes to END_ASKED for the dashboard of this heartbeat."""
+    return f"{beat.pid}:{to_text(beat.started_at)}"
+
+
+class Dashboard:
+    """`process.run` in a thread. Each of its one-second sleeps moves the pretend clock one second
+    on and pauses a moment for real; with `still`, the clock does not move and each sleep only
+    pauses (a page in a browser then shows the same moment throughout).
+
+    The database is made first, as the scheduler has made it before a dashboard starts: two
+    connections that make a new database at the same moment can find it locked."""
+
+    def __init__(self, home: Path, clk: FakeClock, *, still: bool = False, **kwargs: Any) -> None:
+        self.home = home
+        self.clk = clk
+        self.still = still
+        self.outcome: list[int | BaseException] = []
+        db.connect(home).close()
+        self.thread = threading.Thread(target=self._run, args=(kwargs,), daemon=True)
+        self.thread.start()
+
+    def _run(self, kwargs: dict[str, Any]) -> None:
+        try:
+            self.outcome.append(process.run(self.home, self.clk, sleep=self._sleep, **kwargs))
+        except BaseException as error:
+            self.outcome.append(error)
+
+    def _sleep(self, seconds: float) -> None:
+        if self.still:
+            time.sleep(0.05)
+            return
+        self.clk.advance(seconds=int(seconds))
+        time.sleep(0.02)
+
+    def wait_until_beating(self) -> store.Heartbeat:
+        wait_until(lambda: (beat := dash_beat(self.home)) is not None and beat.pid == os.getpid())
+        beat = dash_beat(self.home)
+        assert beat is not None
+        return beat
+
+    def code(self) -> int:
+        """Wait for it to end: the code it returned, or what it raised, raised again."""
+        self.thread.join(30)
+        assert not self.thread.is_alive(), "the dashboard did not end"
+        [outcome] = self.outcome
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    def end(self) -> int:
+        """Ask it to end, as `restart dashboard` does, and give its code."""
+        if self.thread.is_alive():
+            save_setting(self.home, END_ASKED, asked_to_end(self.wait_until_beating()))
+        return self.code()
+
+
+@contextmanager
+def a_dashboard(home: Path, clk: FakeClock | None = None, **kwargs: Any) -> Iterator[Dashboard]:
+    """A dashboard running until the block ends (asked to end then, if it is still running)."""
+    dash = Dashboard(home, clk or FakeClock(START), **kwargs)
+    try:
+        yield dash
+    finally:
+        dash.end()

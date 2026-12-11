@@ -1,9 +1,10 @@
+import mimetypes
 import re
 from pathlib import Path
 
 import pytest
 
-from cats_eye import paths
+from cats_eye import dashboard, paths
 from cats_eye.clock import FakeClock
 from cats_eye.dashboard.app import TOKEN_HEADER, create_app
 from tests.builders import LA, local
@@ -117,6 +118,42 @@ def test_the_page_has_no_inline_script_or_style(home):
     assert "<style" not in body
     assert 'style="' not in body
     assert "onclick=" not in body
+
+
+def test_the_home_page_is_a_shell_the_scripts_fill(home):
+    body = client_for(home).get("/").get_data(as_text=True)
+    assert '<script type="module" src="/static/home.js"></script>' in body
+    assert '<script src="/static/theme.js"></script>' in body
+    assert "<noscript>" in body
+
+
+def test_no_script_builds_html_from_text():
+    static = Path(dashboard.__file__).parent / "static"
+    scripts = sorted(static.glob("*.js"))
+    assert scripts
+    for script in scripts:
+        text = script.read_text(encoding="utf-8")
+        for banned in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
+            assert banned not in text, f"{script.name} uses {banned}"
+
+
+def test_scripts_and_styles_are_sent_as_what_they_are_whatever_the_pc_says(
+    home, monkeypatch: pytest.MonkeyPatch
+):
+    """Python takes a file's type from the Windows registry, where .js can be text/plain. With
+    nosniff a browser runs no script and applies no stylesheet sent with another type."""
+    mimetypes.guess_type("x.js")  # so the table below is the one in use
+    for ending in (".js", ".css", ".svg"):
+        monkeypatch.setitem(mimetypes.types_map, ending, "text/plain")
+    client = client_for(home)
+    for name, kind in (
+        ("home.js", "text/javascript"),
+        ("theme.js", "text/javascript"),
+        ("cats-eye.css", "text/css"),
+        ("eye.svg", "image/svg+xml"),
+    ):
+        answer = client.get(f"/static/{name}")
+        assert (answer.status_code, answer.mimetype) == (200, kind), name
 
 
 def _failing(home: Path):

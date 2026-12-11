@@ -45,18 +45,53 @@ body {
   color: var(--ink);
 }
 
+[hidden] {
+  display: none !important;
+}
+
+button,
+input,
+select {
+  font: inherit;
+}
+
 .ce-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
+  gap: 8px 14px;
   padding: 10px 16px;
   border-bottom: 1px solid var(--grid);
 }
 
+/* The eye: amber unless its state says otherwise. Its words are its title and its label. */
 .ce-eye {
   width: 28px;
   height: 17px;
+  border-radius: 50%;
+  background: var(--warn);
+  position: relative;
   flex: none;
+}
+
+.ce-eye::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 2px;
+  bottom: 2px;
+  width: 4px;
+  margin-left: -2px;
+  background: #0b0b0b;
+  border-radius: 50%;
+}
+
+.ce-eye.good {
+  background: var(--good);
+}
+
+.ce-eye.bad {
+  background: var(--crit);
 }
 
 .ce-brand {
@@ -64,6 +99,356 @@ body {
   font-size: 15px;
 }
 
+.ce-sum {
+  color: var(--ink2);
+}
+
+.ce-sp {
+  flex: 1;
+}
+
+.ce-seg {
+  display: inline-flex;
+  border: 1px solid var(--axis);
+  border-radius: 6px;
+  overflow: hidden;
+  font-size: 12px;
+}
+
+.ce-seg button {
+  padding: 3px 9px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.ce-seg button + button {
+  border-left: 1px solid var(--axis);
+}
+
+.ce-seg button[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--surface);
+}
+
+.ce-btn {
+  border: 1px solid var(--axis);
+  border-radius: 6px;
+  padding: 3px 10px;
+  font-size: 12px;
+  background: transparent;
+  color: var(--ink);
+  white-space: nowrap;
+  display: inline-block;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.ce-chip {
+  border: 1px solid var(--axis);
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 12px;
+  background: transparent;
+  color: var(--ink2);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ce-chip[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--surface);
+  border-color: var(--ink);
+}
+
 main {
   padding: 12px 16px 14px;
+}
+
+.ce-noscript {
+  margin: 0 0 12px;
+}
+
+/* The notices: one line each, above the timeline. */
+.ce-notices {
+  list-style: none;
+  margin: 0 0 10px;
+  padding: 0;
+}
+
+.ce-notices li {
+  border: 1px solid var(--crit);
+  border-left-width: 4px;
+  border-radius: 6px;
+  padding: 4px 10px;
+  margin-bottom: 4px;
+}
+
+.ce-sec {
+  margin-bottom: 18px;
+}
+
+.ce-sec h2 {
+  font-size: 13px;
+  font-weight: 700;
+  margin: 0 6px 0 0;
+}
+
+.ce-sech {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.ce-ranges {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.ce-pick {
+  display: inline-flex;
+  gap: 6px;
+  margin: 0;
+}
+
+/* The timeline: a row for the hours, one for each job, and the foot with the now label. */
+.ce-row {
+  display: grid;
+  grid-template-columns: 310px minmax(0, 1fr);
+}
+
+.ce-name {
+  padding: 5px 10px 5px 8px;
+  border-top: 1px solid var(--grid);
+  min-width: 0;
+}
+
+.ce-name .ce-job {
+  display: block;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ce-name small {
+  display: block;
+  color: var(--ink2);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ce-track {
+  position: relative;
+  min-height: 38px;
+  border-top: 1px solid var(--grid);
+  border-right: 1px solid var(--grid);
+  background-image: linear-gradient(to right, var(--grid) 1px, transparent 1px);
+  background-size: var(--hour, 12.5%) 100%;
+}
+
+.ce-hours,
+.ce-foot {
+  min-height: 22px;
+  background: none;
+  border-top: none;
+  border-right: none;
+}
+
+.ce-foot {
+  border-top: 1px solid var(--grid);
+}
+
+.ce-hours span {
+  position: absolute;
+  top: 2px;
+  font-size: 11px;
+  color: var(--ink2);
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+.ce-foot span {
+  position: absolute;
+  top: 3px;
+  font-size: 11px;
+  font-weight: 700;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+.ce-hours span.first,
+.ce-foot span.first {
+  transform: none;
+}
+
+.ce-hours span.last,
+.ce-foot span.last {
+  transform: translateX(-100%);
+}
+
+.ce-now {
+  position: absolute;
+  top: -1px;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--ink);
+  z-index: 2;
+}
+
+/* Marks, by their look. Each piece's label gives its symbol and words: never colour alone. */
+.ce-bar {
+  position: absolute;
+  top: 50%;
+  height: 16px;
+  margin-top: -8px;
+  border-radius: 4px;
+  min-width: 8px;
+  box-sizing: border-box;
+}
+
+.ce-ok {
+  background: var(--good);
+}
+
+.ce-bad {
+  background: var(--crit);
+}
+
+.ce-stop {
+  background: var(--ink2);
+}
+
+.ce-run {
+  background: var(--run);
+}
+
+.ce-bar.ce-run {
+  border-radius: 4px 0 0 4px;
+}
+
+.ce-bar.ce-run.solo {
+  border-radius: 4px;
+}
+
+.ce-exp {
+  border: 1.5px solid var(--run);
+  background: repeating-linear-gradient(135deg, var(--run) 0 2px, transparent 2px 7px);
+}
+
+.ce-bar.ce-exp {
+  border-left: none;
+  border-radius: 0 4px 4px 0;
+}
+
+.ce-plan {
+  border: 1.5px dashed var(--ink2);
+  background: transparent;
+}
+
+.ce-wait {
+  position: absolute;
+  top: 50%;
+  height: 0;
+  border-top: 2px dotted var(--ink2);
+}
+
+.ce-dia {
+  position: absolute;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  margin: -6px 0 0 -6px;
+  transform: rotate(45deg);
+  border: 2px solid var(--ink2);
+  background: var(--surface);
+}
+
+.ce-dia.plan {
+  border-style: dashed;
+}
+
+/* A run that ended without starting: a small hollow cross. */
+.ce-none {
+  position: absolute;
+  top: 50%;
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
+  transform: rotate(45deg);
+  background: var(--ink2);
+  clip-path: polygon(
+    4px 0, 10px 0, 10px 4px, 14px 4px, 14px 10px, 10px 10px,
+    10px 14px, 4px 14px, 4px 10px, 0 10px, 0 4px, 4px 4px
+  );
+}
+
+.ce-none::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--surface);
+  clip-path: polygon(
+    5.5px 1.5px, 8.5px 1.5px, 8.5px 5.5px, 12.5px 5.5px, 12.5px 8.5px, 8.5px 8.5px,
+    8.5px 12.5px, 5.5px 12.5px, 5.5px 8.5px, 1.5px 8.5px, 1.5px 5.5px, 5.5px 5.5px
+  );
+}
+
+.ce-lab {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  box-sizing: border-box;
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: var(--surface);
+  padding: 0 3px;
+  z-index: 1;
+}
+
+.ce-lab.dim {
+  color: var(--ink2);
+}
+
+/* The job list. */
+.ce-list {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.ce-list th,
+.ce-list td {
+  text-align: left;
+  padding: 5px 10px 5px 8px;
+  border-top: 1px solid var(--grid);
+  vertical-align: baseline;
+}
+
+.ce-list thead th {
+  border-top: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink2);
+}
+
+.ce-list tbody th {
+  font-weight: 600;
+}
+
+.ce-days a {
+  color: inherit;
+  text-decoration: none;
+  padding: 0 3px;
+}
+
+.ce-days a:hover {
+  text-decoration: underline;
 }
