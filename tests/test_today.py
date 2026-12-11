@@ -1,9 +1,10 @@
 from dataclasses import replace
 
-from cats_eye import alerts, db, store, today
+from cats_eye import alerts, db, forecast, store, today
+from cats_eye.clock import FakeClock
 from cats_eye.model import Check, Run, RunState, State, Try
-from tests.builders import LA, World, at, job, local
-from tests.cli_helpers import morning_in_the_database, save_try, saved
+from tests.builders import LA, TUE, WED, World, at, job, local
+from tests.cli_helpers import morning_in_the_database, run_cli, save_try, saved
 from tests.test_forecast import USUAL, morning
 
 
@@ -18,6 +19,56 @@ def test_todays_rows(home):  # the morning from the forecast tests, saved to the
         today.Row("12:00 PM", "Download", "planned, ends about 12:01 PM"),
         today.Row("6:00 PM", "Download", "planned, ends about 6:01 PM"),
         today.Row("", "Load", "after Download"),
+    ]
+
+
+def test_shown_is_the_rows_with_their_runs_and_items(home):
+    conn = morning_in_the_database(home)
+    shown = today.shown(conn, local(9, 30), LA)
+    assert [entry.row for entry in shown.entries] == today.rows(conn, local(9, 30), LA)
+    assert not shown.plan_failed
+    (refresh,) = [entry for entry in shown.entries if entry.job_key == "refresh"]
+    assert refresh.run is not None and refresh.run.state is RunState.RUNNING
+    assert refresh.item is not None and refresh.item.run_id == refresh.run.id
+    assert (refresh.job, refresh.moment) == ("Refresh", local(8, 45))
+    (report,) = [entry for entry in shown.entries if entry.job_key == "report"]
+    assert report.run is None and report.item is not None
+    (build,) = [entry for entry in shown.entries if entry.job_key == "build"]
+    assert build.run is not None and build.item is None  # it had ended: no plan item
+    (load,) = [entry for entry in shown.entries if entry.job_key == "load"]
+    assert load.moment is None
+
+
+def test_today_says_when_the_plan_could_not_be_made(home, monkeypatch):
+    conn = morning_in_the_database(home)
+    monkeypatch.setattr(forecast, "_MAX_STEPS", 1)
+    shown = today.shown(conn, local(9, 30), LA)
+    assert shown.plan_failed
+    assert [(entry.job, entry.row.what, entry.item) for entry in shown.entries] == [
+        ("Build", "succeeded (42m)", None),
+        ("Download", "not yet (1m)", None),
+    ]
+    code, out = run_cli(home, "today", clk=FakeClock(local(9, 30)))
+    assert code == 0
+    assert out.splitlines()[:4] == [
+        "Tuesday, December 8. 1 running, 1 waiting.",
+        "The scheduler is not running.",
+        today.PLAN_FAILED,
+        "",
+    ]
+
+
+def test_an_earlier_day_is_its_runs_and_no_plan(home):
+    w = World(job("build", start=at("07:00")), job("late", start=at("23:30")), start=local(6))
+    w.to(local(7, 20))
+    w.finish("build")
+    w.to(local(23, 45))  # "late" is still running after midnight
+    conn = saved(home, w, {"build": 600, "late": 600})
+    shown = today.shown(conn, local(0, 15, day=WED), LA, TUE)
+    assert not shown.plan_failed
+    assert [(e.row, e.item, e.run is not None) for e in shown.entries] == [
+        (today.Row("7:00 AM to 7:20 AM", "Build", "succeeded (20m)"), None, True),
+        (today.Row("11:30 PM", "Late", "running"), None, True),
     ]
 
 

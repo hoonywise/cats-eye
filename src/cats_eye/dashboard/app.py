@@ -9,19 +9,21 @@ The rules hold for every answer, the files under /static/ and the errors include
   its text or a traceback."""
 
 import hmac
-from datetime import tzinfo
+from datetime import date, tzinfo
 from pathlib import Path
 
 from flask import Flask, Response, abort, render_template, request
 from flask.typing import ResponseReturnValue
 from werkzeug.exceptions import HTTPException
 
-from cats_eye import logs
+from cats_eye import db, logs, times
 from cats_eye.clock import Clock
-from cats_eye.dashboard import HOST
+from cats_eye.dashboard import HOST, day
 
 TOKEN_HEADER = "X-Cats-Eye-Token"
 FAILED = "Something went wrong. The dashboard log has details."
+NOT_A_DAY = "The day must be a date written as YYYY-MM-DD."
+NOT_YET = "That day has not come yet."
 _EVERY_ANSWER = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
@@ -95,5 +97,26 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
     @app.get("/")
     def home_page() -> str:
         return render_template("base.html")
+
+    @app.get("/api/day")
+    def day_document() -> ResponseReturnValue:
+        """The day document: today's, or with `?day=YYYY-MM-DD` that of a day before today."""
+        now = clock.now()
+        asked = request.args.get("day")
+        shown_day = None
+        if asked is not None:
+            try:
+                shown_day = date.fromisoformat(asked)
+            except ValueError:
+                return {"error": NOT_A_DAY}, 400
+            if shown_day.isoformat() != asked:  # another ISO form, such as 2026-W50-1
+                return {"error": NOT_A_DAY}, 400
+            if shown_day > times.local_day(now, tz):
+                return {"error": NOT_YET}, 400
+        conn = db.connect(home)
+        try:
+            return day.document(conn, now, tz, shown_day, boot=boot)
+        finally:
+            conn.close()
 
     return app

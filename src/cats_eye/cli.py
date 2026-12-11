@@ -294,7 +294,10 @@ def _today(args: argparse.Namespace) -> int:
         now, tz = args.clock.now(), _zone(args)
         for line in today.header(conn, now, tz):
             print(line)
-        rows = today.rows(conn, now, tz)
+        shown = today.shown(conn, now, tz)
+        if shown.plan_failed:
+            print(today.PLAN_FAILED)
+    rows = [entry.row for entry in shown.entries]
     if rows:
         print()
     width_time = max((len(row.time) for row in rows), default=0)

@@ -1,6 +1,6 @@
 """The clock tests control, moments as text, and how a moment is shown to a person."""
 
-from datetime import UTC, datetime, timedelta, tzinfo
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
@@ -60,7 +60,10 @@ def show_time(moment: datetime, tz: tzinfo) -> str:
     return f"{hour}:{local.minute:02d} {'AM' if local.hour < 12 else 'PM'}"
 
 
+def show_day(day: date) -> str:
+    """The day as `show` writes it: "Tue Dec 8"."""
+    return f"{_DAYS[day.weekday()]} {_MONTHS[day.month - 1]} {day.day}"
+
+
 def show(moment: datetime, tz: tzinfo) -> str:
-    local = moment.astimezone(tz)
-    day = f"{_DAYS[local.weekday()]} {_MONTHS[local.month - 1]} {local.day}"
-    return f"{day}, {show_time(moment, tz)}"
+    return f"{show_day(moment.astimezone(tz).date())}, {show_time(moment, tz)}"
