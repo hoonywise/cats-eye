@@ -261,7 +261,7 @@ class _Day:
                 continue
             if run.slot is not None:
                 found = change.slot == run.slot
-            else:
+            else:  # as `rules._after_ended` takes a skip, `used` there being `skip_kept` here
                 found = change.slot is None and change.expires_at > run.due_at
             if found:
                 self.skip_kept.add(change.id)
