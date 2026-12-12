@@ -8,6 +8,7 @@ from dataclasses import replace
 import pytest
 
 from cats_eye import rules
+from cats_eye.dashboard import forms
 from cats_eye.model import Request
 from tests.builders import LA, World, after, at, job, local
 
@@ -75,6 +76,38 @@ def test_a_job_that_cannot_be_saved_is_refused_in_the_jobs_files_words(key, entr
     before = w.state
     refused = w.request("save_job", key, job=entry, new=new)
     assert refused is not None and reason in refused and w.state.jobs == before.jobs
+
+
+STALE = "A was changed since this form was opened. Open it again to see the change"
+
+
+def test_a_save_from_a_form_opened_before_the_job_changed_is_refused():
+    """The form sends the entry it was filled from as `was`. A job changed since (a jobs file
+    loaded, another tab) is not put back as the form had it."""
+    w = World(job("a", start=at("08:00")), start=local(7))
+    opened = forms.entry_of(w.state.jobs["a"])  # as the form was filled
+    elsewhere = {**opened, "command": "python a2.py"}
+    assert w.request("save_job", "a", job=elsewhere, new=False) is None
+    before = w.state.jobs
+    later = {**opened, "start": {"at": ["09:00"]}}
+    assert w.request("save_job", "a", job=later, new=False, was=opened) == STALE
+    assert w.state.jobs == before and w.state.jobs["a"].command == "python a2.py"
+
+
+def test_a_save_from_a_form_of_the_job_as_it_is_is_accepted():
+    """On or off is not part of the entry: turning the job off meanwhile is no change to it."""
+    w = World(job("a", start=at("08:00")), start=local(7))
+    opened = forms.entry_of(w.state.jobs["a"])
+    assert w.request("off", "a") is None
+    later = {**opened, "start": {"at": ["09:00"]}}
+    assert w.request("save_job", "a", job=later, new=False, was=opened) is None
+    assert w.state.jobs["a"].start == at("09:00") and w.state.jobs["a"].on is False
+
+
+def test_was_is_not_looked_at_for_a_new_job():
+    w = World(job("a", start=at("08:00")), start=local(7))
+    assert w.request("save_job", "report", job=REPORT, new=True, was={"name": "Old"}) is None
+    assert w.state.jobs["report"].name == "Report"
 
 
 def test_a_job_needs_a_key():
@@ -278,6 +311,8 @@ def test_set_shared():
     [
         ("save_job", "report", {"new": True}, "the request has no job"),
         ("save_job", "report", {"job": REPORT, "new": "yes"}, "new must be true or false"),
+        ("save_job", "a", {"job": REPORT, "new": False, "was": []}, "was must be a job's entry"),
+        ("save_job", "a", {"job": REPORT, "new": False, "was": None}, "was must be a job's entry"),
         ("set_shared", None, {}, "the request has no shared things"),
         ("load_jobs", None, {"file": {"jobs": {}}, "replace": 1}, "replace must be true or false"),
     ],

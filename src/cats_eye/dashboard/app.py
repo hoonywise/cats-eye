@@ -59,7 +59,7 @@ NOT_A_REQUEST = 'The request must be an object with "kind", "job" and "args".'
 _PAGE_ARGS: dict[str, dict[str, type]] = {
     "run_now": {"with_followers": bool},
     "move": {"to": str, "from": str},
-    "save_job": {"job": dict, "new": bool},
+    "save_job": {"job": dict, "new": bool, "was": dict},
     "remove_job": {},
     "set_shared": {"things": dict},
 }

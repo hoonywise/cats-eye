@@ -3,9 +3,10 @@ removing a job from the page."""
 
 import os
 import re
+from contextlib import closing
 from dataclasses import replace
 
-from cats_eye import jobsfile, store
+from cats_eye import db, jobsfile, store
 from cats_eye.dashboard import forms, pane
 from tests.builders import LA, local
 from tests.cli_helpers import morning_in_the_database
@@ -22,8 +23,9 @@ NAMES = {
 }
 
 
-def save(entry, *, key="report", new=False):
-    return {"kind": "save_job", "job": key, "args": {"job": entry, "new": new}}
+def save(entry, *, key="report", new=False, **more):
+    """The body of a save_job; `more` adds arguments (`was`)."""
+    return {"kind": "save_job", "job": key, "args": {"job": entry, "new": new, **more}}
 
 
 # ---------------------------------------------------------------- from the brief
@@ -60,6 +62,35 @@ def test_saving_a_job_from_the_page(home, tmp_path):
         "outcome": "done",
         "lines": ["Report is saved."],
     }
+
+
+def test_a_form_opened_before_the_job_changed_cannot_save_over_the_change(home):
+    """The form sends the entry it was filled from as `was`; the rules refuse it once the job
+    has changed since, and accept it from a form filled after."""
+    morning_in_the_database(home)
+    client = client_for(home)
+    opened = client.get("/api/jobs/report/entry").get_json()["entry"]
+    elsewhere = {**opened, "command": "python report2.py"}  # another tab
+    assert post(client, "/api/requests", save(elsewhere)).get_json()["outcome"] == "done"
+    stale = save({**opened, "start": {"at": ["11:00"]}}, was=opened)
+    stale_said = "Report was changed since this form was opened. Open it again to see the change"
+    assert post(client, "/api/preview", stale).get_json()["refusal"] == stale_said
+    assert post(client, "/api/requests", stale).get_json() == {
+        "outcome": "refused",
+        "lines": [f"Not done: {stale_said}."],
+    }
+    with closing(db.connect(home)) as conn:
+        found = store.get_job(conn, "report")
+    assert found is not None and found.command == "python report2.py"
+    fresh = client.get("/api/jobs/report/entry").get_json()["entry"]
+    again = save({**fresh, "start": {"at": ["11:00"]}}, was=fresh)
+    assert post(client, "/api/requests", again).get_json() == {
+        "outcome": "done",
+        "lines": ["Report is saved."],
+    }
+    not_an_entry = post(client, "/api/preview", save(fresh, was=["report"]))
+    assert not_an_entry.status_code == 400
+    assert not_an_entry.get_json() == {"error": "was must be an object."}
 
 
 def test_a_folder_that_does_not_exist_is_a_warning_not_a_refusal(home, tmp_path):

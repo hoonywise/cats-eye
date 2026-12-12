@@ -10,7 +10,7 @@ import re
 from collections.abc import Collection, Mapping
 from typing import Any
 
-from cats_eye import durations, jobsfile
+from cats_eye import durations, rules
 from cats_eye.model import Check, Job
 
 FOLDER_MISSING = "The folder does not exist on this PC: {folder}"
@@ -43,11 +43,9 @@ _NOT_IN_A_KEY = re.compile(r"[^a-z0-9]+")
 
 
 def entry_of(job: Job) -> dict[str, Any]:
-    """The job's entry as a jobs file holds it, without "on": the form does not turn a job on
-    or off, so a saved entry leaves that as it is."""
-    entry = jobsfile.job_to_dict(job)
-    entry.pop("on", None)
-    return entry
+    """The job's entry as a jobs file holds it, without "on" (`rules.entry_of`): the form is
+    filled from it and sends it back as `was`, which the rules compare with the job as it is."""
+    return rules.entry_of(job)
 
 
 def key_from_name(name: str, taken: Collection[str]) -> str:

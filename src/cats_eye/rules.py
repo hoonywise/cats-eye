@@ -971,7 +971,11 @@ def _save_job(
     declares every shared thing they name: the file's mistakes are the refusal. The job then
     comes in as it would from that file (`_take_jobs`), changed on the page. The page lets the
     person type a new job's key, so a missing one is said plainly; one with other characters is
-    the file's mistake."""
+    the file's mistake.
+
+    The page's form also sends `was`, the entry it was filled from (as `entry_of` gives it): a
+    change to the job since then (a jobs file loaded, another tab) refuses it, so the form does
+    not put back what it had. The command line never sends it, and a new job has none."""
     key = req.job_key or ""
     if not key:
         return state, "the job needs a key"
@@ -981,10 +985,18 @@ def _save_job(
     new = req.args.get("new")
     if not isinstance(new, bool):
         return state, "new must be true or false"
+    was = req.args.get("was")
+    if "was" in req.args and not isinstance(was, Mapping):
+        return state, "was must be a job's entry"
     if new and key in state.jobs:
         return state, f'there is already a job with the key "{key}"'
     if not new and key not in state.jobs:
         return state, _no_such_job(req)
+    if not new and was is not None and entry_of(state.jobs[key]) != dict(was):
+        return state, (
+            f"{state.jobs[key].name} was changed since this form was opened. Open it again to "
+            "see the change"
+        )
     entries: dict[str, Mapping[str, Any]] = {
         k: jobsfile.job_to_dict(j) for k, j in state.jobs.items()
     }
@@ -997,6 +1009,15 @@ def _save_job(
     jobs[key] = replace(loaded.jobs[key], changed_on_page=True)
     state = _take_jobs(state, jobs, {key} if "on" in entry else set(), now)
     return replace(state, removed_on_page=state.removed_on_page - {key}), None
+
+
+def entry_of(job: Job) -> dict[str, Any]:
+    """The job's entry as a jobs file holds it, without "on": the page's form does not turn a job
+    on or off, so a saved entry leaves that as it is, and turning the job on or off is no change
+    to its entry."""
+    entry = jobsfile.job_to_dict(job)
+    entry.pop("on", None)
+    return entry
 
 
 def _declared(entries: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, str]]:
