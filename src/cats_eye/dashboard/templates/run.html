@@ -2,10 +2,10 @@
 {% block title %}{{ job_name }} run - cats-eye{% endblock %}
 {% block main %}
 <p><a class="ce-btn" href="/#job={{ job_key|urlencode }}">Back to {{ job_name }}</a></p>
-<section class="ce-run">
+<section class="ce-runpage">
 <h1>{{ job_name }}</h1>
-<p class="ce-runstate"><span aria-hidden="true">{{ symbol }}</span> {{ words }}</p>
-<dl class="ce-runtimes">
+<p class="ce-runpage-state"><span aria-hidden="true">{{ symbol }}</span> {{ words }}</p>
+<dl class="ce-runpage-times">
 <dt>Due</dt><dd>{{ due }}</dd>
 <dt>Started</dt><dd>{{ started or "not started" }}</dd>
 <dt>Ended</dt><dd>{{ ended or "not ended" }}</dd>

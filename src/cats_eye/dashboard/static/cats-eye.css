@@ -773,22 +773,22 @@ main {
 }
 
 /* The run output page. */
-.ce-run {
+.ce-runpage {
   max-width: 960px;
 }
 
-.ce-runtimes {
+.ce-runpage-times {
   display: grid;
   grid-template-columns: max-content 1fr;
   gap: 2px 14px;
   margin: 0 0 16px;
 }
 
-.ce-runtimes dt {
+.ce-runpage-times dt {
   color: var(--ink2);
 }
 
-.ce-runtimes dd {
+.ce-runpage-times dd {
   margin: 0;
 }
 

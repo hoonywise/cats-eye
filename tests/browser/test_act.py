@@ -314,8 +314,8 @@ def test_a_job_that_is_not_there_has_a_pane_that_says_so(served, page, page_erro
     expect(page.locator("#pane-error")).to_have_text("There is no such job.")
     expect(page.locator("#pane-cols")).to_be_hidden()
     expect(page.locator("#pane-head-act")).to_be_hidden()
-    # the browser logs the 404 itself, and only that
-    assert len(page_errors) == 1 and "404" in page_errors[0]
+    # the browser logs the 404 itself (once for each ask), and only that
+    assert page_errors and all("404" in error for error in page_errors)
     page_errors.clear()
 
 
@@ -331,6 +331,20 @@ def test_a_running_row_is_kept_through_updates(served, page):
     asks(page, 3)
     expect(row).to_have_attribute("data-marker", "kept")
     assert running.evaluate(LENGTH) > length
+
+
+def test_the_run_page_is_not_painted_like_a_bar(served, page):
+    url, _, _ = served
+    open_pane(page, url, "build")
+    bar = page.locator(".ce-row[data-job=build] .ce-bar").first
+    bar_colour = bar.evaluate("el => getComputedStyle(el).backgroundColor")
+    page.locator(".ce-runrow a").first.click()
+    section = page.locator("section.ce-runpage")
+    expect(section).to_be_visible()
+    painted = section.evaluate("el => getComputedStyle(el).backgroundColor")
+    plain = page.locator("body").evaluate("el => getComputedStyle(el).backgroundColor")
+    assert painted != bar_colour
+    assert painted in (plain, "rgba(0, 0, 0, 0)")
 
 
 def test_the_usual_length_is_a_label_and_its_value(served, page):
