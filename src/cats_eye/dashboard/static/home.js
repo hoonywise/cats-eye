@@ -9,7 +9,7 @@
 // brought it, and once a second moves the now line and every mark that says "now" to it. When
 // the answers come from a later start of the dashboard (a new `boot`), which may be a new
 // version, the page reloads itself.
-import { get, NOT_ANSWERING } from "./api.js";
+import { get } from "./api.js";
 import { reloadWhenFree, SENT } from "./dialog.js";
 import { askPane, choose, chosenJob, sync } from "./pane.js";
 import { make, part as drawPart } from "./dom.js";
@@ -88,7 +88,7 @@ function drawUnanswered(error) {
   drawEye(null, error.message);
   byId("summary").textContent = "";
   const notices = byId("notices");
-  drawNotices([error.message === NOT_ANSWERING ? notices.dataset.notAnswering : error.message]);
+  drawNotices([error.answered ? error.message : notices.dataset.notAnswering]);
   delete drawnParts.header;
   delete drawnParts.notices;
 }
