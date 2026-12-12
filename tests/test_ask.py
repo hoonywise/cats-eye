@@ -1,5 +1,6 @@
 import logging
 import os
+from dataclasses import replace
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -7,8 +8,8 @@ import pytest
 
 from cats_eye import ask, logs, paths, rules, said, store
 from cats_eye.clock import FakeClock
-from cats_eye.model import Request
-from tests.builders import LA, World, after, at, job, local
+from cats_eye.model import Change, Request
+from tests.builders import LA, WED, World, after, at, every, job, local
 from tests.cli_helpers import morning_in_the_database
 
 
@@ -159,6 +160,39 @@ def test_the_sentences():
         "Warning: Extra starts after it and will not start by itself until it is on again.",
     ]
     assert said.off_warnings(after_off.jobs, "build") == []
+
+
+def test_a_move_finds_its_own_change_when_a_tick_changed_another_move_too():
+    # Between the two readings a live scheduler moved the 6:00 PM run again, editing move 5 in
+    # place, and in the same tick used move 6 to make the 12:00 PM run. Both differ, and move 6
+    # has the higher id.
+    w = World(job("download", start=every("6h")), start=local(7))
+    ends = local(0, day=WED)
+    before = replace(
+        w.state,
+        changes=(
+            Change(5, "download", "move", local(18), local(19), ends),
+            Change(6, "download", "move", local(12), local(12, 30), ends),
+        ),
+    )
+    after_both = replace(
+        before,
+        changes=(
+            Change(5, "download", "move", local(18), local(20), ends),
+            Change(6, "download", "move", local(12), local(12, 30), ends, used=True),
+        ),
+    )
+    sentence = "Today's 6:00 PM run of Download moves to 8:00 PM."
+    from_and_to = Request("move", "download", {"from": "18:00", "to": "20:00"})
+    assert said.done(from_and_to, "Download", before, after_both, LA) == [sentence]
+    only_to = Request("move", "download", {"to": "20:00"})
+    assert said.done(only_to, "Download", before, after_both, LA) == [sentence]
+    # Move 5 is not of the 12:00 PM run and move 6 does not move to 8:00 PM: with no move that
+    # matches, the newest that differs.
+    neither = Request("move", "download", {"from": "12:00", "to": "20:00"})
+    assert said.done(neither, "Download", before, after_both, LA) == [
+        "Today's 12:00 PM run of Download moves to 12:30 PM."
+    ]
 
 
 def test_a_request_with_no_sentence_is_an_error():

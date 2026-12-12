@@ -3,7 +3,7 @@
 The command line and the dashboard both say these, so they are made here and nowhere else."""
 
 from collections.abc import Mapping
-from datetime import tzinfo
+from datetime import datetime, tzinfo
 
 from cats_eye import ask, rules
 from cats_eye.clock import show, show_time
@@ -14,12 +14,37 @@ def _changes(state: State, job_key: str, kind: str) -> dict[int, Change]:
     return {c.id: c for c in state.changes if c.job_key == job_key and c.kind == kind}
 
 
+def _differ(before: State, after: State, job_key: str, kind: str) -> list[Change]:
+    """The changes of this kind for the job that are in `after` and not the same in `before`."""
+    was = _changes(before, job_key, kind)
+    return [c for c in _changes(after, job_key, kind).values() if was.get(c.id) != c]
+
+
 def made_change(before: State, after: State, job_key: str, kind: str) -> Change | None:
     """The change a request made: the newest change of this kind for the job that is in `after`
     and is not the same in `before`."""
-    was = _changes(before, job_key, kind)
-    made = [c for c in _changes(after, job_key, kind).values() if was.get(c.id) != c]
-    return max(made, key=lambda c: c.id) if made else None
+    return max(_differ(before, after, job_key, kind), key=lambda c: c.id, default=None)
+
+
+def _move_made(
+    before: State, after: State, job_key: str, to: str, from_: str | None, tz: tzinfo
+) -> Change | None:
+    """The change a move made. Between `before` and `after` a live scheduler's tick can also
+    change another move of the job (it uses one), and a move of a run already moved keeps its
+    change's id. So first the move that differs whose new time, in local time, is `to`, and whose
+    slot is `from_` when one was given; else the newest that differs (`made_change`)."""
+
+    def local(moment: datetime) -> str:
+        return moment.astimezone(tz).strftime("%H:%M")
+
+    for change in _differ(before, after, job_key, "move"):
+        if (
+            change.new_due_at is not None
+            and local(change.new_due_at) == to
+            and (from_ is None or (change.slot is not None and local(change.slot) == from_))
+        ):
+            return change
+    return made_change(before, after, job_key, "move")
 
 
 def skipped(name: str, job_key: str, before: State, after: State, tz: tzinfo) -> str:
@@ -34,10 +59,20 @@ def skipped(name: str, job_key: str, before: State, after: State, tz: tzinfo) ->
     return f"The next run of {name} will be skipped ({show(due, tz)})."
 
 
-def moved(name: str, job_key: str, to: str, before: State, after: State, tz: tzinfo) -> str:
+def moved(
+    name: str,
+    job_key: str,
+    to: str,
+    before: State,
+    after: State,
+    tz: tzinfo,
+    *,
+    from_: str | None = None,
+) -> str:
     """Today's run moves. It is named by its slot's time and moves to the new change's time; `to`
-    (what the person typed) is used only when no change can be found."""
-    change = made_change(before, after, job_key, "move")
+    (what the person typed) is used only when no change can be found. `to` and `from_` (the
+    request's "from") pick the change (`_move_made`)."""
+    change = _move_made(before, after, job_key, to, from_, tz)
     due = change.new_due_at if change else None
     when = to if due is None else show_time(due, tz)
     if change is None or change.slot is None:
@@ -76,7 +111,8 @@ def done(request: Request, name: str, before: State, after: State, tz: tzinfo) -
             return [skipped(name, key, before, after, tz)]
         case "move":
             to = str(request.args.get("to", ""))
-            return [moved(name, key, to, before, after, tz)]
+            from_ = request.args.get("from")
+            return [moved(name, key, to, before, after, tz, from_=from_)]
         case "on":
             return [f"{name} is on."]
         case "off":
