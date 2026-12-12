@@ -155,7 +155,7 @@ def test_an_add_of_a_key_there_already_is_said_to_rename_it(home):
     )
 
 
-def test_an_add_of_a_key_there_already_with_no_name_is_said_to_take_its_name(home):
+def test_an_add_of_a_key_there_already_with_no_name_is_said_to_lose_its_name(home):
     stored = {"bi-token": None, "db-a": "Database A"}
     assert shared_lines(home, stored, {"bi-token": None, "db-a": None}) == (
         "The shared things will be saved.",

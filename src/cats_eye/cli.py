@@ -256,7 +256,7 @@ def _jobs_load(args: argparse.Namespace) -> int:
     request = Request("load_jobs", None, {"file": tomllib.loads(text), "replace": args.replace})
     with _database(args) as conn:
         # Only the rules know whether the file would undo a change made on the page; ask them now,
-        # so a file they refuse is not "saved" for the scheduler to refuse where nobody sees it.
+        # so a file they refuse is refused in their words even when the scheduler does not answer.
         now = args.clock.now()
         _state, reason = rules.request(
             store.load_state(conn, now),
