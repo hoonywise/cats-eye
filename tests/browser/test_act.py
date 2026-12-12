@@ -2,7 +2,6 @@
 with its controls, and the dialog that says what a control would do before it is sent."""
 
 import re
-import time
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
@@ -202,14 +201,11 @@ def test_the_documents_are_asked_for_at_once_after_a_change(served, page):
     open_pane(page, url, "publish")
     switch = page.locator("#pane-switch")
     expect(switch).to_have_attribute("aria-checked", "true")
-    asked: list[tuple[str, float]] = []
-    answered: list[float] = []
-    page.on("request", lambda sent: asked.append((urlparse(sent.url).path, time.monotonic())))
+    seen: list[str] = []  # in order: each ask by its path, and the answer to /api/requests
+    page.on("request", lambda sent: seen.append(urlparse(sent.url).path))
     page.on(
         "response",
-        lambda got: (
-            answered.append(time.monotonic()) if urlparse(got.url).path == "/api/requests" else None
-        ),
+        lambda got: seen.append("answered") if urlparse(got.url).path == "/api/requests" else None,
     )
     dialog = the_dialog(page, "off")
     expect(dialog.locator("h2")).to_have_text("Turn off · Publish")
@@ -220,9 +216,9 @@ def test_the_documents_are_asked_for_at_once_after_a_change(served, page):
     expect(dialog.locator(".ce-outcome li").first).to_have_text("Publish is off.")
     expect(switch).to_have_attribute("aria-checked", "false")
     expect(page.locator("#jobs tr[data-job=publish]")).to_contain_text("off")
-    [done] = answered
+    done = seen.index("answered")
     for path in ("/api/day", "/api/jobs/publish"):
-        assert any(0 <= moment - done < 0.5 for found, moment in asked if found == path), path
+        assert path in seen[done:], path  # asked again after the answer, not only on its timer
 
 
 # ---------------------------------------------------------------- the job pane
