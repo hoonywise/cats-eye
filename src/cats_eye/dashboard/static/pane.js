@@ -15,7 +15,7 @@ let drawn = {}; // each part of that document as text, as it was drawn
 let focusHeading = false; // the pane was chosen by a click or a key
 let focusWhenNamed = false; // the heading takes the focus once it says the name
 let typedTime = false; // the person has typed in the time field since the pane opened
-let pickedRun = null; // the "from" of the run the person picked in "which run", kept even when it is no longer offered
+let pickedRun = null; // the "from" of the run the person picked in "which run", while it is still offered
 
 function byId(id) {
   return document.getElementById(id);
@@ -156,6 +156,8 @@ function drawMoves(moves) {
     }),
   );
   if (moves.some((move) => move.from === was)) which.value = was;
+  // A run that is no longer offered is forgotten: Move takes the run shown, and says which.
+  if (!moves.some((move) => move.from === pickedRun)) pickedRun = null;
   which.hidden = moves.length < 2;
   startTime();
 }
@@ -210,7 +212,7 @@ function requestOf(button) {
   }
   if (control === "move") {
     const args = { to: byId("pane-move-to").value };
-    // The run the person picked, even when it has started since; else the run shown.
+    // The run the person picked while it is offered; else the run shown.
     args.from = pickedRun ?? byId("pane-move-from").value;
     return { kind: "move", args };
   }

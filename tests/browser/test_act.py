@@ -465,7 +465,7 @@ def test_move_takes_the_run_chosen_and_a_time_in_5_minute_steps(served, page):
     expect(page.locator("#pane-today li")).to_have_text(["Its 6:00 PM run is moved to 7:00 PM."])
 
 
-def test_move_keeps_the_run_the_person_chose(served, page):
+def test_move_takes_the_run_shown_once_the_one_picked_has_started(served, page, let_go):
     url, _, _ = served
     offered: dict[str, str | None] = {"only": None}
 
@@ -482,12 +482,37 @@ def test_move_keeps_the_run_the_person_chose(served, page):
     offered["only"] = "18:00"
     expect(which.locator("option")).to_have_text(["6:00 PM"], timeout=10000)
     with page.expect_request("**/api/preview") as sent:
-        the_dialog(page, "move")
+        dialog = the_dialog(page, "move")
     assert sent.value.post_data_json == {
         "kind": "move",
         "job": "download",
-        "args": {"to": "13:00", "from": "12:00"},
+        "args": {"to": "13:00", "from": "18:00"},
     }
+    assert dialog.locator("li").all_inner_texts() == [
+        "Today's 6:00 PM run of Download moves to 1:00 PM."
+    ]
+
+
+def test_move_takes_the_run_shown_when_the_picked_run_leaves_a_longer_list(served, page, let_go):
+    url, _, _ = served
+    offered: dict[str, list[str] | None] = {"only": None}
+    labels = {"11:00": "11:00 AM", "12:00": "12:00 PM", "18:00": "6:00 PM", "20:00": "8:00 PM"}
+
+    def change(doc: dict[str, Any]) -> None:
+        runs = offered["only"] or list(labels)
+        doc["moves"] = [{"from": run, "label": labels[run]} for run in runs]
+
+    rewritten(page, "**/api/jobs/download", change)
+    open_pane(page, url, "download")
+    which, to = page.locator("#pane-move-from"), page.locator("#pane-move-to")
+    expect(which.locator("option")).to_have_count(4)
+    which.select_option("12:00")
+    to.fill("21:00")
+    offered["only"] = ["18:00", "20:00"]
+    expect(which.locator("option")).to_have_text(["6:00 PM", "8:00 PM"], timeout=10000)
+    with page.expect_request("**/api/preview") as sent:
+        page.click("button[data-control=move]")
+    assert sent.value.post_data_json["args"] == {"to": "21:00", "from": "18:00"}
 
 
 def test_move_with_one_run_or_none_left_offers_no_choice(served, page):
