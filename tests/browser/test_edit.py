@@ -450,6 +450,22 @@ def test_mail_saved_and_tested_from_the_settings_page(
     assert served.smtp.sent is not None
 
 
+def test_a_test_email_that_was_not_sent_is_shown_as_a_failure(settings_served, page):
+    page.route(
+        "**/api/settings/mail/test",
+        lambda route: route.fulfill(
+            json={"ok": False, "lines": ["Not sent: the mail server did not answer."]}
+        ),
+    )
+    page.goto(f"{settings_served.url}/settings")
+    expect(page.locator("#m-password-state")).to_have_text("stored")
+    page.get_by_role("button", name="Send a test").click()
+    failure = page.get_by_role("alert").filter(has_text="Not sent")
+    expect(failure).to_have_text("Not sent: the mail server did not answer.")
+    expect(failure).to_have_class(re.compile(r"\bce-form-error\b"))
+    expect(page.locator("#mail-said")).to_be_hidden()
+
+
 def test_shared_things_on_the_settings_page(settings_served, page):
     served = settings_served
     page.goto(f"{served.url}/settings")

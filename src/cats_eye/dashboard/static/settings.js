@@ -101,7 +101,8 @@ async function testMail() {
     byId("mail-waiting").hidden = false;
     try {
       const answer = await post("/api/settings/mail/test", {}, { within: LONG_WAIT_MS });
-      sayLines("mail-said", answer.lines);
+      if (answer.ok === false) sayError("mail-error", answer.lines.join(" "));
+      else sayLines("mail-said", answer.lines);
     } finally {
       byId("mail-waiting").hidden = true;
     }
