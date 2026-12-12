@@ -60,6 +60,16 @@ def open_pane(page: "Page", url: str, key: str) -> None:
     expect(page.locator("#pane-name")).to_have_text(key.capitalize())
 
 
+def tab_to_job(page: "Page", key: str) -> None:
+    """Tabs through the page until the job's name has the focus; fails when it never does."""
+    on = "() => document.activeElement.closest('.ce-row[data-job]')?.dataset.job ?? null"
+    for _ in range(40):
+        page.keyboard.press("Tab")
+        if page.evaluate(on) == key:
+            return
+    pytest.fail(f"the focus never reached the job {key} in 40 presses of Tab")
+
+
 def the_dialog(page: "Page", control: str) -> "Locator":
     """Presses the control and gives the dialog once the lines of what it would do are shown."""
     page.click(f"button[data-control={control}]")
@@ -250,11 +260,7 @@ def test_the_pane_opens_from_the_keyboard(served, page):
     url, _, _ = served
     page.goto(url)
     expect(page.locator(".ce-row[data-job=publish]")).to_have_count(1)
-    on = "() => document.activeElement.closest('.ce-row[data-job]')?.dataset.job ?? null"
-    for _ in range(40):  # Tab through the page until Publish's name has the focus
-        page.keyboard.press("Tab")
-        if page.evaluate(on) == "publish":
-            break
+    tab_to_job(page, "publish")
     focused = page.locator(":focus")
     expect(focused).to_have_role("button")
     expect(focused).to_have_accessible_name("Publish")
@@ -280,11 +286,7 @@ def test_a_row_drawn_again_keeps_the_focus_on_its_job_name(served, page, let_go)
     rewritten(page, "**/api/day*", change)
     page.goto(url)
     expect(page.locator(".ce-row[data-job=refresh]")).to_have_count(1)
-    on = "() => document.activeElement.closest('.ce-row[data-job]')?.dataset.job ?? null"
-    for _ in range(40):  # Tab through the page until Refresh's name has the focus
-        page.keyboard.press("Tab")
-        if page.evaluate(on) == "refresh":
-            break
+    tab_to_job(page, "refresh")
     name = page.locator(".ce-row[data-job=refresh] .ce-job")
     expect(name).to_be_focused()
     page.locator(".ce-row[data-job=refresh]").evaluate("row => { row.kept = true; }")
@@ -299,11 +301,7 @@ def test_the_focus_follows_the_dialog_and_the_pane(served, page):
     url, _, _ = served
     page.goto(url)
     expect(page.locator(".ce-row[data-job=publish]")).to_have_count(1)
-    on = "() => document.activeElement.closest('.ce-row[data-job]')?.dataset.job ?? null"
-    for _ in range(40):  # Tab through the page until Publish's name has the focus
-        page.keyboard.press("Tab")
-        if page.evaluate(on) == "publish":
-            break
+    tab_to_job(page, "publish")
     page.keyboard.press("Enter")
     expect(page.locator("#pane-name")).to_have_text("Publish")
     expect(page.locator("#pane-name")).to_be_focused()
