@@ -12,7 +12,8 @@ const CHOSEN = /^#job=(.+)$/;
 let paneKey = null; // the job the pane is for
 let shown = null; // the last document drawn for it
 let drawn = {}; // each part of that document as text, as it was drawn
-let focusHeading = false; // the pane was chosen by a click or a key: its heading takes the focus
+let focusHeading = false; // the pane was chosen by a click or a key
+let focusWhenNamed = false; // the heading takes the focus once it says the name
 let typedTime = false; // the person has typed in the time field since the pane opened
 
 function byId(id) {
@@ -60,7 +61,7 @@ export function sync() {
   byId("pane-cols").hidden = true;
   byId("pane-followers").checked = false;
   byId("pane-move-to").value = "";
-  if (focusIt) byId("pane-name").focus();
+  focusWhenNamed = focusIt;
 }
 
 // Asks for the chosen job's document and draws it. A failure leaves the pane as it was, but for
@@ -98,6 +99,8 @@ function drawPane(doc) {
   byId("pane-cols").hidden = false;
   part("name", doc.name, (name) => {
     byId("pane-name").textContent = name;
+    if (focusWhenNamed) byId("pane-name").focus();
+    focusWhenNamed = false;
   });
   part("state", doc.state, (state) => {
     byId("pane-state").textContent = state;

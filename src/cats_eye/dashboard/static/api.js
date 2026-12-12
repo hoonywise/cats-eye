@@ -2,8 +2,8 @@
 // something. A failure rejects with an Error whose message is a sentence to show: the answer's
 // own `error`, or NOT_ANSWERING. Its `status` is the answer's HTTP status, or 0 when no answer
 // came. Its `answered` is true only when the dashboard's JSON carried that `error`: false for no
-// answer, a timeout, or an answer that is not the dashboard's JSON. A request whose answer has not fully come within ANSWER_WITHIN_MS is given up, as not
-// answering.
+// answer, a timeout, or an answer that is not the dashboard's JSON. A request whose answer has
+// not fully come within ANSWER_WITHIN_MS is given up, as not answering.
 
 export const NOT_ANSWERING = "The dashboard is not answering.";
 const ANSWER_WITHIN_MS = 10_000;
