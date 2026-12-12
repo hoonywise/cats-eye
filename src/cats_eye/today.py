@@ -167,20 +167,8 @@ def _shown(
     found = [_run_entry(run, name(run.job_key), tz) for run in due if run.state not in ACTIVE]
     if state is None:
         state = store.load_state(conn, now)
-    started = {
-        run.id: tries[-1].started_at
-        for run in state.runs
-        if run.state is RunState.RUNNING and (tries := store.tries(conn, run.id))
-    }
     try:
-        plan = forecast.plan(
-            state,
-            now,
-            day_end - timedelta(seconds=1),
-            tz,
-            usual_lengths(conn, state.jobs),
-            running_since=started,
-        )
+        plan = plan_of(conn, state, now, tz)
     except (forecast.PlanTooLong, rules.DidNotSettle):
         return Shown(_in_order(found, now), plan_failed=True)
     runs = {run.id: run for run in state.runs}
@@ -190,6 +178,28 @@ def _shown(
         run = None if item.run_id is None else runs.get(item.run_id)
         found.append(Entry(item.job_key, job, moment, row, run, item))
     return Shown(_in_order(found, now), plan_failed=False)
+
+
+def plan_of(
+    conn: sqlite3.Connection, state: State, now: datetime, tz: tzinfo
+) -> list[forecast.PlanItem]:
+    """The plan from `now` to the end of its local day, made from `state` as `shown` makes it:
+    each job's usual length from the database, and each running run timed from the start of its
+    current try. Raises what `forecast.plan` raises."""
+    day_end = times.day_bounds(times.local_day(now, tz), tz)[1]
+    started = {
+        run.id: tries[-1].started_at
+        for run in state.runs
+        if run.state is RunState.RUNNING and (tries := store.tries(conn, run.id))
+    }
+    return forecast.plan(
+        state,
+        now,
+        day_end - timedelta(seconds=1),
+        tz,
+        usual_lengths(conn, state.jobs),
+        running_since=started,
+    )
 
 
 def rows(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> list[Row]:
