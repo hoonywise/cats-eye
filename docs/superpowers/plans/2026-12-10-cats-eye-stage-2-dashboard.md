@@ -94,6 +94,44 @@ Found by the review of pull request A and left for later:
 - One document reads the state, the usual lengths and each run's tries more than once.
 - `cli.py` builds the "keep-alive or not" sentences twice, once for the scheduler and once for the dashboard.
 
+## As built: pull request B
+
+This part was written when pull request B was merged (pull request #7). Where it differs from Tasks 11 to 14 below, it is what the code does.
+
+What a request would do (`whatif.py`), after Task 11 and the review's fixes
+- `whatif.preview(conn, request, now, tz, *, live) -> Preview(refusal, lines, after)`, all read in one `store.one_reading`. `whatif.NOTHING` ("Nothing would change.") is decided in one place: the rules accept and `after == before`.
+- The lines: the request's own sentence (`said.will`) first, and for `off` its warnings; then what differs between `today.plan_of` made from the state before and from the state after, the request's own job first, then by time and name; then the jobs still planned after a run that goes now. When either plan cannot be made, the own lines and `today.PLAN_FAILED` are all that is said.
+- Plan items are matched by run id first; the rest by job and slot, and inside a group with no slot, the same start first, then in order. A waiting run that has ended in the state after is said from the state: `<name>'s run will be <words>.` For a move, the moved run gets a line when, in the plan after, it does not start at the time its sentence names (skipped because the earlier run is still busy, or it waits its turn).
+- `today.plan_of(conn, state, now, tz)`: the plan to the end of the local day, made as `today.shown` makes it.
+
+Rules and sentences (`rules.py`, `said.py`, `today.py`)
+- `rules.WAITING`, `rules.FAILED`, `rules.followers_follow(run)` (returns `run.with_followers`), `rules.move_refusal(state, job_key, now, tz)`, `rules.runs_to_come_today`, `rules.changes_to_come`, `rules.due_after_moves`.
+- `said.made_change(before, after, job_key, kind)` finds the change a request made (for a move, matched by `to` and `from` first); `said.followers(jobs, key)`. The move sentence names the run: `Today's 12:00 PM run of Download moves to 7:00 PM.` The command line's `move` prints it too.
+- `today.exit_note(run, tries)`: `an earlier try failed: exit code N` under a run in any state other than failed; `today.try_exit_words`, `today.run_words`.
+- `logs.scoped(home, part)`: a log file is open only inside the block. `ask._answer_here` opens `scheduler.log` only while it holds the lock (Windows would otherwise keep the file open in the dashboard's process).
+
+The job pane and the controls (`dashboard/pane.py`, `dashboard/app.py`), after Task 12
+- `pane.document(conn, key, now, tz, *, live) -> dict | None`: `key`, `name`, `on`, `state`, `today`, `moves`, `controls`, `rules`, `usual`, `runs` (the last `pane.RECENT_RUNS`, 10). A removed job has a pane: its Stop works, its other controls are shown switched off with the rules' `there is no job called` reason. None (the route's 404) only for a key that was never a job.
+- `app.PAGE_KINDS = {run_now, skip, move, stop, on, off}`; `_PAGE_ARGS` gives each kind's allowed `args` and their types. A body is checked for its shape only (`NOT_A_REQUEST`); what the values mean is for the rules.
+- `POST /api/preview` answers `{"refusal", "lines"}`. `POST /api/requests` sends as the command line does (`ask.send`, waiting up to `PAGE_WAIT_S`, 5 s) and answers `{"outcome", "lines"}`: `said.done`'s lines when done, else `said.not_done`'s sentence.
+- Late starts in the pane read `no alert: late starts are not emailed` when the job does not email them.
+
+The run page (`GET /runs/<id>`, `templates/run.html`), after Task 14
+- Its own classes (`ce-runpage`, `ce-runpage-state`, `ce-runpage-times`). Each try shows its own exit code, `succeeded (exit code 0)` included; a try with no result is `running` when it is the running run's last try, else `interrupted`. A running try with no output yet says `Nothing printed yet.` (`OUTPUT_NOT_YET`).
+- Output is read only inside `home/output` (every `..` and link resolved), the last `OUTPUT_SHOWN_BYTES` (200 KB) with `OUTPUT_CUT` said; bytes that are not UTF-8 are replaced. A file that cannot be read says `The output of this try could not be read.` and is logged by class name.
+
+The page (`static/*.js`, `templates/base.html`), after Task 13 and the review's fixes
+- `api.js` errors carry `status` (0 when no answer came) and `answered` (true only when the dashboard's JSON carried the `error`). `NOT_ANSWERING`; the long line shown while asking again is `The dashboard is not answering. It may be restarting. This page will catch up by itself.`
+- `dialog.js`: `ask(title, body)` previews, sends on "Do it", and resolves true when the answer says done (false when closed before "Do it"); `SENT` is dispatched on `document` once a request has gone; `reloadWhenFree()`. The dialog's markup and its fixed sentences are in `base.html`. A 403 after the dashboard restarted (the day document's `boot` differs from `<meta name="cats-eye-boot">`) says `Not done: the dashboard has restarted. This page will reload.` and reloads on close.
+- `pane.js`: `chosenJob()`, `choose(key)`, `sync()`, `askPane()`. `dom.js`: `make(tag, className, text)`, `part(...)`. `home.js`: `refresh()`.
+- Job names are buttons, so the keyboard reaches them; a row drawn again keeps the focus on its job's name. A run picked for Move that is no longer offered is forgotten. The day is drawn before the pane, and an error in the pane's ask does not stop the day's redraw.
+
+Found by the review of pull request B (#7) and left for later (minor):
+- A "Do it" whose answer takes longer than `PAGE_WAIT_S` but less than the scheduler's 10 s give-up says "not answering" though the request may be carried out; a second press is refused harmlessly.
+- `today.last_words` (the jobs list's "last") picks the latest ended run by due time, not by when it ended.
+- Tests: the 0.5 s window in the refresh test; the log rotation test proves nothing on macOS; the Tab loop is copied in two browser tests.
+- Reads: `plan_of` reads the state twice per preview; the pane makes one tries query per recent run; `timeline.js` keeps each row's data twice.
+
 ## Global Constraints
 
 - Nothing from any organization in the repository: test data, screenshots and examples use made-up jobs. Use the names the tests already use (Build, Refresh, Publish, Download, Load, Report, shared thing `bi-token`).
