@@ -638,6 +638,22 @@ def test_the_day_is_drawn_when_the_pane_cannot_be_drawn(served, page, let_go):
     )
 
 
+def test_the_earlier_days_choice_is_set_again_once_it_is_left(served, page, let_go):
+    url, _, _ = served
+    changed: dict[str, str | None] = {"title": None}
+    rewritten(page, "**/api/day*", set_when_given(changed, "title"))
+    page.goto(url)
+    earlier = page.locator("#earlier")
+    expect(earlier).to_have_value("")
+    earlier.focus()
+    earlier.evaluate("select => { select.value = select.options[1].value; }")  # no change event
+    changed["title"] = "Another title"  # the day's part is drawn, but the choice is being made
+    expect(page.locator("#day-title")).to_have_text("Another title", timeout=8000)
+    expect(earlier).not_to_have_value("")
+    page.locator("#pane-name").evaluate("() => document.activeElement.blur()")  # the choice is left
+    expect(earlier).to_have_value("", timeout=8000)
+
+
 def test_the_now_line_moves_between_asks(served, page, let_go):
     url, clock, _ = served
     page.goto(url)

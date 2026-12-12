@@ -118,9 +118,8 @@ function drawDays(doc) {
     earlier.dataset.days = days;
   }
   earlier.hidden = doc.earlier.length === 0;
-  if (document.activeElement !== earlier) {
-    earlier.value = doc.earlier.some((day) => day.day === doc.day) ? doc.day : "";
-  }
+  const free = document.activeElement !== earlier;
+  if (free) earlier.value = doc.earlier.some((day) => day.day === doc.day) ? doc.day : "";
 
   const field = byId("pick-day");
   field.min = doc.oldest;
@@ -129,6 +128,7 @@ function drawDays(doc) {
     field.value = doc.day;
     dayFieldFilled = true;
   }
+  return free; // false: the choice was left as it is while it had the focus
 }
 
 function linkTo(link, day, words) {
@@ -258,7 +258,11 @@ function drawDay(doc, came) {
   part("header", [doc.eye, doc.eye_words, doc.summary, doc.title], () => drawHeader(doc));
   part("notices", doc.notices, () => drawNotices(doc.notices));
   const days = [doc.title, doc.day, doc.day_before, doc.day_after, doc.earlier, doc.oldest];
-  part("days", [...days, doc.today], () => drawDays(doc));
+  part("days", [...days, doc.today], () => {
+    const done = drawDays(doc);
+    if (done === false) shownText = ""; // drawn again with the next answer, as it is
+    return done;
+  });
   part("ranges", doc.ranges.map((range) => [range.id, range.label]), () => drawRanges(doc));
   updateTimeline(doc);
   // A list left as it is never loses a click on one of its links.
