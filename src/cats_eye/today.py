@@ -326,13 +326,13 @@ def shares_words(job: Job, shared: Mapping[str, str | None]) -> str:
 
 
 def last_words(conn: sqlite3.Connection, job_key: str, tz: tzinfo) -> str:
-    """How the job's latest run that ended ended, and when; "never ran" when none has (among
+    """How the job's run that ended last ended, and when; "never ran" when none has (among
     its newest 10)."""
     ended = [r for r in store.recent_runs(conn, job_key, 10) if r.state not in ACTIVE]
     if not ended:
         return "never ran"
-    when = ended[0].ended_at or ended[0].due_at
-    return f"{WORDS[ended[0].state]} {show(when, tz)}"
+    last = max(ended, key=lambda r: r.ended_at or r.due_at)
+    return f"{WORDS[last.state]} {show(last.ended_at or last.due_at, tz)}"
 
 
 def job_lines(conn: sqlite3.Connection, tz: tzinfo) -> list[str]:
