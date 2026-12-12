@@ -14,13 +14,20 @@ def _changes(state: State, job_key: str, kind: str) -> dict[int, Change]:
     return {c.id: c for c in state.changes if c.job_key == job_key and c.kind == kind}
 
 
+def made_change(before: State, after: State, job_key: str, kind: str) -> Change | None:
+    """The change a request made: the newest change of this kind for the job that is in `after`
+    and is not the same in `before`."""
+    was = _changes(before, job_key, kind)
+    made = [c for c in _changes(after, job_key, kind).values() if was.get(c.id) != c]
+    return max(made, key=lambda c: c.id) if made else None
+
+
 def skipped(name: str, job_key: str, before: State, after: State, tz: tzinfo) -> str:
     """The next run of the job will be skipped. About the change the request made: the skip that
     is in `after` and was not in `before`. A job that starts after another has no slot, so no
     time."""
-    was = _changes(before, job_key, "skip")
-    made = [c for c in _changes(after, job_key, "skip").values() if was.get(c.id) != c]
-    slot = max(made, key=lambda c: c.id).slot if made else None
+    change = made_change(before, after, job_key, "skip")
+    slot = change.slot if change else None
     if slot is None:
         return f"The next run of {name} will be skipped."
     moves = [c for c in _changes(after, job_key, "move").values() if c.slot == slot]
@@ -31,18 +38,24 @@ def skipped(name: str, job_key: str, before: State, after: State, tz: tzinfo) ->
 def moved(name: str, job_key: str, to: str, before: State, after: State, tz: tzinfo) -> str:
     """Today's run moves. The time is the new change's; `to` (what the person typed) is used only
     when no change can be found."""
-    was = _changes(before, job_key, "move")
-    made = [c for c in _changes(after, job_key, "move").values() if was.get(c.id) != c]
-    due = max(made, key=lambda c: c.id).new_due_at if made else None
+    change = made_change(before, after, job_key, "move")
+    due = change.new_due_at if change else None
     when = to if due is None else show_time(due, tz)
     return f"Today's run of {name} moves to {when}."
+
+
+def followers(jobs: Mapping[str, Job], job_key: str) -> list[Job]:
+    """The jobs that start after this job, on or off."""
+    return [
+        job for job in jobs.values() if isinstance(job.start, After) and job.start.job == job_key
+    ]
 
 
 def off_warnings(jobs: Mapping[str, Job], job_key: str) -> list[str]:
     return [
         f"Warning: {job.name} starts after it and will not start by itself until it is on again."
-        for job in jobs.values()
-        if job.on and isinstance(job.start, After) and job.start.job == job_key
+        for job in followers(jobs, job_key)
+        if job.on
     ]
 
 

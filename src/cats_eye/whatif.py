@@ -14,7 +14,7 @@ from itertools import zip_longest
 
 from cats_eye import forecast, rules, said, store, today
 from cats_eye.clock import show_time
-from cats_eye.model import ACTIVE, WORDS, After, Request, RunState, State
+from cats_eye.model import ACTIVE, WORDS, Request, RunState, State
 
 NOTHING = "Nothing would change."
 
@@ -141,15 +141,8 @@ def _named_slot(request: Request, before: State, after: State) -> datetime | Non
     names, as `said` finds that change. None otherwise, and for a change with no slot."""
     if request.kind not in _NAME_A_RUN:
         return None
-    was = {change.id: change for change in before.changes}
-    made = [
-        change
-        for change in after.changes
-        if change.job_key == request.job_key
-        and change.kind == request.kind
-        and was.get(change.id) != change
-    ]
-    return max(made, key=lambda change: change.id).slot if made else None
+    change = said.made_change(before, after, request.job_key or "", request.kind)
+    return change.slot if change else None
 
 
 def _pairs(
@@ -282,21 +275,13 @@ def _stays(
     )
     if going and request.kind not in _NOT_ABOUT_WHAT_STAYS:
         found.append("Its run going now is not stopped.")
-        followers = sorted(
-            {
-                name(item.job_key)
-                for item in will_be
-                if not _ends(item) and _starts_after(after, item.job_key, key)
-            }
+        after_it = {job.key for job in said.followers(after.jobs, key)}
+        planned = sorted(
+            {name(item.job_key) for item in will_be if not _ends(item) and item.job_key in after_it}
         )
-        if followers:
-            found.append(f"Still planned after it: {', '.join(followers)}.")
+        if planned:
+            found.append(f"Still planned after it: {', '.join(planned)}.")
     job = after.jobs.get(key)
     if request.kind in _NAME_A_RUN and job is not None and not job.on:
         found.append(f"{name(key)} is off, so this only matters if it is turned on before then.")
     return found
-
-
-def _starts_after(state: State, job_key: str, earlier: str) -> bool:
-    job = state.jobs.get(job_key)
-    return job is not None and isinstance(job.start, After) and job.start.job == earlier
