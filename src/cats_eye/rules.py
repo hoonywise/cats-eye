@@ -42,8 +42,8 @@ _HHMM = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
 # A running run whose runner has not beaten for this long is interrupted, but only once the
 # scheduler itself has been awake this long: after the PC sleeps, runners get time to beat again.
 _HEARTBEAT_LIMIT = timedelta(seconds=60)
-_WAITING = frozenset({RunState.WAITING_CHECK, RunState.WAITING_TURN, RunState.RETRYING})
-_FAILED = frozenset({RunState.FAILED, RunState.TIMED_OUT})
+WAITING = frozenset({RunState.WAITING_CHECK, RunState.WAITING_TURN, RunState.RETRYING})
+FAILED = frozenset({RunState.FAILED, RunState.TIMED_OUT})
 
 NOT_RUNNING = "cats-eye was not running"
 SKIPPED_BY_OWNER = "skipped by the owner"
@@ -52,6 +52,7 @@ CHECK_RAN_OUT = "its check did not pass in time"
 TURNED_OFF = "the job was turned off"
 REMOVED = "the job was removed"
 NOT_LIVE = "the scheduler is not running"  # a request only a running scheduler can carry out
+_NO_RUN_LEFT = "it has no run left today"
 
 # Spec 6.9: a job skipped because of the run before it says, after that job's name, how it ended.
 _HOW_IT_ENDED = {
@@ -146,7 +147,7 @@ def _stops(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]
     stopped = {
         run.id: replace(run, state=RunState.STOPPED, ended_at=now)
         for run in state.runs
-        if run.stop_requested and run.state in _WAITING
+        if run.stop_requested and run.state in WAITING
     }
     return _end_removed(_with(state, stopped), now), []
 
@@ -164,7 +165,7 @@ def _end_removed(state: State, now: datetime) -> State:
             ended_at=now,
         )
         for r in state.runs
-        if r.state in _WAITING and r.job_key not in state.jobs
+        if r.state in WAITING and r.job_key not in state.jobs
     }
     return _with(state, ended)
 
@@ -231,10 +232,10 @@ def _after_ended(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
         job = state.jobs.get(run.job_key)
         if job is None:
             continue
-        if run.state in _FAILED:
+        if run.state in FAILED:
             count = _not_run(state.jobs, run, run.state, now)
             effects += _alert("failed", run, job, count=count)
-        if not run.with_followers or run.state is RunState.NOT_YET:
+        if not followers_follow(run) or run.state is RunState.NOT_YET:
             continue
         if (
             run.state is RunState.SUCCEEDED
@@ -275,6 +276,12 @@ def _after_ended(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
     for key in switched_off:
         state = _turn_off(state, key, now)
     return state, effects
+
+
+def followers_follow(run: Run) -> bool:
+    """Whether the jobs that start after the run's job follow this run once it ends: true but for
+    a Run now asked for without them."""
+    return run.with_followers
 
 
 def _following(
@@ -338,7 +345,7 @@ def _followers(
 def _not_run(jobs: Mapping[str, Job], run: Run, ended_as: RunState, now: datetime) -> int:
     """The count for an alert about a run that ended that way, when it ended or else now; 0 for a
     Run now that does not reach the jobs after it."""
-    if not run.with_followers:
+    if not followers_follow(run):
         return 0
     return not_run_after(jobs, run.job_key, ended_as, ended_at=run.ended_at or now, now=now)
 
@@ -659,7 +666,7 @@ def _skip(
         expires = _end_of_day(now, tz)
     else:
         # The run that starts next, as `move` picks it; with none left today, a later day's.
-        to_come = _runs_to_come_today(state, job, now, _end_of_day(now, tz), tz)
+        to_come = runs_to_come_today(state, job.key, now, tz)
         if to_come:
             slot = _starts_first(to_come)
         else:
@@ -680,13 +687,10 @@ def _skip(
 def _move(
     state: State, req: Request, now: datetime, tz: tzinfo, live: bool
 ) -> tuple[State, str | None]:
-    job = state.jobs.get(req.job_key or "")
-    if job is None:
-        return state, _no_such_job(req)
-    if job.start is None:
-        return state, "it only runs by hand"
-    if isinstance(job.start, After):
-        return state, "it starts after another job, so it has no time of its own"
+    refusal = _has_no_time(state, req)
+    if refusal is not None:
+        return state, refusal
+    job = state.jobs[req.job_key or ""]
     to_text = req.args.get("to", "")
     to = _clock_time(to_text)
     if to is None:
@@ -701,7 +705,7 @@ def _move(
     if new_due < now:
         return state, "that time has already passed"
     end = _end_of_day(now, tz)
-    to_come = _runs_to_come_today(state, job, now, end, tz)
+    to_come = runs_to_come_today(state, job.key, now, tz)
     if from_ is not None:
         slot = times.local_to_utc(today, from_, tz)
         if slot not in to_come:
@@ -709,7 +713,7 @@ def _move(
     elif to_come:
         slot = _starts_first(to_come)
     else:
-        return state, "it has no run left today"
+        return state, _NO_RUN_LEFT
     # Two runs at one moment would make the catch-up rule call one of them missed.
     if any(due == new_due for other, due in to_come.items() if other != slot):
         return state, "it already has a run at that time"
@@ -724,6 +728,67 @@ def _move(
         change = Change(_next_id(state.changes), job.key, "move", slot, new_due, end)
         changes = (*state.changes, change)
     return replace(state, changes=changes), None
+
+
+def move_refusal(state: State, job_key: str, now: datetime, tz: tzinfo) -> str | None:
+    """Why no run of the job can be moved today, whatever the time asked for; None when one can.
+    These are reasons `move` gives too, in the same words. `move` looks at the times it is given
+    before it looks for a run left today, so a request that is wrong both ways is refused there
+    for its time."""
+    refusal = _has_no_time(state, Request("move", job_key))
+    if refusal is None and not runs_to_come_today(state, job_key, now, tz):
+        return _NO_RUN_LEFT
+    return refusal
+
+
+def _has_no_time(state: State, req: Request) -> str | None:
+    """Why the request's job has no time of its own to move: there is no such job, it runs by
+    hand, or it starts after another job. None when it has one."""
+    job = state.jobs.get(req.job_key or "")
+    if job is None:
+        return _no_such_job(req)
+    if job.start is None:
+        return "it only runs by hand"
+    if isinstance(job.start, After):
+        return "it starts after another job, so it has no time of its own"
+    return None
+
+
+def runs_to_come_today(
+    state: State, job_key: str, now: datetime, tz: tzinfo
+) -> dict[datetime, datetime]:
+    """The job's runs still to come today: each slot, with the moment its run would start. Empty
+    for a job that is not in the state.
+
+    These are its rule times later than now that have no run and were not moved, and the slots of
+    its unused moves that will still make a run: the new time is later than now (the rule time may
+    have passed), or it came due and counts, so the next tick makes the run. A move whose new time
+    passed while it could not count (the job was off) never makes a run, so its slot is left out.
+    So is a move that has expired: it was for an earlier day, and only no tick has dropped it yet
+    (a request applied with no scheduler running).
+    """
+    job = state.jobs.get(job_key)
+    if job is None:
+        return {}
+    end = _end_of_day(now, tz)
+    taken = _taken_slots(state.runs, job.key)
+    moved = {
+        c.slot: c.new_due_at
+        for c in changes_to_come(state.changes, job.key, now)
+        if c.kind == "move"
+        and c.slot is not None
+        and c.new_due_at is not None
+        and c.slot not in taken
+    }
+    to_come = {
+        slot: slot
+        for slot in times.slots(job, now, end, tz)
+        if slot < end and slot not in taken and slot not in moved
+    }
+    to_come.update(
+        (slot, due) for slot, due in moved.items() if due > now or (job.on and _counts(job, due))
+    )
+    return to_come
 
 
 def _stop(
@@ -869,7 +934,7 @@ def _skip_waiting(state: State, keys: set[str], reason: str, now: datetime) -> S
     skipped = {
         r.id: replace(r, state=RunState.SKIPPED, reason=reason, ended_at=now, followers_done=True)
         for r in state.runs
-        if r.job_key in keys and r.state in _WAITING
+        if r.job_key in keys and r.state in WAITING
     }
     return _with(state, skipped)
 
@@ -935,44 +1000,30 @@ def _taken_slots(runs: Iterable[Run], job_key: str) -> set[datetime]:
     return {r.slot for r in runs if r.job_key == job_key and r.slot is not None}
 
 
+def changes_to_come(changes: Iterable[Change], job_key: str, now: datetime) -> list[Change]:
+    """The job's changes not yet used and not expired, in the order made."""
+    return [c for c in changes if c.job_key == job_key and not c.used and c.expires_at > now]
+
+
+def due_after_moves(changes: Iterable[Change], job_key: str, slot: datetime) -> datetime:
+    """The moment a slot's run is due: the new time of a move of that slot when there is one,
+    else the slot."""
+    return next(
+        (
+            c.new_due_at
+            for c in changes
+            if c.job_key == job_key and c.kind == "move" and c.slot == slot and c.new_due_at
+        ),
+        slot,
+    )
+
+
 def _unused(changes: Iterable[Change], job_key: str, kind: str) -> list[Change]:
     return [c for c in changes if c.job_key == job_key and c.kind == kind and not c.used]
 
 
 def _moved_slots(moves: Iterable[Change]) -> set[datetime]:
     return {c.slot for c in moves if c.slot is not None}
-
-
-def _runs_to_come_today(
-    state: State, job: Job, now: datetime, end: datetime, tz: tzinfo
-) -> dict[datetime, datetime]:
-    """The job's runs still to come today: each slot, with the moment its run would start.
-
-    These are its rule times later than now that have no run and were not moved, and the slots of
-    its unused moves that will still make a run: the new time is later than now (the rule time may
-    have passed), or it came due and counts, so the next tick makes the run. A move whose new time
-    passed while it could not count (the job was off) never makes a run, so its slot is left out.
-    So is a move that has expired: it was for an earlier day, and only no tick has dropped it yet
-    (a request applied with no scheduler running).
-    """
-    taken = _taken_slots(state.runs, job.key)
-    moved = {
-        c.slot: c.new_due_at
-        for c in _unused(state.changes, job.key, "move")
-        if c.slot is not None
-        and c.new_due_at is not None
-        and c.slot not in taken
-        and c.expires_at > now
-    }
-    to_come = {
-        slot: slot
-        for slot in times.slots(job, now, end, tz)
-        if slot < end and slot not in taken and slot not in moved
-    }
-    to_come.update(
-        (slot, due) for slot, due in moved.items() if due > now or (job.on and _counts(job, due))
-    )
-    return to_come
 
 
 def _starts_first(to_come: dict[datetime, datetime]) -> datetime:

@@ -45,7 +45,6 @@ _MONTHS = (
     "November",
     "December",
 )
-_WAITING = frozenset({RunState.WAITING_CHECK, RunState.WAITING_TURN, RunState.RETRYING})
 
 
 @dataclass(frozen=True)
@@ -99,7 +98,7 @@ def counts(runs: Iterable[Run]) -> tuple[int, int]:
     states = [run.state for run in runs]
     return (
         sum(1 for state in states if state is RunState.RUNNING),
-        sum(1 for state in states if state in _WAITING),
+        sum(1 for state in states if state in rules.WAITING),
     )
 
 
@@ -167,20 +166,8 @@ def _shown(
     found = [_run_entry(run, name(run.job_key), tz) for run in due if run.state not in ACTIVE]
     if state is None:
         state = store.load_state(conn, now)
-    started = {
-        run.id: tries[-1].started_at
-        for run in state.runs
-        if run.state is RunState.RUNNING and (tries := store.tries(conn, run.id))
-    }
     try:
-        plan = forecast.plan(
-            state,
-            now,
-            day_end - timedelta(seconds=1),
-            tz,
-            usual_lengths(conn, state.jobs),
-            running_since=started,
-        )
+        plan = plan_of(conn, state, now, tz)
     except (forecast.PlanTooLong, rules.DidNotSettle):
         return Shown(_in_order(found, now), plan_failed=True)
     runs = {run.id: run for run in state.runs}
@@ -190,6 +177,28 @@ def _shown(
         run = None if item.run_id is None else runs.get(item.run_id)
         found.append(Entry(item.job_key, job, moment, row, run, item))
     return Shown(_in_order(found, now), plan_failed=False)
+
+
+def plan_of(
+    conn: sqlite3.Connection, state: State, now: datetime, tz: tzinfo
+) -> list[forecast.PlanItem]:
+    """The plan from `now` to the end of its local day, made from `state` as `shown` makes it:
+    each job's usual length from the database, and each running run timed from the start of its
+    current try. Raises what `forecast.plan` raises."""
+    day_end = times.day_bounds(times.local_day(now, tz), tz)[1]
+    started = {
+        run.id: tries[-1].started_at
+        for run in state.runs
+        if run.state is RunState.RUNNING and (tries := store.tries(conn, run.id))
+    }
+    return forecast.plan(
+        state,
+        now,
+        day_end - timedelta(seconds=1),
+        tz,
+        usual_lengths(conn, state.jobs),
+        running_since=started,
+    )
 
 
 def rows(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> list[Row]:
@@ -220,22 +229,33 @@ def _run_entry(run: Run, job: str, tz: tzinfo) -> Entry:
     if run.state in ACTIVE:
         moment = run.started_at or run.due_at
         return Entry(
-            run.job_key, job, moment, Row(show_time(moment, tz), job, WORDS[run.state]), run, None
+            run.job_key, job, moment, Row(show_time(moment, tz), job, run_words(run)), run, None
         )
     moment, row = _ended_row(run, job, tz)
     return Entry(run.job_key, job, moment, row, run, None)
 
 
-def _ended_row(run: Run, job: str, tz: tzinfo) -> tuple[datetime | None, Row]:
+def run_words(run: Run) -> str:
+    """A run in words when there is no plan item for it. One still going: its state. One that
+    ended: its state, with the reason when it never started, else with how long it took."""
     words = WORDS[run.state]
+    if run.state in ACTIVE:
+        return words
     if run.started_at is None:
-        what = f"{words}: {run.reason}" if run.reason else words
-        return run.due_at, Row(show_time(run.due_at, tz), job, what)
+        return f"{words}: {run.reason}" if run.reason else words
     if run.ended_at is None:
-        return run.started_at, Row(show_time(run.started_at, tz), job, words)
-    span = f"{show_time(run.started_at, tz)} to {show_time(run.ended_at, tz)}"
+        return words
     length = durations.show(max(0, int((run.ended_at - run.started_at).total_seconds())))
-    return run.started_at, Row(span, job, f"{words} ({length})")
+    return f"{words} ({length})"
+
+
+def _ended_row(run: Run, job: str, tz: tzinfo) -> tuple[datetime | None, Row]:
+    if run.started_at is None:
+        return run.due_at, Row(show_time(run.due_at, tz), job, run_words(run))
+    if run.ended_at is None:
+        return run.started_at, Row(show_time(run.started_at, tz), job, run_words(run))
+    span = f"{show_time(run.started_at, tz)} to {show_time(run.ended_at, tz)}"
+    return run.started_at, Row(span, job, run_words(run))
 
 
 def _plan_row(item: forecast.PlanItem, job: str, tz: tzinfo) -> tuple[datetime | None, Row]:
@@ -362,13 +382,33 @@ def exit_words(tries: Sequence[Try]) -> str:
     if not codes:
         return ""
     if all(code is None for code in codes):
-        return "no exit code"
+        return _code_words(None)
     if None in codes:
-        return ", then ".join(
-            "no exit code" if code is None else f"exit code {code}" for code in codes
-        )
+        return ", then ".join(_code_words(code) for code in codes)
     distinct = list(dict.fromkeys(str(code) for code in codes))
     return ("exit code " if len(distinct) == 1 else "exit codes ") + ", ".join(distinct)
+
+
+def exit_note(run: Run, tries: Sequence[Try]) -> str:
+    """The exit codes of the run's failed tries as `runs` says them after its state: for a failed
+    run, `exit_words`; for a run in any other state, `an earlier try failed: <exit_words>`;
+    nothing when no try failed."""
+    exits = exit_words(tries)
+    if not exits or run.state is RunState.FAILED:
+        return exits
+    return f"an earlier try failed: {exits}"
+
+
+def try_exit_words(found: Try) -> str:
+    """One try's own exit code, whatever its result; `no exit code` for a failed try that has
+    none; nothing for any other try that has none, such as one still running."""
+    if found.exit_code is None and found.result != "failed":
+        return ""
+    return _code_words(found.exit_code)
+
+
+def _code_words(code: int | None) -> str:
+    return "no exit code" if code is None else f"exit code {code}"
 
 
 def _moment(moment: datetime, now: datetime, tz: tzinfo) -> str:
@@ -386,12 +426,8 @@ def _run_line(
         started, length, output = "never started", "-", "-"
     else:
         tries = store.tries(conn, run.id)
-        if exits := exit_words(tries):
-            words += (
-                f" ({exits})"
-                if run.state is RunState.FAILED
-                else f" (an earlier try failed: {exits})"
-            )
+        if note := exit_note(run, tries):
+            words += f" ({note})"
         started = f"started {_moment(run.started_at, now, tz)}"
         ended = run.ended_at
         length = (

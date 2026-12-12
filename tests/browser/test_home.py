@@ -22,7 +22,11 @@ if TYPE_CHECKING:
 
 
 CUT = "label => label.scrollWidth > label.clientWidth"  # the label is cut short
-NOT_ANSWERING = "The dashboard is not answering."
+NOT_ANSWERING = "The dashboard is not answering."  # the eye's words
+# The notice while the dashboard does not answer.
+WILL_CATCH_UP = (
+    "The dashboard is not answering. It may be restarting. This page will catch up by itself."
+)
 EYE_STATES = re.compile(r"\b(good|busy|bad)\b")
 COLOUR = "found => getComputedStyle(found).backgroundColor"
 CLEAR = "rgba(0, 0, 0, 0)"  # a computed background with nothing in it
@@ -416,7 +420,7 @@ def test_a_dashboard_that_does_not_answer_is_said(served, page, page_errors):
     beat = dash_beat(home)
     assert beat is not None
     save_setting(home, END_ASKED, asked_to_end(beat))
-    expect(page.locator("#notices")).to_have_text(NOT_ANSWERING, timeout=10_000)
+    expect(page.locator("#notices")).to_have_text(WILL_CATCH_UP, timeout=10_000)
     expect(page.locator(".ce-eye")).to_have_attribute("title", NOT_ANSWERING)
     expect(page.locator(".ce-row[data-job=refresh] .ce-lab")).to_be_visible()  # still shown
     page_errors.clear()  # the failed requests, as Chromium logs them
@@ -440,7 +444,7 @@ def test_the_header_says_what_it_knows_only_while_the_dashboard_answers(served, 
     assert len(set(re.findall(r"\d+", knows_nothing))) == 1  # a grey: red, green and blue alike
     expect(eye).to_have_attribute("aria-label", NOT_ANSWERING)
     expect(summary).to_have_text("")
-    expect(notices).to_have_text(NOT_ANSWERING)
+    expect(notices).to_have_text(WILL_CATCH_UP)
     page.unroute("**/api/day")  # the answers come back
     expect(eye).to_have_class(re.compile(r"\bbusy\b"), timeout=4000)
     expect(eye).to_have_attribute("title", "running or waiting")
@@ -773,7 +777,7 @@ def test_a_request_that_never_answers_is_given_up(served, page, page_errors):
     page.evaluate("document.documentElement.dataset.answerWithinMs = '300'")
     held = []
     page.route("**/api/day", lambda route: held.append(route))  # never answered
-    expect(notices).to_have_text(NOT_ANSWERING, timeout=6000)
+    expect(notices).to_have_text(WILL_CATCH_UP, timeout=6000)
     expect(eye).to_have_attribute("title", NOT_ANSWERING)
     assert held  # the page asked, and gave up waiting
     page.unroute("**/api/day")  # the answers come back

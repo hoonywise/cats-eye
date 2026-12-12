@@ -200,13 +200,18 @@ def _row(
     }
 
 
-def _piece(entry: today.Entry, marks: list[Mark]) -> dict[str, Any]:
+def piece_state(entry: today.Entry) -> str:
+    """The state an entry's piece shows: its run's, or its plan item's when there is no run or
+    the plan ends a run that still waits, so the symbol says what the words say."""
     run, item = entry.run, entry.item
     if run is not None and not _waits_but_the_plan_ends_it(run, item):
-        state = run.state.value
-    else:
-        assert item is not None  # an entry is a run, a plan item, or both
-        state = item.state  # so the symbol says what the words say
+        return run.state.value
+    assert item is not None  # an entry is a run, a plan item, or both
+    return item.state
+
+
+def _piece(entry: today.Entry, marks: list[Mark]) -> dict[str, Any]:
+    state = piece_state(entry)
     words = entry.row.what
     when = f", {entry.row.time}" if entry.row.time else ""
     label_at: Moment = None

@@ -1,0 +1,536 @@
+from dataclasses import replace
+
+import pytest
+
+from cats_eye import db, paths, rules, store
+from cats_eye.clock import SystemClock
+from cats_eye.dashboard import app, pane
+from cats_eye.dashboard.app import TOKEN_HEADER
+from cats_eye.model import Check
+from cats_eye.proc import Lock
+from tests.builders import LA, World, after, at, every, job, local
+from tests.cli_helpers import a_scheduler, loaded, morning_in_the_database, saved
+from tests.dash_helpers import ORIGIN, TOKEN, client_for, post
+from tests.helpers import state_of, wait_until
+
+
+def requests_made(conn):
+    return conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
+
+
+# ---------------------------------------------------------------- from the brief
+
+
+def test_the_pane_of_a_job_that_waits_its_turn(home):
+    conn = morning_in_the_database(home)
+    doc = pane.document(conn, "publish", local(9, 30), LA, live=True)
+    assert doc is not None
+    assert doc["state"] == "⏸ planned, waits its turn, ends about 10:04 AM"
+    off = {name: control["off"] for name, control in doc["controls"].items() if control["shown"]}
+    assert off == {
+        "run_now": "it is already running or waiting",
+        "skip": None,
+        "move": "it has no run left today",
+        "stop": None,
+        "off": None,
+    }
+    assert doc["rules"][0] == {"label": "When", "text": "at 9:00 AM"}
+    assert doc["rules"][1] == {"label": "Shares", "text": "bi-token: one job at a time"}
+
+
+def test_run_now_is_switched_off_while_the_scheduler_is_not_running(home):
+    conn = morning_in_the_database(home)
+    doc = pane.document(conn, "build", local(9, 30), LA, live=False)
+    assert doc is not None and doc["controls"]["run_now"]["off"] == rules.NOT_LIVE
+
+
+def test_a_control_asks_first_and_then_acts(home):
+    conn = morning_in_the_database(home)
+    client = client_for(home)
+    body = {"kind": "skip", "job": "publish", "args": {}}
+    asked = post(client, "/api/preview", body).get_json()
+    assert asked == {
+        "refusal": None,
+        "lines": ["The next run of Publish will be skipped (Wed Dec 9, 9:00 AM)."],
+    }
+    assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+    done = post(client, "/api/requests", body).get_json()
+    assert done == {
+        "outcome": "done",
+        "lines": ["The next run of Publish will be skipped (Wed Dec 9, 9:00 AM)."],
+    }
+
+
+def test_a_control_pressed_on_a_page_that_is_out_of_date_shows_the_rules_reason(home):
+    morning_in_the_database(home)
+    client = client_for(home)
+    body = {"kind": "skip", "job": "publish", "args": {}}
+    assert post(client, "/api/requests", body).get_json()["outcome"] == "done"
+    again = post(client, "/api/requests", body).get_json()  # the page had not caught up
+    assert again == {
+        "outcome": "refused",
+        "lines": ["Not done: that run is already going to be skipped."],
+    }
+
+
+# ---------------------------------------------------------------- the pane
+
+
+def test_the_pane_names_the_job_and_whether_it_is_on(home):
+    conn = morning_in_the_database(home)
+    doc = pane.document(conn, "publish", local(9, 30), LA, live=True)
+    assert doc is not None
+    assert (doc["key"], doc["name"], doc["on"], doc["usual"]) == ("publish", "Publish", True, "2m")
+    assert pane.document(conn, "nothing", local(9, 30), LA, live=True) is None
+
+
+def test_the_state_is_the_first_piece_that_has_not_ended_else_the_last(home):
+    conn = morning_in_the_database(home)
+
+    def state(key):
+        doc = pane.document(conn, key, local(9, 30), LA, live=True)
+        assert doc is not None
+        return doc["state"]
+
+    assert state("download") == "○ planned, ends about 12:01 PM"  # after its 6:00 AM "not yet"
+    assert state("build") == "✓ succeeded (42m)"  # its last: nothing more today
+    assert state("refresh") == "● running, ends about 10:02 AM"
+
+
+def test_a_job_with_nothing_today(home):
+    w = World(job("hand"), start=local(8))
+    conn = saved(home, w)
+    doc = pane.document(conn, "hand", local(9), LA, live=True)
+    assert doc is not None and doc["state"] == "nothing today"
+
+
+EVERY_SETTING = job(
+    "publish",
+    command="python publish.py",
+    folder="work",
+    start=at("09:00"),
+    shares=("bi-token",),
+    waits_for=Check("python ready.py", every_s=300, up_to_s=2700, then="skip"),
+    not_yet=frozenset({75}),
+    tries=2,
+    retry_wait_s=300,
+    too_long_s=7200,
+    if_missed_s=7200,
+    late_start_s=1800,
+    if_interrupted="run_again",
+    usual_length_s=1200,
+)
+
+
+def test_each_rule_line(home):
+    conn = saved(home, World(EVERY_SETTING, job("plain", email=frozenset()), start=local(8)))
+    full = pane.document(conn, "publish", local(8), LA, live=True)
+    bare = pane.document(conn, "plain", local(8), LA, live=True)
+    assert full is not None and bare is not None
+    assert full["rules"] == [
+        {"label": "When", "text": "at 9:00 AM"},
+        {"label": "Shares", "text": "bi-token: one job at a time"},
+        {
+            "label": "Waits for",
+            "text": 'the check "python ready.py", asked every 5m for up to 45m, then it is skipped',
+        },
+        {"label": "If it fails", "text": "it tries again 2 times, 5m apart"},
+        {"label": "Too long", "text": "it is stopped after 2h"},
+        {"label": "If missed", "text": "it may still start up to 2h late"},
+        {"label": "Late start", "text": "an alert after 30m of waiting"},
+        {"label": "If interrupted", "text": "it runs again, once"},
+        {"label": "Not yet", "text": "exit code 75 means not yet"},
+        {
+            "label": "Email me",
+            "text": "when it fails, is interrupted, starts late or its check runs out",
+        },
+        {"label": "Runs", "text": "python publish.py", "more": "in work"},
+        {"label": "Usual length", "text": "20m, your estimate"},
+    ]
+    assert bare["rules"] == [
+        {"label": "When", "text": "by hand"},
+        {"label": "Shares", "text": "nothing"},
+        {"label": "Waits for", "text": "nothing"},
+        {"label": "If it fails", "text": "it does not try again"},
+        {"label": "Too long", "text": "no limit"},
+        {"label": "If missed", "text": "it may still start up to 4h late"},
+        {"label": "Late start", "text": "no alert: late starts are not emailed"},
+        {"label": "If interrupted", "text": "it is left as it is"},
+        {"label": "Email me", "text": "never"},
+        {"label": "Runs", "text": "true", "more": "in ."},
+        {"label": "Usual length", "text": "no estimate yet"},
+    ]
+
+
+def test_rule_lines_with_some_of_each_setting(home):
+    some = job(
+        "load",
+        start=after("publish", either_way=True),
+        shares=("bi-token", "mail"),
+        waits_for=Check("python ready.py", every_s=600, up_to_s=5400),
+        not_yet=frozenset({76, 75}),
+        tries=1,
+        retry_wait_s=90,
+    )
+    conn = saved(home, World(job("publish", start=at("09:00")), some, start=local(8)))
+    store.replace_shared(conn, {"bi-token": "BI token", "mail": None})
+    doc = pane.document(conn, "load", local(8), LA, live=True)
+    assert doc is not None
+    said = {line["label"]: line["text"] for line in doc["rules"]}
+    assert said["When"] == "after Publish, either way"
+    assert said["Shares"] == "BI token: one job at a time, mail: one job at a time"
+    assert said["Waits for"] == (
+        'the check "python ready.py", asked every 10m for up to 1h 30m, then it runs anyway'
+    )
+    assert said["If it fails"] == "it tries again once, 1m 30s later"
+    assert said["Not yet"] == "exit codes 75 and 76 mean not yet"
+
+
+@pytest.mark.parametrize(
+    "events, words",
+    [
+        ({"failed"}, "when it fails"),
+        ({"interrupted", "late"}, "when it is interrupted or starts late"),
+        ({"check"}, "when its check runs out"),
+        ({"late", "check"}, "when it starts late or its check runs out"),
+    ],
+)
+def test_email_me_names_only_the_events_the_job_has(home, events, words):
+    conn = saved(home, World(job("build", email=frozenset(events)), start=local(8)))
+    doc = pane.document(conn, "build", local(8), LA, live=True)
+    assert doc is not None
+    assert {line["label"]: line["text"] for line in doc["rules"]}["Email me"] == words
+
+
+def test_the_usual_length_says_where_it_comes_from(home):
+    conn = morning_in_the_database(home)
+
+    def usual(key):
+        doc = pane.document(conn, key, local(9, 30), LA, live=True)
+        assert doc is not None
+        return doc["usual"], doc["rules"][-1]
+
+    assert usual("build") == (
+        "42m",
+        {"label": "Usual length", "text": "42m, from its last good runs"},
+    )
+    assert usual("refresh") == (
+        "1h 17m",
+        {"label": "Usual length", "text": "1h 17m, your estimate"},
+    )
+    assert usual("report") == (
+        "no estimate yet",
+        {"label": "Usual length", "text": "no estimate yet"},
+    )
+
+
+@pytest.mark.parametrize(
+    "ending, shown",
+    [({"exit_code": 1}, True), ({"timed_out": True}, True), ({"exit_code": 0}, False)],
+)
+def test_rerun_is_offered_after_a_failure(home, ending, shown):
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.to(local(8, 50))
+    w.finish("build", **ending)
+    conn = saved(home, w)
+    doc = pane.document(conn, "build", local(9), LA, live=True)
+    assert doc is not None
+    assert doc["controls"]["rerun"] == {"shown": shown, "off": None}
+    assert doc["controls"]["run_now"] == {"shown": True, "off": None}
+
+
+def test_rerun_follows_the_run_that_ended_last(home):
+    # The 9:00 run is dropped at 9:00 while the 8:00 run still goes; the 8:00 run fails at 10:00.
+    # The 9:00 run is due later, but the failure ended last.
+    w = World(job("build", start=at("08:00", "09:00")), start=local(7))
+    w.to(local(9))
+    assert w.run("build").reason == rules.STILL_BUSY
+    w.to(local(10))
+    w.finish("build", exit_code=1)
+    conn = saved(home, w)
+    doc = pane.document(conn, "build", local(10, 5), LA, live=True)
+    assert doc is not None
+    assert doc["controls"]["rerun"] == {"shown": True, "off": None}
+
+
+def test_on_is_offered_for_a_job_that_is_off_and_off_for_one_that_is_on(home):
+    w = World(job("build", start=at("08:45")), job("hand", on=False), start=local(8))
+    conn = saved(home, w)
+
+    def shown(key):
+        doc = pane.document(conn, key, local(8), LA, live=True)
+        assert doc is not None
+        return doc["on"], doc["controls"]["on"]["shown"], doc["controls"]["off"]["shown"]
+
+    assert shown("build") == (True, False, True)
+    assert shown("hand") == (False, True, False)
+
+
+def test_recent_runs_show_exit_codes_and_link_to_their_output(home):
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.to(local(8, 50))
+    w.finish("build", exit_code=3)
+    conn = saved(home, w)
+    (run,) = store.recent_runs(conn, "build", 10)
+    (tried,) = store.tries(conn, run.id)
+    store.end_try(conn, tried.id, local(8, 50), 3, "failed")  # `saved` wrote exit code 0
+    doc = pane.document(conn, "build", local(9), LA, live=True)
+    assert doc is not None
+    assert doc["runs"] == [
+        {
+            "id": run.id,
+            "day": "Tue Dec 8",
+            "span": "8:45 AM to 8:50 AM",
+            "symbol": "✕",
+            "words": "failed (5m)",
+            "exit": "exit code 3",
+            "output": f"/runs/{run.id}",
+        }
+    ]
+
+
+def test_a_recent_run_that_succeeded_after_a_failed_try_says_the_try_was_earlier(home):
+    # As `runs` says it: the exit code is an earlier try's, not the run's.
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.to(local(8, 50))
+    w.finish("build")
+    conn = saved(home, w)
+    (run,) = store.recent_runs(conn, "build", 10)
+    (first,) = store.tries(conn, run.id)
+    store.end_try(conn, first.id, local(8, 47), 1, "failed")  # `saved` wrote exit code 0
+    second = store.add_try(conn, run.id, 2, local(8, 48), f"output/{run.id}/try-2.log")
+    store.end_try(conn, second, local(8, 50), 0, "succeeded")
+    doc = pane.document(conn, "build", local(9), LA, live=True)
+    assert doc is not None
+    (shown,) = doc["runs"]
+    assert (shown["words"], shown["exit"]) == (
+        "succeeded (5m)",
+        "an earlier try failed: exit code 1",
+    )
+
+
+def test_recent_runs_still_going_or_never_started(home):
+    conn = morning_in_the_database(home)
+
+    def first_run(key):
+        doc = pane.document(conn, key, local(9, 30), LA, live=True)
+        assert doc is not None
+        found = doc["runs"][0]
+        return found["span"], found["symbol"], found["words"], found["exit"]
+
+    assert first_run("publish") == ("", "⏸", "waiting its turn", "")
+    assert first_run("refresh") == ("8:45 AM", "●", "running", "")
+
+
+def test_only_the_latest_ten_runs_newest_first(home):
+    w = World(job("look", start=every("1h")), start=local(0, 30))
+    for hour in range(1, 13):  # twelve runs, 1:00 AM to 12:00 PM, five minutes each
+        w.to(local(hour, 5))
+        w.finish("look")
+    conn = saved(home, w)
+    doc = pane.document(conn, "look", local(12, 30), LA, live=True)
+    assert doc is not None
+    newest = [run.id for run in store.recent_runs(conn, "look", 10)]
+    assert len(newest) == 10 and [run["id"] for run in doc["runs"]] == newest
+    assert [run["span"] for run in doc["runs"]][::9] == [
+        "12:00 PM to 12:05 PM",
+        "3:00 AM to 3:05 AM",
+    ]
+
+
+def test_todays_changes_are_listed_in_words(home):
+    w = World(
+        job("build", start=at("08:45", "12:00")), job("load", start=after("build")), start=local(8)
+    )
+    assert w.request("move", "build", to="10:15") is None  # the 8:45 run
+    assert w.request("skip", "build") is None  # the run that starts first: 8:45, now at 10:15
+    assert w.request("skip", "load") is None
+    conn = saved(home, w)
+
+    def changes(key):
+        doc = pane.document(conn, key, local(8), LA, live=True)
+        assert doc is not None
+        return doc["today"]
+
+    assert changes("build") == [
+        "Its 8:45 AM run is moved to 10:15 AM.",
+        "Its next run (Tue Dec 8, 10:15 AM) will be skipped.",
+    ]
+    assert changes("load") == ["Its next run will be skipped."]
+
+
+def test_a_used_change_is_not_listed(home):
+    w = World(job("build", start=at("08:45")), start=local(8))
+    assert w.request("move", "build", to="08:15") is None
+    w.to(local(8, 20))  # the move made its run
+    conn = saved(home, w)
+    doc = pane.document(conn, "build", local(8, 20), LA, live=True)
+    assert doc is not None and doc["today"] == []
+
+
+def test_the_runs_a_move_can_take(home):
+    w = World(job("build", start=at("08:45", "12:00")), start=local(8))
+    assert w.request("move", "build", to="13:00") is None  # the 8:45 run
+    conn = saved(home, w)
+    doc = pane.document(conn, "build", local(8), LA, live=True)
+    assert doc is not None
+    assert doc["moves"] == [
+        {"from": "12:00", "label": "12:00 PM"},
+        {"from": "08:45", "label": "8:45 AM, moved to 1:00 PM"},
+    ]
+    assert doc["controls"]["move"] == {"shown": True, "off": None}
+
+
+def test_a_removed_job_still_has_its_pane(home):
+    w = World(job("build", start=at("08:45")), job("hand"), start=local(8))
+    w.to(local(8, 50))
+    conn = saved(home, w)
+    before = store.load_state(conn, local(8, 50))
+    after = replace(before, jobs={"hand": before.jobs["hand"]})
+    with db.transaction(conn):
+        store.save_state(conn, before, after, local(8, 50))  # build is removed; its run goes on
+    doc = pane.document(conn, "build", local(9), LA, live=True)
+    assert doc is not None
+    assert (doc["name"], doc["on"]) == ("Build", False)
+    assert doc["state"] == "● running, no estimate yet"  # as its row on the timeline says
+    assert doc["controls"]["stop"] == {"shown": True, "off": None}
+    assert doc["controls"]["run_now"]["off"] == 'there is no job called "build"'
+
+
+# ---------------------------------------------------------------- the routes
+
+
+def test_an_unknown_job_is_not_found(home):
+    morning_in_the_database(home)
+    client = client_for(home)
+    missing = client.get("/api/jobs/nothing")
+    assert missing.status_code == 404
+    assert missing.get_json() == {"error": "There is no such job."}
+    found = client.get("/api/jobs/publish")
+    assert found.status_code == 200 and found.get_json()["key"] == "publish"
+
+
+def test_the_routes_know_whether_the_scheduler_runs(home):
+    conn = morning_in_the_database(home)
+    client = client_for(home)
+    run_now = {"kind": "run_now", "job": "build", "args": {"with_followers": True}}
+    assert client.get("/api/jobs/build").get_json()["controls"]["run_now"]["off"] == rules.NOT_LIVE
+    assert post(client, "/api/preview", run_now).get_json() == {
+        "refusal": rules.NOT_LIVE,
+        "lines": [],
+    }
+    store.beat(conn, "scheduler", 1, local(9, 29, 30))
+    assert client.get("/api/jobs/build").get_json()["controls"]["run_now"]["off"] is None
+    lines = post(client, "/api/preview", run_now).get_json()["lines"]
+    assert lines[0] == "Build will be asked to run now, and then the jobs that start after it."
+
+
+NOT_SENT = [
+    {"kind": "shutdown", "job": "publish", "args": {}},
+    {"kind": "load_jobs", "job": "publish", "args": {}},
+    {"kind": "nonsense", "job": "publish", "args": {}},
+    {"kind": "skip", "job": "publish", "args": {"to": "10:00"}},  # skip takes no time
+    {"kind": "run_now", "job": "build", "args": {"with_followers": "yes"}},
+    {"kind": "move", "job": "download", "args": {"to": 1300}},
+    {"kind": "move", "job": "download", "args": {"to": "13:00", "from": None}},
+    {"kind": "skip", "job": 5, "args": {}},
+    {"kind": "skip", "args": {}},
+    {"kind": "skip", "job": "publish", "args": ["to"]},
+    {"kind": "skip", "job": "publish", "args": {}, "more": True},
+    ["skip", "publish"],
+    "skip publish",
+    None,
+]
+
+
+@pytest.mark.parametrize("body", NOT_SENT)
+def test_only_the_six_controls_can_be_sent(home, body):
+    conn = morning_in_the_database(home)
+    client = client_for(home)
+    for path in ("/api/preview", "/api/requests"):
+        answer = post(client, path, body)
+        assert answer.status_code == 400, path
+        assert isinstance(answer.get_json()["error"], str)
+    assert requests_made(conn) == 0
+
+
+def test_a_body_that_is_not_json_is_refused(home):
+    conn = morning_in_the_database(home)
+    client = client_for(home)
+    for path in ("/api/preview", "/api/requests"):
+        answer = client.post(
+            path, data="kind=skip&job=publish", headers={TOKEN_HEADER: TOKEN, "Origin": ORIGIN}
+        )
+        assert answer.status_code == 400
+    assert requests_made(conn) == 0
+
+
+def test_the_routes_that_act_need_the_token(home):
+    conn = morning_in_the_database(home)
+    client = client_for(home)
+    body = {"kind": "skip", "job": "publish", "args": {}}
+    for path in ("/api/preview", "/api/requests"):
+        assert client.post(path, json=body, headers={"Origin": ORIGIN}).status_code == 403
+    assert requests_made(conn) == 0
+
+
+def test_run_now_with_a_scheduler_running(home, tmp_path):
+    loaded(home, tmp_path)
+    client = client_for(home, SystemClock())
+    body = {"kind": "run_now", "job": "vendor-load", "args": {}}
+    with a_scheduler(home):  # a real scheduler in a child process
+        answer = post(client, "/api/requests", body)
+        # Let the run it made end, so nothing it started is still going when the test ends.
+        wait_until(lambda: state_of(home, "vendor-load") in ("failed", "succeeded"))
+    assert answer.get_json() == {"outcome": "done", "lines": ["Vendor load is starting."]}
+
+
+def test_move_with_a_time_from_the_page(home):
+    morning_in_the_database(home)
+    client = client_for(home)
+    moved = post(
+        client, "/api/requests", {"kind": "move", "job": "download", "args": {"to": "13:00"}}
+    )
+    assert moved.get_json() == {
+        "outcome": "done",
+        "lines": ["Today's 12:00 PM run of Download moves to 1:00 PM."],
+    }
+    late = post(
+        client, "/api/requests", {"kind": "move", "job": "download", "args": {"to": "25:00"}}
+    )
+    assert late.get_json() == {
+        "outcome": "refused",
+        "lines": ['Not done: "25:00" is not a time; use HH:MM.'],
+    }
+
+
+def test_a_request_nobody_picks_up_is_saved(home, monkeypatch):
+    morning_in_the_database(home).close()
+    client = client_for(home)
+    monkeypatch.setattr(app, "PAGE_WAIT_S", 0.2)
+    lock = Lock.acquire(paths.lock_file(home))  # a scheduler that never answers
+    assert lock is not None
+    try:
+        saved_ = post(client, "/api/requests", {"kind": "skip", "job": "download", "args": {}})
+    finally:
+        lock.release()
+    assert saved_.get_json() == {
+        "outcome": "new",
+        "lines": ["Saved. The scheduler has not picked it up yet."],
+    }
+
+
+def test_move_with_a_from_time_from_the_page(home):
+    conn = morning_in_the_database(home)
+    client = client_for(home)
+    moved = post(
+        client,
+        "/api/requests",
+        {"kind": "move", "job": "download", "args": {"from": "18:00", "to": "19:00"}},
+    )
+    assert moved.get_json() == {
+        "outcome": "done",
+        "lines": ["Today's 6:00 PM run of Download moves to 7:00 PM."],
+    }
+    after = [c for c in store.load_state(conn, local(9, 30)).changes if c.kind == "move"]
+    assert [(c.slot, c.new_due_at) for c in after] == [(local(18), local(19))]  # not the 12:00 run

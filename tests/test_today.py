@@ -271,6 +271,27 @@ def test_exit_words_when_some_tries_have_no_exit_code():
     assert today.exit_words([_try(1, "failed", None), _try(2, "failed", None)]) == "no exit code"
 
 
+def test_exit_note_says_whose_exit_code_it_is():
+    def note(state, *tries):
+        return today.exit_note(Run(1, "a", "schedule", local(9), state, local(9)), tries)
+
+    failed, good = _try(1, "failed", 3), _try(2, "succeeded", 0)
+    assert note(RunState.FAILED, failed) == "exit code 3"
+    assert note(RunState.SUCCEEDED, failed, good) == "an earlier try failed: exit code 3"
+    assert note(RunState.RUNNING, failed) == "an earlier try failed: exit code 3"
+    assert note(RunState.SUCCEEDED, _try(1, "succeeded", 0)) == ""
+    assert note(RunState.FAILED) == ""
+
+
+def test_try_exit_words_give_each_try_its_own_code():
+    assert today.try_exit_words(_try(1, "succeeded", 0)) == "exit code 0"
+    assert today.try_exit_words(_try(1, "not_yet", 75)) == "exit code 75"
+    assert today.try_exit_words(_try(1, "failed", 3)) == "exit code 3"
+    assert today.try_exit_words(_try(1, "failed", None)) == "no exit code"
+    assert today.try_exit_words(_try(1, None, None)) == ""  # still running
+    assert today.try_exit_words(_try(1, "timed_out", None)) == ""
+
+
 def test_shares_words():
     plain, sharing = job("a"), job("b", shares=("bi-token", "disk"))
     assert today.shares_words(plain, {}) == ""

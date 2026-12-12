@@ -39,8 +39,11 @@ def _answer_here(
     try:
         if cancel is not None:
             store.cancel_request(conn, cancel)
-        logs.setup(home, "scheduler")  # a refusal can point the person at this log
-        scheduler.handle_requests(conn, clock.now(), tz, live=False)
+        # A refusal can point the person at the scheduler's log, so the answers are written there;
+        # only while the lock is held, which one thread at a time can hold. The dashboard lives on
+        # after it, and must not keep that log open.
+        with logs.scoped(home, "scheduler"):
+            scheduler.handle_requests(conn, clock.now(), tz, live=False)
     finally:
         lock.release()
     return True

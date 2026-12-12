@@ -4,7 +4,7 @@ from datetime import date, time
 import pytest
 
 from cats_eye import rules
-from cats_eye.model import Alert, At, Check, Request, Run, RunState, StartTry
+from cats_eye.model import Alert, At, Change, Check, Request, Run, RunState, StartTry
 from tests.builders import LA, WED, World, after, at, every, job, local
 
 FALL_BACK = date(2027, 11, 7)  # 25 hours long in Los Angeles
@@ -698,3 +698,62 @@ def test_a_second_move_of_the_same_run_replaces_the_first():
     )
     w.to(local(11))
     assert [(r.due_at, r.state) for r in w.runs("build")] == [(local(11), "running")]
+
+
+# ---------------------------------------------------------------- what the page asks of the rules
+
+
+def test_move_refusal_is_the_reason_move_gives():
+    w = World(
+        job("build", start=at("08:45")),
+        job("load", start=after("build")),
+        job("hand"),
+        job("night", start=at("22:00")),
+        start=local(8),
+    )
+    w.to(local(9))  # build's 8:45 run has started, so it has no run left today
+    for key in ("hand", "load", "build", "nobody"):
+        refusal = rules.move_refusal(w.state, key, w.now, LA)
+        assert refusal is not None and refusal == w.request("move", key, to="23:00"), key
+    assert rules.move_refusal(w.state, "night", w.now, LA) is None
+
+
+def test_runs_to_come_today():
+    w = World(job("build", start=at("08:45", "12:00")), job("hand"), start=local(8))
+    assert rules.runs_to_come_today(w.state, "build", w.now, LA) == {
+        local(8, 45): local(8, 45),
+        local(12): local(12),
+    }
+    assert w.request("move", "build", to="13:00") is None  # the 8:45 run
+    w.to(local(12, 30))  # the 12:00 run has started; the 8:45 run waits for 1:00 PM
+    assert rules.runs_to_come_today(w.state, "build", w.now, LA) == {local(8, 45): local(13)}
+    assert rules.runs_to_come_today(w.state, "hand", w.now, LA) == {}
+    assert rules.runs_to_come_today(w.state, "nobody", w.now, LA) == {}
+
+
+def _change(id, kind, slot, *, new=None, expires=None, used=False, key="a"):
+    return Change(id, key, kind, slot, new, expires or local(23, 59), used)
+
+
+def test_changes_to_come():
+    now = local(9)
+    mine = [
+        _change(1, "skip", local(10)),
+        _change(2, "skip", local(11), used=True),
+        _change(3, "move", local(12), new=local(13), expires=local(8)),  # expired
+        _change(4, "move", local(14), new=local(15)),
+        _change(5, "skip", local(16), key="b"),  # another job's
+    ]
+    assert [c.id for c in rules.changes_to_come(mine, "a", now)] == [1, 4]
+    assert rules.changes_to_come(mine, "a", local(23, 59)) == []  # expiry is not "after now"
+
+
+def test_due_after_moves():
+    changes = [
+        _change(1, "move", local(10), new=local(11)),
+        _change(2, "skip", local(12)),
+        _change(3, "move", local(14), new=local(15), key="b"),
+    ]
+    assert rules.due_after_moves(changes, "a", local(10)) == local(11)
+    assert rules.due_after_moves(changes, "a", local(12)) == local(12)  # a skip is no move
+    assert rules.due_after_moves(changes, "a", local(14)) == local(14)  # another job's move

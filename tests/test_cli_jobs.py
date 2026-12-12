@@ -123,7 +123,7 @@ def test_skip_and_move_say_what_will_happen(home: Path, tmp_path: Path):
     )
     assert (
         run_cli(home, "move", "dashboard-refresh", "--to", "10:30", clk=clk)[1]
-        == "Today's run of Dashboard refresh moves to 10:30 AM.\n"
+        == "Today's 8:45 AM run of Dashboard refresh moves to 10:30 AM.\n"
     )
 
 

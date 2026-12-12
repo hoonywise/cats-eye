@@ -266,9 +266,22 @@ main {
   min-width: 0;
 }
 
+/* The job's name, in a row and in the job list: a button that opens its pane, drawn as text. */
+.ce-name .ce-job,
+.ce-list .ce-job button {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
 .ce-name .ce-job {
   display: block;
-  font-weight: 600;
+  max-width: 100%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -508,4 +521,288 @@ main {
 
 .ce-days a:hover {
   text-decoration: underline;
+}
+
+/* A job's row and its line in the job list open its pane; the chosen job's row is marked. */
+.ce-timeline .ce-row[data-job],
+.ce-list tbody tr {
+  cursor: pointer;
+}
+
+.ce-row.sel .ce-name {
+  box-shadow: inset 3px 0 0 var(--ink);
+}
+
+.ce-row.sel .ce-name,
+.ce-row.sel .ce-track {
+  background-color: color-mix(in srgb, var(--ink) 7%, var(--surface));
+}
+
+.ce-row.sel .ce-lab {
+  background: transparent;
+}
+
+.ce-btn.pri {
+  background: var(--run);
+  border-color: var(--run);
+  color: #fff;
+}
+
+.ce-btn:disabled,
+.ce-sw:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+/* The job pane, in place of the job list. */
+.ce-det {
+  border-top: 2px solid var(--ink);
+  padding-top: 14px;
+}
+
+.ce-deth {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-bottom: 14px;
+}
+
+.ce-deth h2 {
+  font-size: 15px;
+}
+
+.ce-pill {
+  border: 1px solid var(--axis);
+  border-radius: 999px;
+  padding: 2px 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.ce-pill:empty {
+  display: none;
+}
+
+.ce-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The on or off switch: its word, then a track whose knob is right when on, left when off. */
+.ce-sw {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.ce-sw::after {
+  content: "";
+  width: 30px;
+  height: 17px;
+  border-radius: 999px;
+  box-sizing: border-box;
+  border: 2px solid var(--ink);
+  background: radial-gradient(circle at 7.5px 50%, var(--ink) 5px, transparent 5.5px);
+}
+
+.ce-sw[aria-checked="true"]::after {
+  background: radial-gradient(circle at 18.5px 50%, var(--surface) 5px, transparent 5.5px) var(--ink);
+}
+
+.ce-sw[aria-checked="true"] .ce-sw-off,
+.ce-sw[aria-checked="false"] .ce-sw-on {
+  display: none;
+}
+
+.ce-pane-error {
+  margin: 0;
+}
+
+.ce-cols {
+  display: grid;
+  grid-template-columns: 0.9fr 1.5fr 1.1fr;
+  gap: 26px;
+}
+
+.ce-col h3,
+.ce-col h4 {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink2);
+  margin: 0 0 8px;
+  font-weight: 600;
+}
+
+.ce-col h4 {
+  margin-top: 14px;
+}
+
+.ce-act {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-bottom: 10px;
+}
+
+.ce-act .ce-btn {
+  padding: 5px 12px;
+  font-size: 12.5px;
+}
+
+.ce-act .ce-why,
+.ce-switch .ce-why {
+  color: var(--ink2);
+  font-size: 11px;
+}
+
+.ce-act .ce-why {
+  flex-basis: 100%;
+  margin-left: 2px;
+}
+
+.ce-act .ce-why:empty,
+.ce-switch .ce-why:empty {
+  display: none;
+}
+
+.ce-tick {
+  font-size: 12px;
+  color: var(--ink2);
+}
+
+.ce-today,
+.ce-runs,
+.ce-lines {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ce-today li {
+  margin-bottom: 4px;
+}
+
+.ce-rule {
+  display: grid;
+  grid-template-columns: 96px 1fr;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--grid);
+  align-items: baseline;
+}
+
+.ce-rule-label {
+  color: var(--ink2);
+}
+
+.ce-rule-more {
+  display: block;
+  color: var(--ink2);
+  font-size: 11px;
+}
+
+.ce-usual {
+  margin-bottom: 6px;
+}
+
+.ce-runrow {
+  display: grid;
+  grid-template-columns: 78px 1fr auto;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--grid);
+  align-items: baseline;
+}
+
+.ce-runrow a {
+  color: var(--ink2);
+}
+
+.ce-runrow small {
+  display: block;
+  color: var(--ink2);
+  font-size: 11px;
+}
+
+/* The dialog before a change. */
+.ce-dialog {
+  border: 1px solid var(--axis);
+  border-radius: 10px;
+  padding: 16px 18px;
+  max-width: 520px;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.ce-dialog::backdrop {
+  background: rgb(0 0 0 / 35%);
+}
+
+.ce-dialog h2 {
+  font-size: 15px;
+  margin: 0 0 10px;
+}
+
+.ce-dialog p {
+  margin: 0 0 10px;
+}
+
+.ce-lines li {
+  margin-bottom: 6px;
+}
+
+.ce-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.ce-buttons .ce-btn {
+  padding: 5px 14px;
+  font-size: 12.5px;
+}
+
+/* The run output page. */
+.ce-runpage {
+  max-width: 960px;
+}
+
+.ce-runpage-times {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 2px 14px;
+  margin: 0 0 16px;
+}
+
+.ce-runpage-times dt {
+  color: var(--ink2);
+}
+
+.ce-runpage-times dd {
+  margin: 0;
+}
+
+.ce-try h2 {
+  font-size: 14px;
+  margin: 16px 0 4px;
+}
+
+.ce-output {
+  border: 1px solid var(--axis);
+  border-radius: 6px;
+  padding: 10px 12px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12.5px;
 }

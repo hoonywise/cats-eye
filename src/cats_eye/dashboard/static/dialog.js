@@ -1,0 +1,151 @@
+// The dialog before a change. It says what a request would do, as the rules and the plan say it
+// (POST /api/preview), sends it only when "Do it" is pressed (POST /api/requests), and then says
+// what was done. Its words are in the page (base.html); its lines come from the dashboard.
+//
+// A request refused with 403 carries a token an earlier start of the dashboard gave the page:
+// when the day's document says the dashboard has started again since, the dialog says so and the
+// page reloads when the dialog closes.
+import { get, post } from "./api.js";
+import { make } from "./dom.js";
+
+// Sent on `document` once a request has gone to the dashboard, whatever came of it.
+export const SENT = "cats-eye-sent";
+
+// The parts of the dialog that are shown or hidden, by id.
+const PARTS = [
+  "ask-lines",
+  "ask-refusal",
+  "ask-restarted",
+  "ask-failed",
+  "ask-outcome",
+  "ask-do",
+  "ask-cancel",
+  "ask-close",
+];
+
+let reloadOnClose = false;
+let inUse = false; // an ask is under way: from its dialog's opening to its end
+
+function byId(id) {
+  return document.getElementById(id);
+}
+
+// Only these parts are shown.
+function showOnly(...ids) {
+  for (const id of PARTS) byId(id).hidden = !ids.includes(id);
+}
+
+function listed(id, lines) {
+  byId(id).replaceChildren(...lines.map((line) => make("li", "", line)));
+}
+
+// The start of the dashboard that gave the page its token.
+function pageBoot() {
+  const meta = document.querySelector('meta[name="cats-eye-boot"]');
+  return meta === null ? "" : meta.content;
+}
+
+async function restartedSince() {
+  try {
+    return (await get("/api/day")).boot !== pageBoot();
+  } catch {
+    return false; // no answer: nothing is known of a restart
+  }
+}
+
+// Says why a request failed: the dashboard has restarted, or the failure's own sentence. Nothing,
+// when the dialog was closed meanwhile.
+async function sayFailed(error, isClosed) {
+  const restarted = error.status === 403 && (await restartedSince());
+  if (isClosed()) return;
+  if (restarted) {
+    reloadOnClose = true;
+    showOnly("ask-restarted", "ask-close");
+  } else {
+    byId("ask-failed").textContent = error.message;
+    showOnly("ask-failed", "ask-close");
+  }
+}
+
+// Reload the page: at once when no ask is under way, else when it ends.
+export function reloadWhenFree() {
+  if (inUse) reloadOnClose = true;
+  else window.location.reload();
+}
+
+// Shows the dialog titled `title` with what the request `body` would do, and sends it on "Do it".
+// Resolves when the dialog is closed after the outcome is shown: true when the request was done,
+// as the answer to it says. However the dialog is closed while the request is on its way (Escape
+// cannot be held off for good), the answer opens it again with the outcome. Closed before "Do it",
+// it resolves to false.
+export function ask(title, body) {
+  const dialog = byId("ask");
+  if (inUse) return Promise.resolve(false);
+  inUse = true;
+  byId("ask-title").textContent = title;
+  listed("ask-lines", []);
+  listed("ask-outcome", []);
+  showOnly("ask-lines", "ask-cancel");
+  dialog.showModal();
+
+  return new Promise((resolve) => {
+    let closed = false; // the ask has ended
+    let sending = false;
+    let done = false;
+    const listening = new AbortController();
+    const { signal } = listening;
+    const close = () => dialog.close();
+    byId("ask-cancel").addEventListener("click", close, { signal });
+    byId("ask-close").addEventListener("click", close, { signal });
+    // Escape cancels, but not while the request is on its way: its outcome is still to say.
+    dialog.addEventListener("cancel", (event) => sending && event.preventDefault(), { signal });
+    dialog.addEventListener(
+      "close",
+      () => {
+        if (sending) return; // the answer opens it again
+        closed = true;
+        inUse = false;
+        listening.abort();
+        resolve(done);
+        if (reloadOnClose) window.location.reload();
+      },
+      { signal },
+    );
+    byId("ask-do").addEventListener(
+      "click",
+      async () => {
+        sending = true;
+        showOnly("ask-lines");
+        try {
+          const answer = await post("/api/requests", body);
+          done = answer.outcome === "done";
+          listed("ask-outcome", answer.lines);
+          showOnly("ask-outcome", "ask-close");
+        } catch (error) {
+          await sayFailed(error, () => false);
+        } finally {
+          sending = false;
+          if (!dialog.open) dialog.showModal(); // closed while it was on its way
+          // "Do it" hid itself with the focus on it: the focus goes to Close, once it is shown.
+          if (!byId("ask-close").hidden) byId("ask-close").focus();
+          document.dispatchEvent(new CustomEvent(SENT));
+        }
+      },
+      { signal },
+    );
+
+    post("/api/preview", body).then(
+      (answer) => {
+        if (closed) return;
+        if (answer.refusal !== null) {
+          byId("ask-reason").textContent = answer.refusal;
+          showOnly("ask-refusal", "ask-close");
+        } else {
+          listed("ask-lines", answer.lines);
+          showOnly("ask-lines", "ask-do", "ask-cancel");
+        }
+      },
+      (error) => sayFailed(error, () => closed),
+    );
+  });
+}

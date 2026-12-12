@@ -1,9 +1,15 @@
+import logging
+import os
+from dataclasses import replace
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
 import pytest
 
-from cats_eye import ask, rules, said, store
+from cats_eye import ask, logs, paths, rules, said, store
 from cats_eye.clock import FakeClock
-from cats_eye.model import Request
-from tests.builders import LA, World, after, at, job, local
+from cats_eye.model import Change, Request
+from tests.builders import LA, WED, World, after, at, every, job, local
 from tests.cli_helpers import morning_in_the_database
 
 
@@ -17,6 +23,58 @@ def test_a_run_now_nobody_can_carry_out_is_refused(home):
     conn = morning_in_the_database(home)
     outcome = ask.send(conn, home, Request("run_now", "build"), FakeClock(local(9, 30)), LA)
     assert outcome == ("refused", rules.NOT_LIVE)
+
+
+def scheduler_handlers() -> list[logging.Handler]:
+    return list(logging.getLogger("cats_eye.scheduler").handlers)
+
+
+def test_answering_here_leaves_the_scheduler_logger_as_it_found_it(home):
+    """The dashboard answers requests here and lives on: a handler left behind would hold the
+    scheduler's log open, and a second one would write every line twice."""
+    conn = morning_in_the_database(home)
+    before = scheduler_handlers()
+    assert ask.send(conn, home, Request("skip", "refresh"), FakeClock(local(9, 30)), LA) == (
+        "done",
+        None,
+    )
+    assert scheduler_handlers() == before
+
+
+def test_after_answering_here_the_scheduler_log_can_be_rotated(home):
+    """Rotating renames the file. Windows refuses to rename a file another process holds open, so
+    a dashboard that kept it open would stop the scheduler's log from rotating."""
+    conn = morning_in_the_database(home)
+    ask.send(conn, home, Request("skip", "refresh"), FakeClock(local(9, 30)), LA)
+    log = paths.logs_dir(home) / "scheduler.log"
+    assert log.exists()
+    os.replace(log, log.with_name("scheduler.log.1"))
+
+
+def test_a_refusal_answered_here_is_in_the_scheduler_log(home):
+    conn = morning_in_the_database(home)
+    outcome = ask.send(conn, home, Request("run_now", "build"), FakeClock(local(9, 30)), LA)
+    assert outcome == ("refused", rules.NOT_LIVE)
+    log = (paths.logs_dir(home) / "scheduler.log").read_text(encoding="utf-8")
+    assert f"(run_now): {rules.NOT_LIVE}" in log
+
+
+def test_a_scheduler_log_handler_that_was_there_before_is_left_alone(home):
+    conn = morning_in_the_database(home)
+    logger = logs.setup(home, "scheduler")
+    target = paths.logs_dir(home) / "scheduler.log"
+    (mine,) = [
+        h
+        for h in logger.handlers
+        if isinstance(h, RotatingFileHandler) and Path(h.baseFilename) == target
+    ]
+    try:
+        ask.send(conn, home, Request("skip", "refresh"), FakeClock(local(9, 30)), LA)
+        assert [h for h in logger.handlers if h is mine] == [mine]
+        assert mine.stream is not None and not mine.stream.closed
+    finally:
+        logger.removeHandler(mine)
+        mine.close()
 
 
 def test_the_scheduler_is_live_while_its_heartbeat_is_fresh(home):
@@ -81,7 +139,7 @@ def test_the_sentences():
     assert will(skip_follower, before, after_skip) == sentence
 
     move, before, after_move = asked(w, "move", "mail", to="11:30")
-    sentence = "Today's run of Name moves to 11:30 AM."
+    sentence = "Today's 11:00 AM run of Name moves to 11:30 AM."
     assert done(move, before, after_move) == [sentence]
     assert will(move, before, after_move) == sentence
     assert (
@@ -102,6 +160,39 @@ def test_the_sentences():
         "Warning: Extra starts after it and will not start by itself until it is on again.",
     ]
     assert said.off_warnings(after_off.jobs, "build") == []
+
+
+def test_a_move_finds_its_own_change_when_a_tick_changed_another_move_too():
+    # Between the two readings a live scheduler moved the 6:00 PM run again, editing move 5 in
+    # place, and in the same tick used move 6 to make the 12:00 PM run. Both differ, and move 6
+    # has the higher id.
+    w = World(job("download", start=every("6h")), start=local(7))
+    ends = local(0, day=WED)
+    before = replace(
+        w.state,
+        changes=(
+            Change(5, "download", "move", local(18), local(19), ends),
+            Change(6, "download", "move", local(12), local(12, 30), ends),
+        ),
+    )
+    after_both = replace(
+        before,
+        changes=(
+            Change(5, "download", "move", local(18), local(20), ends),
+            Change(6, "download", "move", local(12), local(12, 30), ends, used=True),
+        ),
+    )
+    sentence = "Today's 6:00 PM run of Download moves to 8:00 PM."
+    from_and_to = Request("move", "download", {"from": "18:00", "to": "20:00"})
+    assert said.done(from_and_to, "Download", before, after_both, LA) == [sentence]
+    only_to = Request("move", "download", {"to": "20:00"})
+    assert said.done(only_to, "Download", before, after_both, LA) == [sentence]
+    # Move 5 is not of the 12:00 PM run and move 6 does not move to 8:00 PM: with no move that
+    # matches, the newest that differs.
+    neither = Request("move", "download", {"from": "12:00", "to": "20:00"})
+    assert said.done(neither, "Download", before, after_both, LA) == [
+        "Today's 12:00 PM run of Download moves to 12:30 PM."
+    ]
 
 
 def test_a_request_with_no_sentence_is_an_error():
