@@ -711,8 +711,7 @@ main {
 }
 
 .ce-usual {
-  margin: 0 0 6px;
-  color: var(--ink2);
+  margin-bottom: 6px;
 }
 
 .ce-runrow {

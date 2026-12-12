@@ -128,6 +128,39 @@ def test_the_dialog_is_titled_with_the_control_and_the_job_and_then_closes(serve
     )
 
 
+def test_a_dialog_closed_while_its_request_is_on_its_way_still_says_and_gives_the_outcome(
+    served, page, let_go
+):
+    """However the dialog is closed while the request is on its way, the answer opens it again
+    with the outcome, and `ask` resolves to whether the request was done."""
+    url, _, home = served
+    open_pane(page, url, "publish")
+    held: list[Route] = []
+    page.route("**/api/requests", lambda route: held.append(route))  # a slow answer
+    page.evaluate(
+        """async (body) => {
+            const { ask } = await import("/static/dialog.js");
+            ask("Skip the next run · Publish", body).then((done) => { window.asked = done; });
+        }""",
+        {"kind": "skip", "job": "publish", "args": {}},
+    )
+    dialog = page.locator("dialog[open]")
+    dialog.get_by_role("button", name="Do it").click()
+    for _ in range(250):  # the request has reached the test
+        if held:
+            break
+        page.wait_for_timeout(20)
+    page.evaluate("document.getElementById('ask').close()")
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    held[0].continue_()
+    expect(dialog.locator(".ce-outcome")).to_have_text(
+        "The next run of Publish will be skipped (Wed Dec 9, 9:00 AM)."
+    )
+    dialog.get_by_role("button", name="Close").click()
+    page.wait_for_function("() => window.asked === true")
+    assert requests_made(home) == 1
+
+
 def test_cancel_changes_nothing(served, page):
     url, _, home = served
     open_pane(page, url, "publish")
@@ -240,6 +273,19 @@ def test_back_to_all_jobs_and_a_line_of_the_job_list(served, page):
     expect(page.locator("#pane-name")).to_have_text("Download")
     assert page.url.endswith("#job=download")
     expect(page.locator(".ce-row[data-job=download]")).to_have_class(SELECTED)
+
+
+def test_the_usual_length_is_a_label_and_its_value(served, page):
+    url, _, _ = served
+    open_pane(page, url, "report")  # no usual length yet
+    usual = page.locator(".ce-usual")
+    expect(usual.locator(".ce-rule-label")).to_have_text("Usual length")
+    expect(usual.locator("#pane-usual")).to_have_text("no estimate yet")
+    page.get_by_role("button", name="Back to all jobs").click()
+    page.click(".ce-row[data-job=publish] .ce-name")
+    expect(page.locator("#pane-name")).to_have_text("Publish")
+    expect(usual.locator(".ce-rule-label")).to_have_text("Usual length")
+    expect(usual.locator("#pane-usual")).to_have_text("2m")
 
 
 def test_the_pane_shows_the_jobs_document(served, page):

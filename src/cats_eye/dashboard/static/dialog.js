@@ -24,6 +24,7 @@ const PARTS = [
 ];
 
 let reloadOnClose = false;
+let inUse = false; // an ask is under way: from its dialog's opening to its end
 
 function byId(id) {
   return document.getElementById(id);
@@ -66,18 +67,21 @@ async function sayFailed(error, isClosed) {
   }
 }
 
-// Reload the page: at once when no dialog is open, else when it closes.
+// Reload the page: at once when no ask is under way, else when it ends.
 export function reloadWhenFree() {
-  const dialog = byId("ask");
-  if (dialog !== null && dialog.open) reloadOnClose = true;
+  if (inUse) reloadOnClose = true;
   else window.location.reload();
 }
 
 // Shows the dialog titled `title` with what the request `body` would do, and sends it on "Do it".
-// Resolves when the dialog closes: true when the request was done.
+// Resolves when the dialog is closed after the outcome is shown: true when the request was done,
+// as the answer to it says. However the dialog is closed while the request is on its way (Escape
+// cannot be held off for good), the answer opens it again with the outcome. Closed before "Do it",
+// it resolves to false.
 export function ask(title, body) {
   const dialog = byId("ask");
-  if (dialog.open) return Promise.resolve(false);
+  if (inUse) return Promise.resolve(false);
+  inUse = true;
   byId("ask-title").textContent = title;
   listed("ask-lines", []);
   listed("ask-outcome", []);
@@ -85,7 +89,7 @@ export function ask(title, body) {
   dialog.showModal();
 
   return new Promise((resolve) => {
-    let closed = false;
+    let closed = false; // the ask has ended
     let sending = false;
     let done = false;
     const listening = new AbortController();
@@ -98,7 +102,9 @@ export function ask(title, body) {
     dialog.addEventListener(
       "close",
       () => {
+        if (sending) return; // the answer opens it again
         closed = true;
+        inUse = false;
         listening.abort();
         resolve(done);
         if (reloadOnClose) window.location.reload();
@@ -116,9 +122,10 @@ export function ask(title, body) {
           listed("ask-outcome", answer.lines);
           showOnly("ask-outcome", "ask-close");
         } catch (error) {
-          await sayFailed(error, () => closed);
+          await sayFailed(error, () => false);
         } finally {
           sending = false;
+          if (!dialog.open) dialog.showModal(); // closed while it was on its way
           document.dispatchEvent(new CustomEvent(SENT));
         }
       },
