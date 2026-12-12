@@ -199,7 +199,14 @@ def test_the_documents_are_asked_for_at_once_after_a_change(served, page):
     switch = page.locator("#pane-switch")
     expect(switch).to_have_attribute("aria-checked", "true")
     asked: list[tuple[str, float]] = []
+    answered: list[float] = []
     page.on("request", lambda sent: asked.append((urlparse(sent.url).path, time.monotonic())))
+    page.on(
+        "response",
+        lambda got: (
+            answered.append(time.monotonic()) if urlparse(got.url).path == "/api/requests" else None
+        ),
+    )
     dialog = the_dialog(page, "off")
     expect(dialog.locator("h2")).to_have_text("Turn off · Publish")
     expect(dialog.locator("li").first).to_have_text(
@@ -209,9 +216,9 @@ def test_the_documents_are_asked_for_at_once_after_a_change(served, page):
     expect(dialog.locator(".ce-outcome li").first).to_have_text("Publish is off.")
     expect(switch).to_have_attribute("aria-checked", "false")
     expect(page.locator("#jobs tr[data-job=publish]")).to_contain_text("off")
-    [sent] = [moment for path, moment in asked if path == "/api/requests"]
+    [done] = answered
     for path in ("/api/day", "/api/jobs/publish"):
-        assert any(0 < moment - sent < 1.5 for found, moment in asked if found == path), path
+        assert any(0 <= moment - done < 0.5 for found, moment in asked if found == path), path
 
 
 # ---------------------------------------------------------------- the job pane
@@ -298,6 +305,32 @@ def test_back_to_all_jobs_and_a_line_of_the_job_list(served, page):
     expect(page.locator("#pane-name")).to_have_text("Download")
     assert page.url.endswith("#job=download")
     expect(page.locator(".ce-row[data-job=download]")).to_have_class(SELECTED)
+
+
+def test_a_job_that_is_not_there_has_a_pane_that_says_so(served, page, page_errors):
+    url, _, _ = served
+    page.goto(f"{url}#job=nothing")
+    expect(page.locator("#pane")).to_be_visible()
+    expect(page.locator("#pane-error")).to_have_text("There is no such job.")
+    expect(page.locator("#pane-cols")).to_be_hidden()
+    expect(page.locator("#pane-head-act")).to_be_hidden()
+    # the browser logs the 404 itself, and only that
+    assert len(page_errors) == 1 and "404" in page_errors[0]
+    page_errors.clear()
+
+
+def test_a_running_row_is_kept_through_updates(served, page):
+    url, clock, _ = served
+    page.goto(url)
+    row = page.locator(".ce-row[data-job=refresh]")
+    running = row.locator(".ce-bar.ce-run")
+    expect(running).to_have_count(1)
+    row.evaluate("row => { row.dataset.marker = 'kept'; }")
+    length = running.evaluate(LENGTH)
+    clock.advance(minutes=10)
+    asks(page, 3)
+    expect(row).to_have_attribute("data-marker", "kept")
+    assert running.evaluate(LENGTH) > length
 
 
 def test_the_usual_length_is_a_label_and_its_value(served, page):
