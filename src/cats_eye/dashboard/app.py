@@ -9,6 +9,7 @@ The rules hold for every answer, the files under /static/ and the errors include
   its text or a traceback."""
 
 import hmac
+import sqlite3
 from datetime import date, tzinfo
 from pathlib import Path, PurePosixPath
 
@@ -16,13 +17,25 @@ from flask import Flask, Response, abort, render_template, request
 from flask.typing import ResponseReturnValue
 from werkzeug.exceptions import HTTPException
 
-from cats_eye import db, logs
+from cats_eye import ask, db, logs, said, store, whatif
 from cats_eye.clock import Clock
-from cats_eye.dashboard import HOST, day
+from cats_eye.dashboard import HOST, day, pane
+from cats_eye.model import Request
 
 TOKEN_HEADER = "X-Cats-Eye-Token"
 FAILED = "Something went wrong. The dashboard log has details."
 NOT_A_DAY = "The day must be a date written as YYYY-MM-DD."
+NO_SUCH_JOB = "There is no such job."
+# The page's six controls; Run again is Run now with the jobs after it.
+PAGE_KINDS = frozenset({"run_now", "skip", "move", "stop", "on", "off"})
+PAGE_WAIT_S = 5.0  # how long a control waits for a running scheduler to answer
+NOT_A_REQUEST = 'The request must be an object with "kind", "job" and "args".'
+# The arguments each control may send, with the type of each.
+_PAGE_ARGS: dict[str, dict[str, type]] = {
+    "run_now": {"with_followers": bool},
+    "move": {"to": str, "from": str},
+}
+_PAGE_BODY = frozenset({"kind", "job", "args"})
 _EVERY_ANSWER = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
@@ -46,6 +59,33 @@ def _named(host: str, port: int) -> str:
 def _same(given: str, token: str) -> bool:
     # As bytes: compare_digest refuses text that is not ASCII, and a header can hold any.
     return hmac.compare_digest(given.encode(), token.encode())
+
+
+def _page_request(body: object) -> Request | str:
+    """The request one of the page's controls sends, or why the body is not one (a sentence).
+    Only its shape is checked: what its values mean, a time included, is for the rules."""
+    if not isinstance(body, dict) or not body.keys() <= _PAGE_BODY:
+        return NOT_A_REQUEST
+    kind, job, args = body.get("kind"), body.get("job"), body.get("args", {})
+    if not isinstance(kind, str) or kind not in PAGE_KINDS:
+        return f"The kind must be one of {', '.join(sorted(PAGE_KINDS))}."
+    if not isinstance(job, str):
+        return "The job must be a text."
+    if not isinstance(args, dict):
+        return "The args must be an object."
+    allowed = _PAGE_ARGS.get(kind, {})
+    for name, value in args.items():
+        if name not in allowed:
+            return f'{kind} takes no argument "{name}".'
+        if not isinstance(value, allowed[name]):
+            kept = "true or false" if allowed[name] is bool else "a time written as HH:MM"
+            return f"{name} must be {kept}."
+    return Request(kind, job, dict(args))
+
+
+def _name(conn: sqlite3.Connection, key: str) -> str:
+    job = store.get_job(conn, key)
+    return key if job is None else job.name
 
 
 def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, boot: str) -> Flask:
@@ -124,5 +164,54 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             return {"error": str(refused)}, 400
         finally:
             conn.close()
+
+    @app.get("/api/jobs/<key>")
+    def job_pane(key: str) -> ResponseReturnValue:
+        """The job pane's document; 404 for a key that is no job."""
+        now = clock.now()
+        conn = db.connect(home)
+        try:
+            found = pane.document(conn, key, now, tz, live=ask.scheduler_is_live(conn, now))
+        finally:
+            conn.close()
+        if found is None:
+            return {"error": NO_SUCH_JOB}, 404
+        return found
+
+    @app.post("/api/preview")
+    def preview() -> ResponseReturnValue:
+        """What a control would do if it were sent now (`whatif.preview`): the rules' refusal, or
+        the lines. Nothing is written."""
+        asked = _page_request(request.get_json(silent=True))
+        if isinstance(asked, str):
+            return {"error": asked}, 400
+        now = clock.now()
+        conn = db.connect(home)
+        try:
+            found = whatif.preview(conn, asked, now, tz, live=ask.scheduler_is_live(conn, now))
+        finally:
+            conn.close()
+        return {"refusal": found.refusal, "lines": list(found.lines)}
+
+    @app.post("/api/requests")
+    def send_request() -> ResponseReturnValue:
+        """A control, sent as the command line sends it (`ask.send`): the outcome, and the lines of
+        `said.done` when it is done, else the sentence of `said.not_done`."""
+        asked = _page_request(request.get_json(silent=True))
+        if isinstance(asked, str):
+            return {"error": asked}, 400
+        conn = db.connect(home)
+        try:
+            before = store.load_state(conn, clock.now())
+            outcome, reason = ask.send(conn, home, asked, clock, tz, wait_s=PAGE_WAIT_S)
+            if outcome == "done":
+                after = store.load_state(conn, clock.now())
+                name = _name(conn, asked.job_key or "")
+                lines = said.done(asked, name, before, after, tz)
+            else:
+                lines = [said.not_done(asked, outcome, reason)[0]]
+        finally:
+            conn.close()
+        return {"outcome": outcome, "lines": lines}
 
     return app

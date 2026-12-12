@@ -698,3 +698,34 @@ def test_a_second_move_of_the_same_run_replaces_the_first():
     )
     w.to(local(11))
     assert [(r.due_at, r.state) for r in w.runs("build")] == [(local(11), "running")]
+
+
+# ---------------------------------------------------------------- what the page asks of the rules
+
+
+def test_move_refusal_is_the_reason_move_gives():
+    w = World(
+        job("build", start=at("08:45")),
+        job("load", start=after("build")),
+        job("hand"),
+        job("night", start=at("22:00")),
+        start=local(8),
+    )
+    w.to(local(9))  # build's 8:45 run has started, so it has no run left today
+    for key in ("hand", "load", "build", "nobody"):
+        refusal = rules.move_refusal(w.state, key, w.now, LA)
+        assert refusal is not None and refusal == w.request("move", key, to="23:00"), key
+    assert rules.move_refusal(w.state, "night", w.now, LA) is None
+
+
+def test_runs_to_come_today():
+    w = World(job("build", start=at("08:45", "12:00")), job("hand"), start=local(8))
+    assert rules.runs_to_come_today(w.state, "build", w.now, LA) == {
+        local(8, 45): local(8, 45),
+        local(12): local(12),
+    }
+    assert w.request("move", "build", to="13:00") is None  # the 8:45 run
+    w.to(local(12, 30))  # the 12:00 run has started; the 8:45 run waits for 1:00 PM
+    assert rules.runs_to_come_today(w.state, "build", w.now, LA) == {local(8, 45): local(13)}
+    assert rules.runs_to_come_today(w.state, "hand", w.now, LA) == {}
+    assert rules.runs_to_come_today(w.state, "nobody", w.now, LA) == {}

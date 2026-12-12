@@ -230,22 +230,33 @@ def _run_entry(run: Run, job: str, tz: tzinfo) -> Entry:
     if run.state in ACTIVE:
         moment = run.started_at or run.due_at
         return Entry(
-            run.job_key, job, moment, Row(show_time(moment, tz), job, WORDS[run.state]), run, None
+            run.job_key, job, moment, Row(show_time(moment, tz), job, run_words(run)), run, None
         )
     moment, row = _ended_row(run, job, tz)
     return Entry(run.job_key, job, moment, row, run, None)
 
 
-def _ended_row(run: Run, job: str, tz: tzinfo) -> tuple[datetime | None, Row]:
+def run_words(run: Run) -> str:
+    """A run in words when there is no plan item for it. One still going: its state. One that
+    ended: its state, with the reason when it never started, else with how long it took."""
     words = WORDS[run.state]
+    if run.state in ACTIVE:
+        return words
     if run.started_at is None:
-        what = f"{words}: {run.reason}" if run.reason else words
-        return run.due_at, Row(show_time(run.due_at, tz), job, what)
+        return f"{words}: {run.reason}" if run.reason else words
     if run.ended_at is None:
-        return run.started_at, Row(show_time(run.started_at, tz), job, words)
-    span = f"{show_time(run.started_at, tz)} to {show_time(run.ended_at, tz)}"
+        return words
     length = durations.show(max(0, int((run.ended_at - run.started_at).total_seconds())))
-    return run.started_at, Row(span, job, f"{words} ({length})")
+    return f"{words} ({length})"
+
+
+def _ended_row(run: Run, job: str, tz: tzinfo) -> tuple[datetime | None, Row]:
+    if run.started_at is None:
+        return run.due_at, Row(show_time(run.due_at, tz), job, run_words(run))
+    if run.ended_at is None:
+        return run.started_at, Row(show_time(run.started_at, tz), job, run_words(run))
+    span = f"{show_time(run.started_at, tz)} to {show_time(run.ended_at, tz)}"
+    return run.started_at, Row(span, job, run_words(run))
 
 
 def _plan_row(item: forecast.PlanItem, job: str, tz: tzinfo) -> tuple[datetime | None, Row]:
