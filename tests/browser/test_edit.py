@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from cats_eye import db, doctor, jobsfile, mail, store
+from cats_eye.model import Job
 from tests.builders import LA, local
 from tests.cli_helpers import morning_in_the_database
 from tests.dash_helpers import served_from
@@ -42,6 +43,32 @@ def saved_from_the_dialog(page: "Page", first_line: str, outcome: str) -> None:
     dialog.get_by_role("button", name="Do it").click()
     expect(dialog.locator(".ce-outcome li")).to_have_text([outcome])
     dialog.get_by_role("button", name="Close").click()
+
+
+def stored(home: Path, key: str, entry: dict[str, Any]) -> Job:
+    """The job `key` is changed to this jobs-file entry in the database (as if it had been loaded);
+    gives it as stored."""
+    with closing(db.connect(home)) as conn:
+        state = store.load_state(conn, local(9, 30))
+        was = state.jobs[key]
+        job = replace(jobsfile.job_from_dict(key, entry), on_since=was.on_since)
+        with db.transaction(conn):
+            store.save_state(
+                conn, state, replace(state, jobs={**state.jobs, key: job}), local(9, 30)
+            )
+        found = store.get_job(conn, key)
+    assert found is not None
+    return found
+
+
+def saved_unchanged(page: "Page", home: Path, key: str, before: Job) -> None:
+    """Save the form as it is filled; the job's settings are the same as `before`."""
+    page.get_by_role("button", name="Save").click()
+    saved_from_the_dialog(page, f"{before.name} will be saved.", f"{before.name} is saved.")
+    with closing(db.connect(home)) as conn:
+        after = store.get_job(conn, key)
+    assert after is not None
+    assert after.changed_on_page and replace(after, changed_on_page=False) == before
 
 
 def test_adding_a_job(served, page):
@@ -165,14 +192,7 @@ def test_every_setting_comes_back_as_it_was(served, page):
     }
     with closing(db.connect(home)) as conn:
         store.replace_shared(conn, {"bi-token": None, "mail": None, "spare": None})
-        state = store.load_state(conn, local(9, 30))
-        was = state.jobs["publish"]
-        publish = replace(jobsfile.job_from_dict("publish", entry), on_since=was.on_since)
-        with db.transaction(conn):
-            store.save_state(
-                conn, state, replace(state, jobs={**state.jobs, "publish": publish}), local(9, 30)
-            )
-        before = store.get_job(conn, "publish")
+    before = stored(home, "publish", entry)
     page.goto(f"{url}/jobs/publish/edit")
     expect(page.locator("#f-command")).to_have_value("python publish.py")
     expect(page.locator("input[name=start][value=every]")).to_be_checked()
@@ -181,12 +201,43 @@ def test_every_setting_comes_back_as_it_was(served, page):
     expect(page.locator("input[name=check][value=command]")).to_be_checked()
     expect(page.locator("input[name=shares][value=spare]")).not_to_be_checked()
     assert sorted(page.locator("#f-env").input_value().splitlines()) == ["LEVEL=2", "MODE=full"]
-    page.get_by_role("button", name="Save").click()
-    saved_from_the_dialog(page, "Publish will be saved.", "Publish is saved.")
-    with closing(db.connect(home)) as conn:
-        after = store.get_job(conn, "publish")
-    assert before is not None and after is not None
-    assert after.changed_on_page and replace(after, changed_on_page=False) == before
+    saved_unchanged(page, home, "publish", before)
+
+
+def test_an_at_start_on_some_days_comes_back_as_it_was(served, page):
+    url, _, home = served
+    before = stored(
+        home,
+        "publish",
+        {
+            "name": "Publish",
+            "command": "true",
+            "folder": ".",
+            "start": {"at": ["08:30", "13:15"], "days": ["mon", "wed"]},
+        },
+    )
+    page.goto(f"{url}/jobs/publish/edit")
+    expect(page.locator("input[name=start][value=at]")).to_be_checked()
+    expect(page.locator("#f-at")).to_have_value("08:30, 13:15")
+    saved_unchanged(page, home, "publish", before)
+
+
+def test_an_after_start_that_runs_either_way_comes_back_as_it_was(served, page):
+    url, _, home = served
+    before = stored(
+        home,
+        "report",
+        {
+            "name": "Report",
+            "command": "true",
+            "folder": ".",
+            "start": {"after": "publish", "only_if": "either_way"},
+        },
+    )
+    page.goto(f"{url}/jobs/report/edit")
+    expect(page.locator("input[name=start][value=after]")).to_be_checked()
+    expect(page.locator("input[name=only-if][value=either_way]")).to_be_checked()
+    saved_unchanged(page, home, "report", before)
 
 
 def test_a_mistake_is_shown_on_the_form(served, page):
