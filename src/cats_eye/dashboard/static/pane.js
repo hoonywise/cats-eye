@@ -15,6 +15,7 @@ let drawn = {}; // each part of that document as text, as it was drawn
 let focusHeading = false; // the pane was chosen by a click or a key
 let focusWhenNamed = false; // the heading takes the focus once it says the name
 let typedTime = false; // the person has typed in the time field since the pane opened
+let pickedRun = null; // the "from" of the run the person picked in "which run", kept even when it is no longer offered
 
 function byId(id) {
   return document.getElementById(id);
@@ -54,6 +55,7 @@ export function sync() {
   shown = null;
   drawn = {};
   typedTime = false;
+  pickedRun = null;
   byId("pane-name").textContent = "";
   byId("pane-state").textContent = "";
   byId("pane-error").hidden = true;
@@ -208,7 +210,8 @@ function requestOf(button) {
   }
   if (control === "move") {
     const args = { to: byId("pane-move-to").value };
-    if (shown.moves.length > 1) args.from = byId("pane-move-from").value;
+    // The run the person picked, even when it has started since; else the run shown.
+    args.from = pickedRun ?? byId("pane-move-from").value;
     return { kind: "move", args };
   }
   return { kind: control, args: {} };
@@ -221,7 +224,10 @@ byId("pane").addEventListener("click", (event) => {
   ask(`${name} · ${shown.name}`, { ...requestOf(button), job: shown.key });
 });
 byId("pane-back").addEventListener("click", leave);
-byId("pane-move-from").addEventListener("change", startTime);
+byId("pane-move-from").addEventListener("change", () => {
+  pickedRun = byId("pane-move-from").value;
+  startTime();
+});
 byId("pane-move-to").addEventListener("input", () => {
   typedTime = true;
 });

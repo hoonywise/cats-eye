@@ -465,6 +465,31 @@ def test_move_takes_the_run_chosen_and_a_time_in_5_minute_steps(served, page):
     expect(page.locator("#pane-today li")).to_have_text(["Its 6:00 PM run is moved to 7:00 PM."])
 
 
+def test_move_keeps_the_run_the_person_chose(served, page):
+    url, _, _ = served
+    offered: dict[str, str | None] = {"only": None}
+
+    def change(doc: dict[str, Any]) -> None:
+        if offered["only"] is not None:  # the 12:00 PM run has started since
+            doc["moves"] = [m for m in doc["moves"] if m["from"] == offered["only"]]
+
+    rewritten(page, "**/api/jobs/download", change)
+    open_pane(page, url, "download")
+    which, to = page.locator("#pane-move-from"), page.locator("#pane-move-to")
+    expect(which.locator("option")).to_have_text(["12:00 PM", "6:00 PM"])
+    which.select_option("12:00")
+    to.fill("13:00")
+    offered["only"] = "18:00"
+    expect(which.locator("option")).to_have_text(["6:00 PM"], timeout=10000)
+    with page.expect_request("**/api/preview") as sent:
+        the_dialog(page, "move")
+    assert sent.value.post_data_json == {
+        "kind": "move",
+        "job": "download",
+        "args": {"to": "13:00", "from": "12:00"},
+    }
+
+
 def test_move_with_one_run_or_none_left_offers_no_choice(served, page):
     url, _, _ = served
     open_pane(page, url, "publish")
