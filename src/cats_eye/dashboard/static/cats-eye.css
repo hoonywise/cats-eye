@@ -937,3 +937,122 @@ textarea.ce-field {
   align-items: center;
   margin-top: 6px;
 }
+
+/* The settings page: a part for each setting, each its own section. */
+.ce-settings {
+  max-width: 900px;
+}
+
+.ce-address {
+  margin: 0 0 14px;
+}
+
+.ce-address a {
+  color: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.ce-set {
+  border-top: 1px solid var(--grid);
+  padding-top: 10px;
+}
+
+.ce-set h2 {
+  margin-bottom: 4px;
+}
+
+.ce-set p {
+  margin: 0 0 6px;
+}
+
+.ce-set .ce-seg {
+  margin-bottom: 4px;
+}
+
+.ce-waiting {
+  color: var(--ink2);
+}
+
+.ce-said li {
+  border-left: 4px solid var(--good);
+  padding-left: 8px;
+}
+
+/* The shared things: their rows are not chosen by a click, as the jobs' are. */
+.ce-shared {
+  margin-bottom: 10px;
+}
+
+.ce-shared tbody tr {
+  cursor: default;
+}
+
+.ce-shared-key {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 400;
+}
+
+.ce-used-by {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+
+.ce-used-by.ce-unused {
+  color: var(--ink2);
+}
+
+.ce-shared-acts {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.ce-add label {
+  white-space: nowrap;
+}
+
+/* Only for a screen reader: a column's header with nothing to show. */
+.ce-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* doctor's checks: each line with its level as a word and a symbol, and the level's colour. */
+.ce-checks {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ce-check {
+  padding: 4px 0;
+  border-bottom: 1px solid var(--grid);
+}
+
+.ce-level {
+  display: inline-block;
+  min-width: 4.5em;
+  font-weight: 600;
+}
+
+.ce-check.ok .ce-level::before {
+  content: "✓ ";
+  color: var(--good);
+}
+
+.ce-check.warn .ce-level::before {
+  content: "! ";
+  color: var(--warn);
+}
+
+.ce-check.fail .ce-level::before {
+  content: "✕ ";
+  color: var(--crit);
+}

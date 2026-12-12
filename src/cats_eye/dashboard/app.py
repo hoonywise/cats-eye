@@ -18,9 +18,22 @@ from flask import Flask, Response, abort, render_template, request
 from flask.typing import ResponseReturnValue
 from werkzeug.exceptions import HTTPException
 
-from cats_eye import ask, db, jobsfile, logs, rules, said, store, today, whatif
+from cats_eye import (
+    ask,
+    db,
+    doctor,
+    jobsfile,
+    logs,
+    mail,
+    rules,
+    said,
+    secrets,
+    store,
+    today,
+    whatif,
+)
 from cats_eye.clock import Clock, show
-from cats_eye.dashboard import HOST, day, forms, pane
+from cats_eye.dashboard import HOST, address, day, forms, pane
 from cats_eye.model import WORDS, Job, Request, RunState
 
 TOKEN_HEADER = "X-Cats-Eye-Token"
@@ -35,9 +48,11 @@ OUTPUT_EMPTY = (
 OUTPUT_NONE = "No output is kept for this try."
 OUTPUT_UNREADABLE = "The output of this try could not be read."
 OUTPUT_NOT_YET = "Nothing printed yet."  # the try running now: its file is empty or not made yet
-# The page's six controls (Run again is Run now with the jobs after it), and the job form's
-# Save and Remove.
-PAGE_KINDS = frozenset({"run_now", "skip", "move", "stop", "on", "off", "save_job", "remove_job"})
+# The page's six controls (Run again is Run now with the jobs after it), the job form's Save and
+# Remove, and the settings page's shared things.
+PAGE_KINDS = frozenset(
+    {"run_now", "skip", "move", "stop", "on", "off", "save_job", "remove_job", "set_shared"}
+)
 PAGE_WAIT_S = 5.0  # how long a control waits for a running scheduler to answer
 NOT_A_REQUEST = 'The request must be an object with "kind", "job" and "args".'
 # The arguments each control may send, with the type of each.
@@ -46,10 +61,16 @@ _PAGE_ARGS: dict[str, dict[str, type]] = {
     "move": {"to": str, "from": str},
     "save_job": {"job": dict, "new": bool},
     "remove_job": {},
+    "set_shared": {"things": dict},
 }
 # How each type of argument is said in the sentence that refuses another type.
 _KEPT_AS = {bool: "true or false", dict: "an object", str: "a time written as HH:MM"}
 _PAGE_BODY = frozenset({"kind", "job", "args"})
+NOT_MAIL_SETTINGS = (
+    'The mail settings must be an object with "server", "port", "user", "from", "to" and '
+    '"password".'
+)
+_MAIL_BODY = frozenset({"server", "port", "user", "from", "to", "password"})
 _EVERY_ANSWER = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
@@ -94,6 +115,52 @@ def _page_request(body: object) -> Request | str:
         if not isinstance(value, allowed[name]):
             return f"{name} must be {_KEPT_AS[allowed[name]]}."
     return Request(kind, job, dict(args))
+
+
+def _mail_form(body: object) -> tuple[mail.Settings, str] | str:
+    """The mail settings the settings page sends, read as `mail set` reads them, and the password
+    ("" when none was given); or the sentence that refuses them. "user" and "password" may be
+    null or left out."""
+    if not isinstance(body, dict) or not body.keys() <= _MAIL_BODY:
+        return NOT_MAIL_SETTINGS
+    server, sender, to = body.get("server"), body.get("from"), body.get("to")
+    user, password = body.get("user"), body.get("password")
+    if not (isinstance(server, str) and isinstance(sender, str) and isinstance(to, str)):
+        return NOT_MAIL_SETTINGS
+    if not (isinstance(user, str | None) and isinstance(password, str | None)):
+        return NOT_MAIL_SETTINGS
+    port = body.get("port")
+    if not isinstance(port, int) or isinstance(port, bool):
+        return mail.BAD_PORT
+    try:
+        return mail.read(server, port, user, sender, to), password or ""
+    except ValueError as refused:  # its text is a sentence made to be shown
+        return str(refused)
+
+
+def _mail_document(settings: mail.Settings) -> dict[str, Any]:
+    """The saved mail settings as the settings page shows them: the password only as whether one
+    is stored."""
+    return {
+        "server": settings.server,
+        "port": settings.port,
+        "user": settings.user,
+        "from": settings.sender,
+        "to": ", ".join(settings.to),
+        "password": mail.password_words(),
+    }
+
+
+def _shared_document(things: dict[str, str | None], jobs: dict[str, Job]) -> list[dict[str, Any]]:
+    """Each shared thing with its name (or null) and the names of the jobs that share it."""
+    return [
+        {
+            "key": key,
+            "name": name,
+            "used_by": [job.name for job in jobs.values() if key in job.shares],
+        }
+        for key, name in things.items()
+    ]
 
 
 def _name(conn: sqlite3.Connection, key: str) -> str:
@@ -164,6 +231,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
     log = logs.setup(home, "dashboard")
     app = Flask(__name__)
     app.debug = False  # never on, whatever FLASK_DEBUG says
+    app.config["CHECKS"] = doctor.checks  # a test puts a stand-in here
     hosts = {_named(name, port) for name in (HOST, "localhost")}
     origins = {f"http://{host}" for host in hosts}
 
@@ -395,5 +463,82 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         finally:
             conn.close()
         return {"outcome": outcome, "lines": lines}
+
+    # ------------------------------------------------------------ settings
+    # The mail password never leaves the server: no answer, page or log line holds it, and the
+    # mail routes log nothing from the request. A failure of the password store or the mail server
+    # is answered and logged only by its safe sentence.
+
+    @app.get("/settings")
+    def settings_page() -> str:
+        """The settings page: a shell `settings.js` fills from the settings document."""
+        return render_template("settings.html", address=address(port), labels=doctor.LABELS)
+
+    @app.get("/api/settings")
+    def settings_document() -> ResponseReturnValue:
+        """The saved mail settings (null when mail is not set up), the shared things and who uses
+        them, and the dashboard's address."""
+        conn = db.connect(home)
+        try:
+            with store.one_reading(conn):
+                saved = mail.load(conn)
+                things, jobs = store.shared(conn), store.jobs(conn)
+        finally:
+            conn.close()
+        return {
+            "mail": None if saved is None else _mail_document(saved),
+            "shared": _shared_document(things, jobs),
+            "address": address(port),
+        }
+
+    @app.post("/api/settings/mail")
+    def save_mail() -> ResponseReturnValue:
+        """Save the mail settings, as `mail set` does: a password given is put in the password
+        store first; with none given, the one stored is kept, and there must be one. A refusal
+        is a 400 with its sentence, and nothing is saved."""
+        form = _mail_form(request.get_json(silent=True))
+        if isinstance(form, str):
+            return {"error": form}, 400
+        settings, password = form
+        if password:
+            try:
+                secrets.put(mail.PASSWORD_NAME, password)
+            except secrets.Unavailable as error:
+                log.error("mail settings: the password was not saved (%s)", error)
+                return {"error": f"The password was not saved: {error}."}, 400
+        else:
+            try:
+                stored = secrets.get(mail.PASSWORD_NAME)
+            except secrets.Unavailable as error:
+                log.error("mail settings: the stored password cannot be checked (%s)", error)
+                why = f"The stored password cannot be checked ({error}), so nothing was changed."
+                return {"error": why}, 400
+            if not stored:
+                return {"error": mail.NO_PASSWORD}, 400
+        conn = db.connect(home)
+        try:
+            mail.save(conn, settings)
+        finally:
+            conn.close()
+        return {"ok": True, "lines": [f"Mail is set up to send from {settings.sender}."]}
+
+    @app.post("/api/settings/mail/test")
+    def test_mail() -> ResponseReturnValue:
+        """Send the test email with the saved settings, as `mail test` does."""
+        conn = db.connect(home)
+        try:
+            sent, sentence = mail.send_test(conn)
+        finally:
+            conn.close()
+        if not sent:
+            log.warning("mail test: %s", sentence)
+        return {"ok": sent, "lines": [sentence]}
+
+    @app.post("/api/settings/checks")
+    def run_checks() -> ResponseReturnValue:
+        """doctor's checks, each with its level and its text as doctor words it. A POST: they
+        write a probe to the password store and sign in to the mail server."""
+        found = app.config["CHECKS"](home, clock)
+        return {"checks": [{"level": result.level, "text": result.text} for result in found]}
 
     return app

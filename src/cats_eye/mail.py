@@ -1,6 +1,7 @@
 """Mail settings and sending. The password lives only in the password store, under the name
 `mail`: it is never in the database, a log line, an error text or anything printed."""
 
+import re
 import smtplib
 import sqlite3
 import ssl
@@ -12,6 +13,14 @@ from typing import Any
 from cats_eye import db, secrets, store
 
 PASSWORD_NAME = "mail"
+NO_SERVER = "Give the name of the mail server."
+BAD_PORT = "The port must be a number from 1 to 65535."
+NO_RECIPIENT = "Give at least one address to send to."
+NO_PASSWORD = "No password was given, so nothing was changed."
+TEST_SUBJECT = "cats-eye: test"
+TEST_BODY = "This is a test from cats-eye."
+
+_ADDRESS = re.compile(r"[^@\s]+@[^@\s]+")
 
 
 class NotSetUp(Exception):
@@ -29,6 +38,24 @@ class Settings:
     user: str
     sender: str
     to: tuple[str, ...]
+
+
+def read(server: str, port: int, user: str | None, sender: str, to: str) -> Settings:
+    """The settings as `mail set` and the settings page give them: `to` is one or more addresses
+    separated by commas, and the sign-in name is the sender's address when none is given. Raises
+    ValueError with a sentence both can show when a part is missing or is not an address."""
+    server, sender = server.strip(), sender.strip()
+    if not server:
+        raise ValueError(NO_SERVER)
+    if not 1 <= port <= 65535:
+        raise ValueError(BAD_PORT)
+    recipients = tuple(part.strip() for part in to.split(",") if part.strip())
+    if not recipients:
+        raise ValueError(NO_RECIPIENT)
+    for address in (sender, *recipients):
+        if not _ADDRESS.fullmatch(address):
+            raise ValueError(f"{address!r} is not an email address, so nothing was changed.")
+    return Settings(server, port, (user or "").strip() or sender, sender, recipients)
 
 
 def load(conn: sqlite3.Connection) -> Settings | None:
@@ -144,6 +171,15 @@ def check_sign_in(
     _session(settings, password, 15, smtp, None)
 
 
+def password_words() -> str:
+    """Whether the mail password is stored, in words: `stored`, `not stored`, or `cannot be
+    checked (<why>)` with the password store's safe sentence. Never the password."""
+    try:
+        return "stored" if secrets.get(PASSWORD_NAME) else "not stored"
+    except secrets.Unavailable as error:
+        return f"cannot be checked ({error})"
+
+
 def send_now(
     conn: sqlite3.Connection,
     subject: str,
@@ -157,3 +193,17 @@ def send_now(
     if settings is None or not password:
         raise NotSetUp("mail is not set up")
     send(settings, password, subject, body, smtp=smtp)
+
+
+def send_test(conn: sqlite3.Connection) -> tuple[bool, str]:
+    """Send the test email with the saved settings and the stored password, as `mail test` does:
+    whether it was sent, and the sentence to say. A reason is the safe sentence of a SendFailed,
+    a NotSetUp or a `secrets.Unavailable`; any other error is named by its class alone."""
+    try:
+        settings = load(conn)
+        send_now(conn, TEST_SUBJECT, TEST_BODY)
+    except Exception as error:
+        safe = (SendFailed, NotSetUp, secrets.Unavailable)
+        return False, f"Not sent: {error if isinstance(error, safe) else type(error).__name__}."
+    recipients = ", ".join(settings.to) if settings else ""
+    return True, f"Sent a test email to {recipients}."

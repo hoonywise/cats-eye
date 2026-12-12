@@ -1,16 +1,20 @@
 """The job form in a real browser: add a job, change one from its pane, a mistake shown on the
-form, and removing a job."""
+form, and removing a job. And the settings page: mail, the shared things, the theme and the
+checks."""
 
 import re
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from cats_eye import db, jobsfile, store
-from tests.builders import local
+from cats_eye import db, doctor, jobsfile, mail, store
+from tests.builders import LA, local
+from tests.cli_helpers import morning_in_the_database
+from tests.dash_helpers import served_from
+from tests.helpers import FakeSMTP
 
 expect: Any = pytest.importorskip("playwright.sync_api").expect
 
@@ -255,3 +259,153 @@ def test_a_new_job_has_no_remove(served, page):
     page.goto(f"{url}/jobs/new")
     expect(page.locator("#f-key")).to_be_editable()
     expect(page.get_by_role("button", name="Remove this job")).to_have_count(0)
+
+
+# ---------------------------------------------------------------- the settings page
+
+
+@dataclass
+class Settings:
+    """What `settings_served` gives: the dashboard's address and data folder, the stand-in mail
+    server, and the results the checks gave the last time they ran."""
+
+    url: str
+    home: Path
+    smtp: FakeSMTP
+    checked: list[doctor.Result]
+
+
+@pytest.fixture
+def settings_served(home, fake_keyring, monkeypatch):
+    """The morning, with mail set up and its password stored, the shared things bi-token (named
+    "BI token", shared by Publish and Refresh) and spare (no name, no job), served by a real
+    dashboard whose checks are doctor's with stand-ins for its commands, its platform and its
+    mail server. Nothing reaches a mail server: smtplib.SMTP is the stand-in too."""
+    from cats_eye.dashboard import app as app_module
+
+    smtp = FakeSMTP()
+    monkeypatch.setattr("smtplib.SMTP", smtp.factory)
+    checked: list[doctor.Result] = []
+
+    def no_command(args):
+        raise AssertionError(f"doctor ran {args!r}")
+
+    def checks(given_home, clock):
+        found = doctor.checks(
+            given_home, clock, tz=LA, run=no_command, platform="linux", smtp=smtp.factory
+        )
+        checked[:] = found
+        return found
+
+    made_by = app_module.create_app
+
+    def create_app(*args, **kwargs):
+        made = made_by(*args, **kwargs)
+        made.config["CHECKS"] = checks
+        return made
+
+    monkeypatch.setattr(app_module, "create_app", create_app)
+    with closing(morning_in_the_database(home)) as conn:
+        mail.save(conn, mail.read("mail.example", 587, None, "a@example.com", "b@example.com"))
+        store.replace_shared(conn, {"bi-token": "BI token", "spare": None})
+    fake_keyring.stored[("cats-eye", "mail")] = "s3cret-xyz"
+    with served_from(home) as (url, _, _):
+        yield Settings(url, home, smtp, checked)
+
+
+def test_the_settings_page(settings_served, page):
+    served = settings_served
+    page.goto(served.url)
+    page.get_by_role("link", name="Settings").click()
+    expect(page).to_have_url(re.compile(r"/settings$"))
+    expect(page.locator("#address")).to_have_text(served.url)
+    expect(page.locator("main section")).to_have_count(4)
+    for title in ("Mail", "Shared things", "Theme", "Checks"):
+        expect(page.get_by_role("heading", name=title, exact=True)).to_be_visible()
+    expect(page.locator("#m-server")).to_have_value("mail.example")
+    expect(page.locator("#m-password")).to_have_value("")  # though one is stored
+    expect(page.locator("#m-password-state")).to_have_text("stored")
+    assert "s3cret-xyz" not in page.content()
+
+    page.get_by_role("button", name="Dark").click()
+    expect(page.locator("html")).to_have_attribute("data-theme", "dark")
+
+    page.get_by_role("button", name="Run the checks").click()
+    lines = page.locator("#checks-list li")
+    expect(lines.first).to_be_visible()
+    expect(page.locator("#checks-waiting")).to_be_hidden()
+    expect(lines).to_have_text(
+        [f"{doctor.LABELS[result.level]} {result.text}" for result in served.checked]
+    )
+    for line in lines.all_text_contents():
+        assert re.match(r"(ok|WARN|FAIL) ", line)
+
+
+def test_mail_saved_and_tested_from_the_settings_page(
+    settings_served, page, page_errors, fake_keyring
+):
+    served = settings_served
+    page.goto(f"{served.url}/settings")
+    expect(page.locator("#m-password-state")).to_have_text("stored")
+    page.fill("#m-from", "nope")
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("#mail-error")).to_have_text(
+        "'nope' is not an email address, so nothing was changed."
+    )
+    page_errors.clear()  # the refusal's 400, which the browser logs
+    page.fill("#m-from", "a@example.com")
+    page.fill("#m-to", "b@example.com, c@example.com")
+    page.fill("#m-password", "n3w-pass")
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("#mail-said li")).to_have_text(
+        ["Mail is set up to send from a@example.com."]
+    )
+    expect(page.locator("#mail-error")).to_be_hidden()
+    expect(page.locator("#m-password")).to_have_value("")
+    assert fake_keyring.stored[("cats-eye", "mail")] == "n3w-pass"
+    assert "n3w-pass" not in page.content()
+
+    page.get_by_role("button", name="Send a test").click()
+    expect(page.locator("#mail-said li")).to_have_text(
+        ["Sent a test email to b@example.com, c@example.com."]
+    )
+    expect(page.locator("#mail-waiting")).to_be_hidden()
+    assert served.smtp.sent is not None
+
+
+def test_shared_things_on_the_settings_page(settings_served, page):
+    served = settings_served
+    page.goto(f"{served.url}/settings")
+    in_use = page.locator("#shared-list tr[data-key=bi-token]")
+    expect(in_use.locator(".ce-used-by li")).to_have_text(["Publish", "Refresh"])
+    spare = page.locator("#shared-list tr[data-key=spare]")
+    expect(spare.locator(".ce-used-by li")).to_have_text(["No job uses it."])
+
+    spare.locator("input").fill("Spare seat")
+    spare.get_by_role("button", name="Rename").click()
+    saved_from_the_dialog(page, "The shared things will be saved.", "The shared things are saved.")
+    expect(spare.locator("input")).to_have_value("Spare seat")
+    assert shared_things(served.home) == {"bi-token": "BI token", "spare": "Spare seat"}
+
+    asked = requests_made(served.home)
+    in_use.get_by_role("button", name="Remove").click()
+    expect(page.locator("dialog[open] #ask-refusal")).to_have_text(
+        'Not possible: "bi-token" is shared by Publish, Refresh; change those jobs first.'
+    )
+    page.locator("dialog[open]").get_by_role("button", name="Close").click()
+    assert requests_made(served.home) == asked
+
+    page.fill("#s-key", "printer")
+    page.get_by_role("button", name="Add").click()
+    saved_from_the_dialog(page, "The shared things will be saved.", "The shared things are saved.")
+    expect(page.locator("#shared-list tr[data-key=printer]")).to_have_count(1)
+
+    spare.get_by_role("button", name="Remove").click()
+    saved_from_the_dialog(page, "The shared things will be saved.", "The shared things are saved.")
+    expect(spare).to_have_count(0)
+    assert shared_things(served.home) == {"bi-token": "BI token", "printer": None}
+
+
+def shared_things(home: Path) -> dict[str, str | None]:
+    with closing(db.connect(home)) as conn:
+        return store.shared(conn)
