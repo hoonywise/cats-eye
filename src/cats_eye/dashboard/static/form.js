@@ -1,13 +1,13 @@
 // The job form: a new job, or one to change or remove. It is filled from the form's document
-// (GET /api/jobs/<key>/entry, or /api/jobs/new/entry for a new job, which also makes a new job's
-// key from its name), and stays switched off until then.
+// (GET /api/jobs/<key>/entry, or /api/new-job for a new job, which also makes a new job's key
+// from its name), and stays switched off until then.
 //
 // Save builds the job's entry exactly as a jobs file holds it: lengths as written (30m), times as
 // HH:MM, days as mon, and a setting left at its default (the value the page gave its field) left
 // out. The script works out nothing else. Whether the job can be saved is the rules' answer (POST
-// /api/preview): a refusal is shown at the top of the form, one mistake a line, and nothing is
-// sent; otherwise the dialog says what saving would do and sends it on "Do it". "Remove this job"
-// goes the same way.
+// /api/preview): a refusal is shown at the top of the form, one of its mistakes a line (the
+// answer's `mistakes`; its text cannot be split into them), and nothing is sent. Otherwise the
+// dialog says what saving would do and sends it on "Do it". "Remove this job" goes the same way.
 import { get, post } from "./api.js";
 import { ask } from "./dialog.js";
 import { make } from "./dom.js";
@@ -257,9 +257,9 @@ function showMistakes(lines) {
   if (lines.length > 0) byId("form-refusal").scrollIntoView({ block: "nearest" });
 }
 
-// Asks the rules first, and shows a refusal at the top of the form, one mistake a line. Otherwise
-// the dialog says what the request would do (asking again) and sends it on "Do it"; a failure to
-// ask is left to the dialog too, which says it in its own way. True when the request was done.
+// Asks the rules first, and shows a refusal's mistakes at the top of the form, one a line.
+// Otherwise the dialog says what the request would do (asking again) and sends it on "Do it"; a
+// failure to ask is left to the dialog too, which says it in its own way. True when it was done.
 async function act(title, body) {
   if (busy) return false;
   busy = true;
@@ -271,7 +271,7 @@ async function act(title, body) {
       answer = null;
     }
     if (answer !== null && answer.refusal !== null) {
-      showMistakes(answer.refusal.split("; "));
+      showMistakes(answer.mistakes);
       return false;
     }
     showMistakes([]);
@@ -305,7 +305,7 @@ async function remove() {
 async function makeKey() {
   const name = byId("f-name").value;
   try {
-    const found = await get(`/api/jobs/new/entry?name=${encodeURIComponent(name)}`);
+    const found = await get(`/api/new-job?name=${encodeURIComponent(name)}`);
     if (!keyTyped && byId("f-name").value === name) byId("f-key").value = found.key;
   } catch {
     // not answering: the key stays as it is, and can be typed
@@ -317,7 +317,7 @@ async function makeKey() {
 async function openForm() {
   const key = encodeURIComponent(form.dataset.key);
   try {
-    doc = await get(isNew ? "/api/jobs/new/entry" : `/api/jobs/${key}/entry`);
+    doc = await get(isNew ? "/api/new-job" : `/api/jobs/${key}/entry`);
   } catch (error) {
     byId("form-error").textContent = error.message;
     byId("form-error").hidden = false;

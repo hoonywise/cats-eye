@@ -1,6 +1,8 @@
 """The requests that change one job, the shared things, or every job from a file the page has
 changed since."""
 
+import copy
+import pickle
 from dataclasses import replace
 
 import pytest
@@ -91,6 +93,43 @@ def test_every_mistake_of_an_entry_is_named():
         'report: "25:00" is not a time; use HH:MM from 00:00 to 23:59; '
         '"A" is the name of two jobs: a, report'
     )
+
+
+def test_a_jobs_file_refusal_keeps_each_mistake():
+    """Its text is every mistake joined with "; ", as always; each mistake is kept whole, though
+    the jobs file's own sentences and what was typed can hold "; " too."""
+    w = World(job("a", start=at("08:00")), start=local(7))
+    entry = {**REPORT, "name": "A", "start": {"at": ["9; 10"]}}
+    asked = Request("save_job", "report", {"job": entry, "new": True})
+    _, refused = rules.request(w.state, asked, w.now, LA, live=True)
+    assert refused == (
+        'report: "9; 10" is not a time; use HH:MM from 00:00 to 23:59; '
+        '"A" is the name of two jobs: a, report'
+    )
+    assert rules.mistakes_of(refused) == [
+        'report: "9; 10" is not a time; use HH:MM from 00:00 to 23:59',
+        '"A" is the name of two jobs: a, report',
+    ]
+    file = {"jobs": {"x": {"name": "X", "command": "true", "folder": ".", "too_long": "2x"}}}
+    _, refused = rules.request(
+        w.state, Request("load_jobs", None, {"file": file}), w.now, LA, live=True
+    )
+    assert rules.mistakes_of(refused) == [
+        "x: too_long: '2x' is not a duration; write it like 90s, 5m, 2h or 1d"
+    ]
+
+
+def test_the_mistakes_of_any_refusal():
+    """Another refusal is one mistake, whatever it holds; no refusal, none."""
+    assert rules.mistakes_of(None) == []
+    sentence = "Load starts after it; change or remove it first"
+    assert rules.mistakes_of(sentence) == [sentence]
+
+
+def test_a_refusal_copied_keeps_its_mistakes():
+    refused = rules.Refusal(['x: "9; 10" is not a time', "x: folder is missing"])
+    for again in (copy.copy(refused), pickle.loads(pickle.dumps(refused))):
+        assert again == refused and rules.mistakes_of(again) == list(refused.mistakes)
 
 
 def test_removing_a_job():

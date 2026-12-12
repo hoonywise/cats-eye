@@ -77,6 +77,23 @@ def test_the_key_typed_over_is_kept(served, page):
     expect(page.locator("#pane-name")).to_have_text("Weekly extract")
 
 
+def test_a_job_called_new_can_be_added_and_changed(served, page):
+    """Its key is "new", and its form is filled with its own entry, not a new job's."""
+    url, _, _ = served
+    page.goto(f"{url}/jobs/new")
+    page.fill("#f-name", "New")
+    expect(page.locator("#f-key")).to_have_value("new")
+    page.fill("#f-command", "python new.py")
+    page.fill("#f-folder", ".")
+    page.get_by_role("button", name="Save").click()
+    saved_from_the_dialog(page, "New will be saved.", "New is saved.")
+    expect(page).to_have_url(re.compile(r"/#job=new$"))
+    page.goto(f"{url}/jobs/new/edit")
+    expect(page.locator("#f-command")).to_have_value("python new.py")
+    expect(page.locator("#f-key")).not_to_be_editable()
+    expect(page.get_by_role("button", name="Remove this job")).to_have_count(1)
+
+
 def test_a_folder_that_does_not_exist_is_said_in_the_dialog(served, page, tmp_path):
     url, _, _ = served
     page.goto(f"{url}/jobs/new")
@@ -186,6 +203,27 @@ def test_a_mistake_is_shown_on_the_form(served, page):
     assert requests_made(home) == 0
 
 
+def test_a_mistake_that_holds_a_semicolon_is_one_line(served, page):
+    """The jobs file's sentence for a time names what was typed and holds "; " itself; each
+    mistake still has a line of its own."""
+    url, _, home = served
+    page.goto(f"{url}/jobs/report/edit")
+    expect(page.locator("#f-name")).to_have_value("Report")
+    page.check("input[name=start][value=at]")
+    page.fill("#f-at", "9;10, 25:00")
+    page.fill("#f-too-long", "2x")
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("#form-mistakes li")).to_have_text(
+        [
+            'report: "9;10" is not a time; use HH:MM from 00:00 to 23:59',
+            'report: "25:00" is not a time; use HH:MM from 00:00 to 23:59',
+            "report: too_long: '2x' is not a duration; write it like 90s, 5m, 2h or 1d",
+        ]
+    )
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    assert requests_made(home) == 0
+
+
 def test_removing_a_job(served, page):
     url, _, home = served
     page.goto(f"{url}/jobs/report/edit")
@@ -205,10 +243,9 @@ def test_a_job_another_starts_after_cannot_be_removed(served, page):
     page.goto(f"{url}/jobs/download/edit")
     expect(page.locator("#f-name")).to_have_value("Download")
     page.get_by_role("button", name="Remove this job").click()
-    refusal = page.locator("#form-refusal")
-    expect(refusal).to_be_visible()
-    expect(refusal).to_contain_text("Load starts after it")
-    expect(refusal).to_contain_text("change or remove it first")
+    expect(page.locator("#form-mistakes li")).to_have_text(
+        ["Load starts after it; change or remove it first"]  # one sentence, one line
+    )
     expect(page.locator("dialog[open]")).to_have_count(0)
     assert requests_made(home) == 0
 

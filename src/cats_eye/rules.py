@@ -643,6 +643,34 @@ def check_result(state: State, run_id: int, passed: bool, now: datetime) -> Stat
 # ---------------------------------------------------------------- requests
 
 
+class Refusal(str):
+    """A refusal that names several mistakes, as a jobs file's reading names them. Its text is
+    them joined with "; ", as any refusal is said; `mistakes` keeps each one whole, for a page to
+    show one a line. The text cannot be split back: the jobs file's own sentences, and what was
+    typed, can hold "; " too."""
+
+    mistakes: tuple[str, ...]
+
+    def __new__(cls, mistakes: Iterable[str]) -> "Refusal":
+        kept = tuple(mistakes)
+        made = super().__new__(cls, "; ".join(kept))
+        made.mistakes = kept
+        return made
+
+    def __reduce__(self) -> tuple[type["Refusal"], tuple[tuple[str, ...]]]:
+        return Refusal, (self.mistakes,)  # a copy is made from the mistakes, not from the text
+
+
+def mistakes_of(refusal: str | None) -> list[str]:
+    """The mistakes a refusal names, one a line: a `Refusal`'s own, else the refusal as one;
+    none when there is no refusal."""
+    if refusal is None:
+        return []
+    if isinstance(refusal, Refusal):
+        return list(refusal.mistakes)
+    return [refusal]
+
+
 def request(
     state: State, req: Request, now: datetime, tz: tzinfo, *, live: bool
 ) -> tuple[State, str | None]:
@@ -874,7 +902,7 @@ def _load_jobs(
     try:
         loaded = jobsfile.from_dict(file)
     except jobsfile.Problems as error:
-        return state, "; ".join(error.problems)
+        return state, Refusal(error.problems)
     entries: Mapping[str, Mapping[str, Any]] = file.get("jobs", {})  # from_dict checked them
     says_on = {key for key, entry in entries.items() if "on" in entry}
     undone = [] if anyway else _undone(state, loaded.jobs, says_on)
@@ -964,7 +992,7 @@ def _save_job(
     try:
         loaded = jobsfile.from_dict({"shared": _declared(entries.values()), "jobs": entries})
     except jobsfile.Problems as error:
-        return state, "; ".join(error.problems)
+        return state, Refusal(error.problems)
     jobs = dict(state.jobs)
     jobs[key] = replace(loaded.jobs[key], changed_on_page=True)
     state = _take_jobs(state, jobs, {key} if "on" in entry else set(), now)

@@ -18,7 +18,7 @@ from flask import Flask, Response, abort, render_template, request
 from flask.typing import ResponseReturnValue
 from werkzeug.exceptions import HTTPException
 
-from cats_eye import ask, db, jobsfile, logs, said, store, today, whatif
+from cats_eye import ask, db, jobsfile, logs, rules, said, store, today, whatif
 from cats_eye.clock import Clock, show
 from cats_eye.dashboard import HOST, day, forms, pane
 from cats_eye.model import WORDS, Job, Request, RunState
@@ -121,9 +121,9 @@ def _entry_document(conn: sqlite3.Connection, key: str) -> dict[str, Any] | None
 
 def _new_entry_document(conn: sqlite3.Connection, name: str) -> dict[str, Any]:
     """The same for a new job: an empty entry, every job's name, and the key made from `name`
-    (none without a name). "new" names the new job's own routes, so no key is made "new"."""
+    (none without a name)."""
     jobs, shared = _form_reads(conn)
-    made = forms.key_from_name(name, {*jobs, "new"}) if name.strip() else ""
+    made = forms.key_from_name(name, jobs) if name.strip() else ""
     names = {key: job.name for key, job in jobs.items()}
     return {"key": made, "entry": {}, "names": names, "shared": shared}
 
@@ -329,9 +329,10 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             return render_template("error.html", message=NO_SUCH_JOB), 404
         return job_form(key, job.name)
 
-    @app.get("/api/jobs/new/entry")
+    @app.get("/api/new-job")
     def new_job_entry() -> ResponseReturnValue:
-        """A new job's form document; `?name=` gives the key made from that name."""
+        """A new job's form document, at a path no job's key can take (`/api/jobs/new/entry` is
+        the entry of a job whose key is "new"); `?name=` gives the key made from that name."""
         conn = db.connect(home)
         try:
             return _new_entry_document(conn, request.args.get("name", ""))
@@ -353,9 +354,9 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
 
     @app.post("/api/preview")
     def preview() -> ResponseReturnValue:
-        """What a control would do if it were sent now (`whatif.preview`): the rules' refusal, or
-        the lines. Nothing is written. A job to save also has a `warning` (`forms.folder_warning`),
-        null when there is none."""
+        """What a control would do if it were sent now (`whatif.preview`): the rules' refusal with
+        the mistakes it names, one a line (`rules.mistakes_of`), or the lines. Nothing is written.
+        A job to save also has a `warning` (`forms.folder_warning`), null when there is none."""
         asked = _page_request(request.get_json(silent=True))
         if isinstance(asked, str):
             return {"error": asked}, 400
@@ -365,7 +366,11 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             found = whatif.preview(conn, asked, now, tz, live=ask.scheduler_is_live(conn, now))
         finally:
             conn.close()
-        answer: dict[str, Any] = {"refusal": found.refusal, "lines": list(found.lines)}
+        answer: dict[str, Any] = {
+            "refusal": found.refusal,
+            "mistakes": rules.mistakes_of(found.refusal),
+            "lines": list(found.lines),
+        }
         if asked.kind == "save_job":
             answer["warning"] = forms.folder_warning(asked.args.get("job", {}))
         return answer

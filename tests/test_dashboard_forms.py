@@ -119,18 +119,40 @@ def test_a_new_jobs_entry_is_empty_and_its_key_is_made_from_its_name(home):
     conn = morning_in_the_database(home)
     store.replace_shared(conn, {"bi-token": None})
     client = client_for(home)
-    assert client.get("/api/jobs/new/entry").get_json() == {
+    assert client.get("/api/new-job").get_json() == {
         "key": "",
         "entry": {},
         "names": NAMES,
         "shared": ["bi-token"],
     }
-    named = client.get("/api/jobs/new/entry", query_string={"name": "Weekly extract"})
+    named = client.get("/api/new-job", query_string={"name": "Weekly extract"})
     assert named.get_json()["key"] == "weekly-extract"
-    taken = client.get("/api/jobs/new/entry", query_string={"name": "Build"})
+    taken = client.get("/api/new-job", query_string={"name": "Build"})
     assert taken.get_json()["key"] == "build-2"
-    # "new" names this route, so a key made from a name is never "new".
-    assert client.get("/api/jobs/new/entry?name=New").get_json()["key"] == "new-2"
+    assert client.get("/api/new-job?name=New").get_json()["key"] == "new"
+
+
+def test_a_job_keyed_new_is_changed_like_any_other(home):
+    """A new job's empty entry is at a path no job's key can take, so a job whose key is "new"
+    gets its own entry and its own form."""
+    conn = morning_in_the_database(home)
+    client = client_for(home)
+    entry = {"name": "New", "command": "python new.py", "folder": "."}
+    body = {"kind": "save_job", "job": "new", "args": {"job": entry, "new": True}}
+    assert post(client, "/api/requests", body).get_json()["outcome"] == "done"
+    found = client.get("/api/jobs/new/entry")
+    assert found.status_code == 200
+    assert found.get_json() == {
+        "key": "new",
+        "entry": entry,
+        "names": NAMES,
+        "shared": [],
+    }
+    form = client.get("/jobs/new/edit").get_data(as_text=True)
+    assert 'data-key="new"' in form and 'data-new="false"' in form
+    assert 'data-new="true"' in client.get("/jobs/new").get_data(as_text=True)
+    assert client.get("/api/new-job?name=New").get_json()["key"] == "new-2"
+    assert conn.execute("SELECT COUNT(*) FROM jobs WHERE key = 'new'").fetchone()[0] == 1
 
 
 def test_the_form_pages(home):
@@ -174,8 +196,63 @@ def test_a_job_another_starts_after_cannot_be_removed(home):
     body = {"kind": "remove_job", "job": "download", "args": {}}
     assert post(client, "/api/preview", body).get_json() == {
         "refusal": "Load starts after it; change or remove it first",
+        "mistakes": ["Load starts after it; change or remove it first"],  # one sentence, one line
         "lines": [],
     }
+
+
+# ---------------------------------------------------------------- a refusal's mistakes, one a line
+
+
+def test_a_refusal_comes_with_each_of_its_mistakes(home):
+    """The page shows a refusal one mistake a line, and the dashboard gives the lines: the jobs
+    file's own sentences hold "; ", so the refusal's text cannot be split into them."""
+    morning_in_the_database(home)
+    client = client_for(home)
+    entry = {"name": "Report", "command": "true", "folder": ".", "start": {"at": ["25:00"]}}
+    asked = post(client, "/api/preview", save(entry)).get_json()
+    assert asked["mistakes"] == ['report: "25:00" is not a time; use HH:MM from 00:00 to 23:59']
+    fine = post(client, "/api/preview", save({**entry, "start": {"at": ["11:00"]}})).get_json()
+    assert fine["refusal"] is None and fine["mistakes"] == []
+
+
+def test_a_value_typed_with_a_semicolon_stays_in_one_mistake(home):
+    morning_in_the_database(home)
+    entry = {"name": "Report", "command": "true", "folder": ".", "start": {"at": ["9; 10"]}}
+    asked = post(client_for(home), "/api/preview", save(entry)).get_json()
+    assert asked["mistakes"] == ['report: "9; 10" is not a time; use HH:MM from 00:00 to 23:59']
+
+
+def test_two_mistakes_are_two_lines(home):
+    morning_in_the_database(home)
+    entry = {
+        "name": "Report",
+        "command": "true",
+        "folder": ".",
+        "start": {"at": ["25:00"]},
+        "too_long": "2x",
+    }
+    asked = post(client_for(home), "/api/preview", save(entry)).get_json()
+    assert asked["mistakes"] == [
+        'report: "25:00" is not a time; use HH:MM from 00:00 to 23:59',
+        "report: too_long: '2x' is not a duration; write it like 90s, 5m, 2h or 1d",
+    ]
+
+
+def test_a_name_and_a_command_with_a_semicolon(home):
+    """Both are saved as typed; a mistake that quotes such a name is still one line."""
+    conn = morning_in_the_database(home)
+    client = client_for(home)
+    entry = {"name": "Nightly; full", "command": "echo one; echo two", "folder": "."}
+    assert post(client, "/api/requests", save(entry, key="nightly", new=True)).get_json() == {
+        "outcome": "done",
+        "lines": ["Nightly; full is saved."],
+    }
+    nightly = store.get_job(conn, "nightly")
+    assert nightly is not None
+    assert (nightly.name, nightly.command) == ("Nightly; full", "echo one; echo two")
+    again = post(client, "/api/preview", save(entry, key="nightly-2", new=True)).get_json()
+    assert again["mistakes"] == ['"Nightly; full" is the name of two jobs: nightly, nightly-2']
 
 
 # ---------------------------------------------------------------- the page's links and fields

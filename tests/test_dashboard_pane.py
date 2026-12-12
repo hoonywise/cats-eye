@@ -64,6 +64,7 @@ def test_a_control_asks_first_and_then_acts(home):
     asked = post(client, "/api/preview", body).get_json()
     assert asked == {
         "refusal": None,
+        "mistakes": [],
         "lines": ["The next run of Publish will be skipped (Wed Dec 9, 9:00 AM)."],
     }
     assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
@@ -448,6 +449,7 @@ def test_the_routes_know_whether_the_scheduler_runs(home):
     assert client.get("/api/jobs/build").get_json()["controls"]["run_now"]["off"] == rules.NOT_LIVE
     assert post(client, "/api/preview", run_now).get_json() == {
         "refusal": rules.NOT_LIVE,
+        "mistakes": [rules.NOT_LIVE],
         "lines": [],
     }
     store.beat(conn, "scheduler", 1, local(9, 29, 30))
