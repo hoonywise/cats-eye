@@ -172,17 +172,18 @@ def test_the_checks_are_doctors_own_words(home, fake_keyring):
     assert commands != []  # doctor's commands went to the stand-in
 
 
-def test_shared_things_and_who_uses_them(home):
-    conn = morning_in_the_database(home)
-    store.replace_shared(conn, {"bi-token": "BI token", "spare": None})
+def test_shared_things_and_who_uses_them(home, fake_keyring):
+    with closing(morning_in_the_database(home)) as conn:
+        store.replace_shared(conn, {"bi-token": "BI token", "spare": None})
     assert client_for(home).get("/api/settings").get_json()["shared"] == [
         {"key": "bi-token", "name": "BI token", "used_by": ["Publish", "Refresh"]},
         {"key": "spare", "name": None, "used_by": []},
     ]
 
 
-def test_removing_a_shared_thing_in_use_is_refused(home):
+def test_removing_a_shared_thing_in_use_is_refused(home, request):
     conn = morning_in_the_database(home)
+    request.addfinalizer(conn.close)
     store.replace_shared(conn, {"bi-token": None, "spare": None})
     client = client_for(home)
     body = set_shared({"spare": None})
@@ -274,8 +275,9 @@ def test_a_test_that_fails_says_why_safely(home, fake_keyring, monkeypatch):
     assert "the mail server refused the sign-in (code 535)" in log and "s3cret-xyz" not in log
 
 
-def test_a_shared_thing_is_renamed_through_the_rules(home):
+def test_a_shared_thing_is_renamed_through_the_rules(home, request):
     conn = morning_in_the_database(home)
+    request.addfinalizer(conn.close)
     store.replace_shared(conn, {"bi-token": "BI token", "spare": None})
     client = client_for(home)
     body = set_shared({"bi-token": "BI token", "spare": "Spare seat"})
