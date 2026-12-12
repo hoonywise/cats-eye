@@ -2,11 +2,12 @@ from dataclasses import replace
 
 import pytest
 
-from cats_eye import db, rules, store
+from cats_eye import db, paths, rules, store
 from cats_eye.clock import SystemClock
-from cats_eye.dashboard import pane
+from cats_eye.dashboard import app, pane
 from cats_eye.dashboard.app import TOKEN_HEADER
 from cats_eye.model import Check
+from cats_eye.proc import Lock
 from tests.builders import LA, World, after, at, every, job, local
 from tests.cli_helpers import a_scheduler, loaded, morning_in_the_database, saved
 from tests.dash_helpers import ORIGIN, TOKEN, client_for, post
@@ -368,7 +369,9 @@ def test_a_removed_job_still_has_its_pane(home):
 def test_an_unknown_job_is_not_found(home):
     morning_in_the_database(home)
     client = client_for(home)
-    assert client.get("/api/jobs/nothing").status_code == 404
+    missing = client.get("/api/jobs/nothing")
+    assert missing.status_code == 404
+    assert missing.get_json() == {"error": "There is no such job."}
     found = client.get("/api/jobs/publish")
     assert found.status_code == 200 and found.get_json()["key"] == "publish"
 
@@ -465,3 +468,35 @@ def test_move_with_a_time_from_the_page(home):
         "outcome": "refused",
         "lines": ['Not done: "25:00" is not a time; use HH:MM.'],
     }
+
+
+def test_a_request_nobody_picks_up_is_saved(home, monkeypatch):
+    morning_in_the_database(home).close()
+    client = client_for(home)
+    monkeypatch.setattr(app, "PAGE_WAIT_S", 0.2)
+    lock = Lock.acquire(paths.lock_file(home))  # a scheduler that never answers
+    assert lock is not None
+    try:
+        saved_ = post(client, "/api/requests", {"kind": "skip", "job": "download", "args": {}})
+    finally:
+        lock.release()
+    assert saved_.get_json() == {
+        "outcome": "new",
+        "lines": ["Saved. The scheduler has not picked it up yet."],
+    }
+
+
+def test_move_with_a_from_time_from_the_page(home):
+    conn = morning_in_the_database(home)
+    client = client_for(home)
+    moved = post(
+        client,
+        "/api/requests",
+        {"kind": "move", "job": "download", "args": {"from": "18:00", "to": "19:00"}},
+    )
+    assert moved.get_json() == {
+        "outcome": "done",
+        "lines": ["Today's run of Download moves to 7:00 PM."],
+    }
+    after = [c for c in store.load_state(conn, local(9, 30)).changes if c.kind == "move"]
+    assert [(c.slot, c.new_due_at) for c in after] == [(local(18), local(19))]  # not the 12:00 run
