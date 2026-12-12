@@ -261,6 +261,31 @@ def test_the_pane_opens_from_the_keyboard(served, page):
     expect(page.locator("#pane-name")).to_have_text("Download")
 
 
+def test_the_focus_follows_the_dialog_and_the_pane(served, page):
+    url, _, _ = served
+    page.goto(url)
+    expect(page.locator(".ce-row[data-job=publish]")).to_have_count(1)
+    on = "() => document.activeElement.closest('.ce-row[data-job]')?.dataset.job ?? null"
+    for _ in range(40):  # Tab through the page until Publish's name has the focus
+        page.keyboard.press("Tab")
+        if page.evaluate(on) == "publish":
+            break
+    page.keyboard.press("Enter")
+    expect(page.locator("#pane-name")).to_have_text("Publish")
+    expect(page.locator("#pane-name")).to_be_focused()
+    dialog = the_dialog(page, "skip")
+    dialog.get_by_role("button", name="Do it").click()
+    expect(dialog.locator(".ce-outcome li").first).to_be_visible()
+    expect(dialog.get_by_role("button", name="Close")).to_be_focused()
+
+
+def test_a_pane_opened_by_reload_does_not_take_the_focus(served, page):
+    url, _, _ = served
+    page.goto(f"{url}#job=publish")
+    expect(page.locator("#pane-name")).to_have_text("Publish")
+    expect(page.locator("#pane-name")).not_to_be_focused()
+
+
 def test_back_to_all_jobs_and_a_line_of_the_job_list(served, page):
     url, _, _ = served
     open_pane(page, url, "publish")

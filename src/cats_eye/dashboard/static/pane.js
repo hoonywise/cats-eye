@@ -12,6 +12,7 @@ const CHOSEN = /^#job=(.+)$/;
 let paneKey = null; // the job the pane is for
 let shown = null; // the last document drawn for it
 let drawn = {}; // each part of that document as text, as it was drawn
+let focusHeading = false; // the pane was chosen by a click or a key: its heading takes the focus
 let typedTime = false; // the person has typed in the time field since the pane opened
 
 function byId(id) {
@@ -30,6 +31,7 @@ export function chosenJob() {
 }
 
 export function choose(key) {
+  focusHeading = true;
   window.location.hash = `job=${encodeURIComponent(key)}`;
 }
 
@@ -44,6 +46,8 @@ export function sync() {
   const key = chosenJob();
   byId("pane").hidden = key === null;
   byId("jobs-sec").hidden = key !== null;
+  const focusIt = focusHeading && key !== null;
+  focusHeading = false;
   if (key === paneKey) return;
   paneKey = key;
   shown = null;
@@ -56,6 +60,7 @@ export function sync() {
   byId("pane-cols").hidden = true;
   byId("pane-followers").checked = false;
   byId("pane-move-to").value = "";
+  if (focusIt) byId("pane-name").focus();
 }
 
 // Asks for the chosen job's document and draws it. A failure leaves the pane as it was, but for

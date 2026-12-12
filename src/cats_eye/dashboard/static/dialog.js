@@ -126,6 +126,8 @@ export function ask(title, body) {
         } finally {
           sending = false;
           if (!dialog.open) dialog.showModal(); // closed while it was on its way
+          // "Do it" hid itself with the focus on it: the focus goes to Close, once it is shown.
+          if (!byId("ask-close").hidden) byId("ask-close").focus();
           document.dispatchEvent(new CustomEvent(SENT));
         }
       },
