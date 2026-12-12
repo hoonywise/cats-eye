@@ -486,6 +486,41 @@ def test_the_settings_page_asks_again_when_the_first_ask_fails(settings_served, 
     page_errors.clear()  # the browser logs the ask that failed
 
 
+def test_a_test_email_waits_longer_than_the_usual_answer_time(settings_served, page):
+    page.goto(f"{settings_served.url}/settings")
+    expect(page.locator("#m-password-state")).to_have_text("stored")
+    page.evaluate("document.documentElement.dataset.answerWithinMs = '400'")
+    held: list[Route] = []
+    page.route("**/api/settings/mail/test", lambda route: held.append(route))
+    page.get_by_role("button", name="Send a test").click()
+    expect(page.locator("#mail-waiting")).to_have_text("Sending…")
+    expect(page.locator("#mail-waiting")).to_be_visible()
+    page.wait_for_timeout(1500)  # well past the usual answer time
+    expect(page.locator("#mail-waiting")).to_be_visible()
+    expect(page.locator("#mail-error")).to_be_hidden()
+    assert len(held) == 1
+    held[0].fulfill(json={"ok": True, "lines": ["Sent a test email to b@example.com."]})
+    expect(page.locator("#mail-said li")).to_have_text(["Sent a test email to b@example.com."])
+    expect(page.locator("#mail-waiting")).to_be_hidden()
+
+
+def test_running_the_checks_waits_longer_than_the_usual_answer_time(settings_served, page):
+    page.goto(f"{settings_served.url}/settings")
+    expect(page.locator("#m-password-state")).to_have_text("stored")
+    page.evaluate("document.documentElement.dataset.answerWithinMs = '400'")
+    held: list[Route] = []
+    page.route("**/api/settings/checks", lambda route: held.append(route))
+    page.get_by_role("button", name="Run the checks").click()
+    expect(page.locator("#checks-waiting")).to_have_text("Running the checks…")
+    page.wait_for_timeout(1500)
+    expect(page.locator("#checks-waiting")).to_be_visible()
+    expect(page.locator("#checks-error")).to_be_hidden()
+    assert len(held) == 1
+    held[0].fulfill(json={"checks": [{"level": "ok", "text": "Everything is fine."}]})
+    expect(page.locator("#checks-list li")).to_have_count(1)
+    expect(page.locator("#checks-waiting")).to_be_hidden()
+
+
 def test_shared_things_on_the_settings_page(settings_served, page):
     served = settings_served
     page.goto(f"{served.url}/settings")
