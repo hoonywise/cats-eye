@@ -1,18 +1,30 @@
-// The home screen: the header, the notices, the day's timeline and the job list, all drawn from
-// the day document, which is asked for when the page opens and again every 3 seconds. The day
-// shown is the page's ?day=YYYY-MM-DD (today without it); the range chosen is kept in
-// localStorage. Every word and time comes from the document.
-import { get } from "./api.js";
-import { draw, make } from "./timeline.js";
+// The home screen: the header, the notices, the day's timeline, and the job list or the job pane,
+// all drawn from the day document and the pane's document. They are asked for when the page
+// opens, every 3 seconds, and at once after a request was sent; a new document changes only the
+// parts of the page that differ from what was drawn. The day shown is the page's
+// ?day=YYYY-MM-DD (today without it); the range chosen is kept in localStorage. Every word and
+// time comes from the documents.
+//
+// The page keeps its own now: the document's now plus the time passed since the answer that
+// brought it, and once a second moves the now line and every mark that says "now" to it. When
+// the answers come from a later start of the dashboard (a new `boot`), which may be a new
+// version, the page reloads itself.
+import { get, NOT_ANSWERING } from "./api.js";
+import { reloadWhenFree, SENT } from "./dialog.js";
+import { askPane, choose, chosenJob, sync } from "./pane.js";
+import { draw, make, tick, update as redraw } from "./timeline.js";
 
 const EVERY_MS = 3000;
+const TICK_MS = 1000;
 const RANGE_KEY = "cats-eye-range";
 const asked = new URLSearchParams(window.location.search).get("day");
 const source = asked === null ? "/api/day" : `/api/day?day=${encodeURIComponent(asked)}`;
 
 let shown = null; // the document drawn last
 let shownText = ""; // the same as text: a document that has not changed is not drawn again
-let jobsText = "";
+const drawnParts = {}; // each part of the page as the text of what it was drawn from
+let firstBoot = null;
+let clock = null; // { now: the document's now, at: it in ms, since: performance.now() it came }
 let rangeChoice = savedRange();
 let dayFieldFilled = false;
 
@@ -68,12 +80,16 @@ function drawHeader(doc) {
   byId("top-title").textContent = doc.title;
 }
 
-// No answer: the header no longer says what it last knew. The eye has no state, and its words
-// and the only notice are the sentence the failure gave; the next answer puts all back.
-function drawUnanswered(sentence) {
-  drawEye(null, sentence);
+// No answer: the header no longer says what it last knew. The eye has no state and its words are
+// the sentence the failure gave; the only notice is that sentence, or, when the dashboard did not
+// answer, the page's own line saying it will catch up. The next answer puts all back.
+function drawUnanswered(error) {
+  drawEye(null, error.message);
   byId("summary").textContent = "";
-  drawNotices([sentence]);
+  const notices = byId("notices");
+  drawNotices([error.message === NOT_ANSWERING ? notices.dataset.notAnswering : error.message]);
+  delete drawnParts.header;
+  delete drawnParts.notices;
 }
 
 function drawNotices(lines) {
@@ -145,14 +161,31 @@ function drawRanges(doc) {
   }
 }
 
+// The page's own now, in ms.
+function pageNow() {
+  return clock.at + (performance.now() - clock.since);
+}
+
+// All of the timeline, for a new range or a new width.
 function drawTimeline(doc) {
-  draw(byId("timeline"), doc, rangeChoice, Date.parse(doc.now));
+  draw(byId("timeline"), doc, rangeChoice, pageNow());
+  markChosen();
+}
+
+function updateTimeline(doc) {
+  redraw(byId("timeline"), doc, rangeChoice, pageNow());
+  markChosen();
+}
+
+// The chosen job's row is marked.
+function markChosen() {
+  const key = chosenJob();
+  for (const row of byId("timeline").querySelectorAll(".ce-row[data-job]")) {
+    row.classList.toggle("sel", row.dataset.job === key);
+  }
 }
 
 function drawJobs(jobs) {
-  const text = JSON.stringify(jobs);
-  if (text === jobsText) return; // left as it is, so a click on one of its links is never lost
-  jobsText = text;
   byId("jobs").tBodies[0].replaceChildren(...jobs.map(jobLine));
 }
 
@@ -183,34 +216,86 @@ function jobLine(job) {
 
 // ---------------------------------------------------------------- asking, every 3 seconds
 
+// Draws `value` with `drawer` unless it is what was drawn last under `name`.
+function part(name, value, drawer) {
+  const text = JSON.stringify(value);
+  if (drawnParts[name] === text) return;
+  drawer();
+  drawnParts[name] = text;
+}
+
 async function update() {
+  const paneAsked = askPane(); // the pane's document is asked for with each ask, while it is open
   let doc;
   try {
     doc = await get(source);
   } catch (error) {
-    shownText = ""; // so the next document is drawn in full, whatever it says
-    drawUnanswered(error.message);
+    shownText = "";
+    drawUnanswered(error);
+    await paneAsked;
     return;
+  }
+  const came = performance.now();
+  await paneAsked;
+  if (firstBoot === null) {
+    firstBoot = doc.boot;
+  } else if (doc.boot !== firstBoot) {
+    reloadWhenFree(); // the dashboard has started again, maybe as a new version
+    return;
+  }
+  if (clock === null || clock.now !== doc.now) {
+    clock = { now: doc.now, at: Date.parse(doc.now), since: came };
   }
   const text = JSON.stringify(doc);
   if (text === shownText) return;
   shownText = text;
   shown = doc;
-  drawHeader(doc);
-  drawNotices(doc.notices);
-  drawDays(doc);
-  drawRanges(doc);
-  drawTimeline(doc);
-  drawJobs(doc.jobs);
+  part("header", [doc.eye, doc.eye_words, doc.summary, doc.title], () => drawHeader(doc));
+  part("notices", doc.notices, () => drawNotices(doc.notices));
+  const days = [doc.title, doc.day, doc.day_before, doc.day_after, doc.earlier, doc.oldest];
+  part("days", [...days, doc.today], () => drawDays(doc));
+  part("ranges", doc.ranges.map((range) => [range.id, range.label]), () => drawRanges(doc));
+  updateTimeline(doc);
+  // A list left as it is never loses a click on one of its links.
+  part("jobs", doc.jobs, () => drawJobs(doc.jobs));
 }
 
+// One ask at a time, every EVERY_MS; `refresh` asks at once, or as soon as the ask under way has
+// its answer.
+let timer = null;
+let asking = false;
+let again = false;
+
 async function keepUpdating() {
+  window.clearTimeout(timer);
+  timer = null;
+  if (asking) {
+    again = true;
+    return;
+  }
+  asking = true;
   const began = performance.now();
   try {
     await update();
   } finally {
-    window.setTimeout(keepUpdating, Math.max(0, EVERY_MS - (performance.now() - began)));
+    asking = false;
+    const wait = again ? 0 : Math.max(0, EVERY_MS - (performance.now() - began));
+    again = false;
+    timer = window.setTimeout(keepUpdating, wait);
   }
+}
+
+// Asks for the documents at once.
+export function refresh() {
+  keepUpdating();
+}
+
+// Once a second. A row whose mark that says "now" came into the hours shown, or left them, is
+// made again, so the chosen row is marked again.
+function moveNow() {
+  if (shown === null) return;
+  tick(byId("timeline"), pageNow());
+  markChosen();
 }
 
 byId("ranges").addEventListener("click", (event) => {
@@ -230,4 +315,21 @@ window.addEventListener("resize", () => {
 byId("earlier").addEventListener("change", (event) => {
   if (event.target.value) window.location.assign(dayLink(event.target.value));
 });
+// A job's row, or its line in the job list (but for a day's link), opens its pane.
+byId("timeline").addEventListener("click", (event) => {
+  const row = event.target.closest(".ce-row[data-job]");
+  if (row !== null) choose(row.dataset.job);
+});
+byId("jobs").addEventListener("click", (event) => {
+  const line = event.target.closest("tr[data-job]");
+  if (line !== null && event.target.closest("a") === null) choose(line.dataset.job);
+});
+window.addEventListener("hashchange", () => {
+  sync();
+  markChosen();
+  refresh();
+});
+document.addEventListener(SENT, refresh);
+sync();
 keepUpdating();
+window.setInterval(moveNow, TICK_MS);

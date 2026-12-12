@@ -137,7 +137,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
 
     @app.context_processor
     def page() -> dict[str, str]:
-        return {"token": token}
+        return {"token": token, "boot": boot}
 
     @app.get("/")
     def home_page() -> str:

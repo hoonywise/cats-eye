@@ -14,7 +14,7 @@
 {% endblock %}
 {% block main %}
 <noscript><p class="ce-noscript">This page needs JavaScript to show the day. Turn JavaScript on for it, then reload the page.</p></noscript>
-<ul class="ce-notices" id="notices" hidden></ul>
+<ul class="ce-notices" id="notices" data-not-answering="The dashboard is not answering. It may be restarting. This page will catch up by itself." hidden></ul>
 <section class="ce-sec" aria-labelledby="day-title">
 <div class="ce-sech">
 <h2 id="day-title"></h2>
@@ -33,7 +33,7 @@
 </div>
 <div class="ce-timeline" id="timeline"></div>
 </section>
-<section class="ce-sec" aria-labelledby="jobs-title">
+<section class="ce-sec" id="jobs-sec" aria-labelledby="jobs-title">
 <h2 id="jobs-title">Jobs</h2>
 <table class="ce-list" id="jobs">
 <thead>
@@ -41,5 +41,59 @@
 </thead>
 <tbody></tbody>
 </table>
+</section>
+<section class="ce-sec ce-det" id="pane" aria-labelledby="pane-name" hidden>
+<div class="ce-deth">
+<h2 id="pane-name"></h2>
+<span class="ce-pill" id="pane-state"></span>
+<span class="ce-sp"></span>
+<span class="ce-switch" id="pane-head-act" hidden>
+<small class="ce-why" id="pane-switch-why"></small>
+<button type="button" class="ce-sw" id="pane-switch" role="switch" aria-checked="false" aria-describedby="pane-switch-why" data-control="on" data-name-on="Turn on" data-name-off="Turn off" disabled><span class="ce-sw-on">On</span><span class="ce-sw-off">Off</span></button>
+</span>
+<button type="button" class="ce-btn" id="pane-back">✕ Back to all jobs</button>
+</div>
+<p class="ce-pane-error" id="pane-error" hidden></p>
+<div class="ce-cols" id="pane-cols" hidden>
+<div class="ce-col">
+<h3>Today's run</h3>
+<div class="ce-act">
+<button type="button" class="ce-btn" data-control="run_now" data-name="Run now" aria-describedby="why-run-now" disabled>▶ Run now</button>
+<label class="ce-tick"><input type="checkbox" id="pane-followers"> then run the jobs that start after it</label>
+<small class="ce-why" id="why-run-now"></small>
+</div>
+<div class="ce-act" hidden>
+<button type="button" class="ce-btn" data-control="rerun" aria-describedby="why-rerun" disabled>Run again, then the jobs after it</button>
+<small class="ce-why" id="why-rerun"></small>
+</div>
+<div class="ce-act">
+<button type="button" class="ce-btn" data-control="skip" aria-describedby="why-skip" disabled>Skip the next run</button>
+<small class="ce-why" id="why-skip"></small>
+</div>
+<div class="ce-act">
+<button type="button" class="ce-btn" data-control="move" aria-describedby="why-move" disabled>Move today's run</button>
+<select class="ce-btn" id="pane-move-from" aria-label="Which run" hidden></select>
+<input class="ce-btn" type="time" id="pane-move-to" step="300" aria-label="New time">
+<small class="ce-why" id="why-move"></small>
+</div>
+<div class="ce-act">
+<button type="button" class="ce-btn" data-control="stop" aria-describedby="why-stop" disabled>Stop</button>
+<small class="ce-why" id="why-stop"></small>
+</div>
+<div id="pane-today-box" hidden>
+<h4>Today's changes</h4>
+<ul class="ce-today" id="pane-today"></ul>
+</div>
+</div>
+<div class="ce-col">
+<h3>How it starts</h3>
+<div id="pane-rules"></div>
+</div>
+<div class="ce-col">
+<h3>Recent runs</h3>
+<p class="ce-usual">Usually takes <span id="pane-usual"></span></p>
+<ul class="ce-runs" id="pane-runs"></ul>
+</div>
+</div>
 </section>
 {% endblock %}

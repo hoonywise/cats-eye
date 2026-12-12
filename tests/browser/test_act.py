@@ -1,0 +1,533 @@
+"""The page that acts, in a real browser: live updates that change only what changed, the job pane
+with its controls, and the dialog that says what a control would do before it is sent."""
+
+import re
+import time
+from collections.abc import Callable
+from contextlib import closing
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
+
+import pytest
+
+from cats_eye import db
+from cats_eye.dashboard.app import FAILED
+from tests.builders import World, after, at, job, local
+from tests.cli_helpers import saved
+from tests.dash_helpers import served_from
+
+expect: Any = pytest.importorskip("playwright.sync_api").expect
+
+if TYPE_CHECKING:
+    from playwright.sync_api import Locator, Page, Response, Route
+
+NOT_ANSWERING = (
+    "The dashboard is not answering. It may be restarting. This page will catch up by itself."
+)
+RESTARTED = "Not done: the dashboard has restarted. This page will reload."
+SELECTED = re.compile(r"\bsel\b")
+PLACE = "line => parseFloat(line.style.left)"  # the now line's place, from 0 to 100
+LENGTH = "bar => parseFloat(bar.style.width)"  # a bar's length, from 0 to 100
+
+
+@pytest.fixture
+def let_go(page):
+    """For a test that rewrites answers on their way: a route still at it when the test ends is
+    let go before the page closes. Asked for after `page`, so it ends first."""
+    yield
+    page.unroute_all(behavior="ignoreErrors")
+
+
+def is_day(response: "Response") -> bool:
+    return urlparse(response.url).path == "/api/day"
+
+
+def asks(page: "Page", count: int = 3) -> None:
+    """Waits for the page's next `count` answers to its ask for the day's document."""
+    for _ in range(count):
+        with page.expect_response(is_day, timeout=6000):
+            pass
+
+
+def open_pane(page: "Page", url: str, key: str) -> None:
+    """Opens the page and the job's pane, by its row, and waits for the pane's document."""
+    page.goto(url)
+    page.click(f".ce-row[data-job={key}] .ce-name")
+    expect(page.locator("#pane-name")).to_have_text(key.capitalize())
+
+
+def the_dialog(page: "Page", control: str) -> "Locator":
+    """Presses the control and gives the dialog once the lines of what it would do are shown."""
+    page.click(f"button[data-control={control}]")
+    page.wait_for_selector("dialog[open] li")
+    return page.locator("dialog[open]")
+
+
+def requests_made(home: Path) -> int:
+    with closing(db.connect(home)) as conn:
+        return conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
+
+
+def rewritten(page: "Page", address: str, change: Callable[[dict[str, Any]], None]) -> None:
+    """The documents at `address` that Python makes, each changed by `change` on its way."""
+
+    def answer(route: "Route") -> None:
+        doc = route.fetch().json()
+        change(doc)
+        route.fulfill(json=doc)
+
+    page.route(address, answer)
+
+
+def set_when_given(given: dict[str, str | None], key: str) -> Callable[[dict[str, Any]], None]:
+    """A change that sets the document's `key` to `given[key]` once that is not None."""
+
+    def change(doc: dict[str, Any]) -> None:
+        if given[key] is not None:
+            doc[key] = given[key]
+
+    return change
+
+
+# ---------------------------------------------------------------- the dialog before a change
+
+
+def test_a_control_says_what_it_will_do_and_then_does_it(served, page):
+    url, _, _ = served
+    page.goto(url)
+    page.click(".ce-row[data-job=publish] .ce-name")
+    page.click("button[data-control=skip]")
+    dialog = page.locator("dialog[open]")
+    page.wait_for_selector("dialog[open] li")  # the preview's answer has come
+    assert dialog.locator("li").all_inner_texts() == [
+        "The next run of Publish will be skipped (Wed Dec 9, 9:00 AM)."
+    ]
+    dialog.get_by_role("button", name="Do it").click()
+    page.wait_for_selector("dialog[open] .ce-outcome")
+    assert "will be skipped" in page.locator("dialog[open] .ce-outcome").inner_text()
+
+
+def test_the_dialog_is_titled_with_the_control_and_the_job_and_then_closes(served, page):
+    url, _, home = served
+    open_pane(page, url, "publish")
+    dialog = the_dialog(page, "skip")
+    expect(dialog.locator("h2")).to_have_text("Skip the next run · Publish")
+    expect(dialog.get_by_role("button", name="Close")).to_be_hidden()
+    dialog.get_by_role("button", name="Do it").click()
+    expect(dialog.locator(".ce-outcome")).to_have_text(
+        "The next run of Publish will be skipped (Wed Dec 9, 9:00 AM)."
+    )
+    expect(dialog.get_by_role("button", name="Do it")).to_be_hidden()
+    expect(dialog.get_by_role("button", name="Cancel")).to_be_hidden()
+    dialog.get_by_role("button", name="Close").click()
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    assert requests_made(home) == 1
+    expect(page.locator("#pane-today li")).to_have_text(
+        ["Its next run (Wed Dec 9, 9:00 AM) will be skipped."]
+    )
+
+
+def test_cancel_changes_nothing(served, page):
+    url, _, home = served
+    open_pane(page, url, "publish")
+    dialog = the_dialog(page, "skip")
+    dialog.get_by_role("button", name="Cancel").click()
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    asks(page, 1)
+    assert requests_made(home) == 0
+    expect(page.locator("#pane-today li")).to_have_count(0)
+
+
+def test_a_refusal_is_said_and_can_only_be_closed(served, page, let_go):
+    """A control the pane shows as usable that the rules refuse by the time it is pressed."""
+    url, _, home = served
+
+    def run_now_usable(doc):
+        doc["controls"]["run_now"]["off"] = None
+
+    rewritten(page, "**/api/jobs/publish", run_now_usable)
+    open_pane(page, url, "publish")
+    page.click("button[data-control=run_now]")
+    dialog = page.locator("dialog[open]")
+    expect(dialog.locator(".ce-refusal")).to_have_text(
+        "Not possible: it is already running or waiting."
+    )
+    expect(dialog.get_by_role("button", name="Do it")).to_be_hidden()
+    expect(dialog.get_by_role("button", name="Cancel")).to_be_hidden()
+    dialog.get_by_role("button", name="Close").click()
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    assert requests_made(home) == 0
+
+
+def test_the_documents_are_asked_for_at_once_after_a_change(served, page):
+    url, _, _ = served
+    open_pane(page, url, "publish")
+    switch = page.locator("#pane-switch")
+    expect(switch).to_have_attribute("aria-checked", "true")
+    asked: list[tuple[str, float]] = []
+    page.on("request", lambda sent: asked.append((urlparse(sent.url).path, time.monotonic())))
+    dialog = the_dialog(page, "off")
+    expect(dialog.locator("h2")).to_have_text("Turn off · Publish")
+    expect(dialog.locator("li").first).to_have_text(
+        "Publish will be off until it is turned on again."
+    )
+    dialog.get_by_role("button", name="Do it").click()
+    expect(dialog.locator(".ce-outcome li").first).to_have_text("Publish is off.")
+    expect(switch).to_have_attribute("aria-checked", "false")
+    expect(page.locator("#jobs tr[data-job=publish]")).to_contain_text("off")
+    [sent] = [moment for path, moment in asked if path == "/api/requests"]
+    for path in ("/api/day", "/api/jobs/publish"):
+        assert any(0 < moment - sent < 1.5 for found, moment in asked if found == path), path
+
+
+# ---------------------------------------------------------------- the job pane
+
+
+def test_the_pane_opens_and_stays_open_through_updates(served, page, let_go):
+    url, _, _ = served
+    changed: dict[str, str | None] = {"state": None}
+    rewritten(page, "**/api/jobs/publish", set_when_given(changed, "state"))
+    open_pane(page, url, "publish")
+    pane = page.locator("#pane")
+    expect(page.locator("#jobs")).to_be_hidden()
+    expect(page.locator(".ce-row[data-job=publish]")).to_have_class(SELECTED)
+    pane.evaluate("pane => { pane.kept = true; }")
+    page.locator("button[data-control=skip]").evaluate("button => { button.kept = true; }")
+    changed["state"] = "⏸ a state that changed"
+    expect(page.locator("#pane-state")).to_have_text("⏸ a state that changed")
+    asks(page, 3)
+    assert pane.evaluate("pane => pane.kept === true")
+    assert page.locator("button[data-control=skip]").evaluate("button => button.kept === true")
+    assert page.url.endswith("#job=publish")
+    page.reload()
+    expect(page.locator("#pane-name")).to_have_text("Publish")
+    expect(page.locator("#jobs")).to_be_hidden()
+    expect(page.locator(".ce-row[data-job=publish]")).to_have_class(SELECTED)
+
+
+def test_back_to_all_jobs_and_a_line_of_the_job_list(served, page):
+    url, _, _ = served
+    open_pane(page, url, "publish")
+    page.get_by_role("button", name="Back to all jobs").click()
+    expect(page.locator("#pane")).to_be_hidden()
+    expect(page.locator("#jobs")).to_be_visible()
+    expect(page.locator(".ce-row.sel")).to_have_count(0)
+    assert urlparse(page.url).fragment == ""
+    page.locator("#jobs tr[data-job=download] td").first.click()
+    expect(page.locator("#pane-name")).to_have_text("Download")
+    assert page.url.endswith("#job=download")
+    expect(page.locator(".ce-row[data-job=download]")).to_have_class(SELECTED)
+
+
+def test_the_pane_shows_the_jobs_document(served, page):
+    url, _, _ = served
+    open_pane(page, url, "download")
+    doc = page.request.get(url + "/api/jobs/download").json()
+    expect(page.locator("#pane-state")).to_have_text(doc["state"])
+    expect(page.locator("#pane-switch")).to_have_attribute("aria-checked", "true")
+    rules = page.locator("#pane-rules .ce-rule")
+    expect(rules).to_have_count(len(doc["rules"]))
+    for shown, rule in zip(rules.all(), doc["rules"], strict=True):
+        expect(shown.locator(".ce-rule-label")).to_have_text(rule["label"])
+        expect(shown.locator(".ce-rule-text")).to_have_text(rule["text"])
+        if "more" in rule:
+            expect(shown.locator(".ce-rule-more")).to_have_text(rule["more"])
+    expect(page.locator("#pane-usual")).to_have_text(doc["usual"])
+    [run] = doc["runs"]
+    shown_run = page.locator("#pane-runs .ce-runrow")
+    expect(shown_run).to_have_count(1)
+    expect(shown_run.get_by_role("link")).to_have_attribute("href", run["output"])
+    expect(shown_run).to_contain_text(run["day"])
+    expect(shown_run).to_contain_text(run["span"])
+    expect(shown_run).to_contain_text(f"{run['symbol']} {run['words']}")
+
+
+def test_a_control_the_rules_refuse_is_switched_off_with_the_reason(served, page):
+    url, _, _ = served
+    open_pane(page, url, "publish")
+    run_now = page.locator("button[data-control=run_now]")
+    expect(run_now).to_be_disabled()
+    reason = page.locator(".ce-act", has=run_now).locator(".ce-why")
+    expect(reason).to_have_text("it is already running or waiting")
+    expect(run_now).to_have_accessible_description("it is already running or waiting")
+    skip = page.locator("button[data-control=skip]")
+    expect(skip).to_be_enabled()
+    expect(page.locator(".ce-act", has=skip).locator(".ce-why")).to_have_text("")
+
+
+def test_run_now_can_take_the_jobs_after_it(served, page):
+    url, _, _ = served
+    open_pane(page, url, "build")
+    expect(page.locator("button[data-control=rerun]")).to_be_hidden()  # its last run worked
+    page.get_by_label("then run the jobs that start after it").check()
+    dialog = the_dialog(page, "run_now")
+    expect(dialog.locator("li").first).to_have_text(
+        "Build will be asked to run now, and then the jobs that start after it."
+    )
+
+
+@pytest.fixture
+def served_failed(home):
+    """Build failed at 6:12 and Report starts after it; 9:30 now."""
+    w = World(
+        job("build", start=at("05:30")),
+        job("report", start=after("build")),
+        start=local(5),
+    )
+    w.to(local(6, 12))
+    w.finish("build", exit_code=3)
+    w.to(local(9, 30))
+    saved(home, w, {"build": 42 * 60}).close()
+    with served_from(home) as served:
+        yield served
+
+
+def test_run_again_after_a_failure_takes_the_jobs_after_it(served_failed, page):
+    url, _, _ = served_failed
+    open_pane(page, url, "build")
+    rerun = page.locator("button[data-control=rerun]")
+    expect(rerun).to_have_text("Run again, then the jobs after it")
+    with page.expect_request("**/api/preview") as sent:
+        dialog = the_dialog(page, "rerun")
+    assert sent.value.post_data_json == {
+        "kind": "run_now",
+        "job": "build",
+        "args": {"with_followers": True},
+    }
+    expect(dialog.locator("h2")).to_have_text("Run again, then the jobs after it · Build")
+    expect(dialog.locator("li").first).to_have_text(
+        "Build will be asked to run now, and then the jobs that start after it."
+    )
+
+
+def test_move_takes_the_run_chosen_and_a_time_in_5_minute_steps(served, page):
+    url, _, _ = served
+    open_pane(page, url, "download")
+    which, to = page.locator("#pane-move-from"), page.locator("#pane-move-to")
+    expect(which.locator("option")).to_have_text(["12:00 PM", "6:00 PM"])
+    expect(to).to_have_attribute("step", "300")
+    which.select_option("18:00")
+    to.fill("19:00")
+    with page.expect_request("**/api/preview") as sent:
+        dialog = the_dialog(page, "move")
+    assert sent.value.post_data_json == {
+        "kind": "move",
+        "job": "download",
+        "args": {"to": "19:00", "from": "18:00"},
+    }
+    expect(dialog.locator("li")).to_have_text(["Today's run of Download moves to 7:00 PM."])
+    dialog.get_by_role("button", name="Do it").click()
+    expect(dialog.locator(".ce-outcome")).to_have_text("Today's run of Download moves to 7:00 PM.")
+    dialog.get_by_role("button", name="Close").click()
+    expect(page.locator("#pane-today li")).to_have_text(["Its 6:00 PM run is moved to 7:00 PM."])
+
+
+def test_move_with_one_run_or_none_left_offers_no_choice(served, page):
+    url, _, _ = served
+    open_pane(page, url, "publish")
+    move = page.locator("button[data-control=move]")
+    expect(move).to_be_disabled()
+    expect(page.locator(".ce-act", has=move).locator(".ce-why")).to_have_text(
+        "it has no run left today"
+    )
+    expect(page.locator("#pane-move-from")).to_be_hidden()
+
+
+def test_a_field_being_typed_in_is_kept_through_updates(served, page, let_go):
+    url, _, _ = served
+    changed: dict[str, str | None] = {"state": None}
+    rewritten(page, "**/api/jobs/download", set_when_given(changed, "state"))
+    open_pane(page, url, "download")
+    which, to = page.locator("#pane-move-from"), page.locator("#pane-move-to")
+    which.select_option("18:00")
+    to.fill("19:35")
+    changed["state"] = "○ a state that changed"
+    expect(page.locator("#pane-state")).to_have_text("○ a state that changed")
+    asks(page, 2)
+    assert to.input_value() == "19:35"
+    assert which.input_value() == "18:00"
+    assert to.evaluate("field => field === document.activeElement")
+
+
+def test_a_choice_being_made_is_redrawn_once_it_is_left(served, page, let_go):
+    url, _, _ = served
+    more: dict[str, bool] = {"runs": False}
+
+    def a_third_run(doc):
+        if more["runs"]:
+            doc["moves"].append({"from": "23:00", "label": "11:00 PM"})
+
+    rewritten(page, "**/api/jobs/download", a_third_run)
+    open_pane(page, url, "download")
+    which = page.locator("#pane-move-from")
+    expect(which.locator("option")).to_have_count(2)
+    which.focus()
+    more["runs"] = True
+    asks(page, 2)
+    expect(which.locator("option")).to_have_count(2)  # not while it is being chosen from
+    page.locator("#pane-name").click()  # the choice is left
+    expect(which.locator("option")).to_have_text(["12:00 PM", "6:00 PM", "11:00 PM"])
+
+
+# ---------------------------------------------------------------- live updates
+
+
+def test_the_now_line_moves_between_asks(served, page, let_go):
+    url, clock, _ = served
+    page.goto(url)
+    line = page.locator(".ce-row[data-job=build] .ce-now")
+    expect(line).to_have_count(1)
+    before = line.evaluate(PLACE)
+    clock.advance(minutes=10)  # 10 minutes of the 14 hours shown: 1.19 of 100
+    page.wait_for_function(
+        """before => {
+            const place = parseFloat(document.querySelector(".ce-row[data-job=build] .ce-now")
+                .style.left);
+            return place > before + 1.0 && place < before + 1.4;
+        }""",
+        arg=before,
+        timeout=6000,
+    )
+
+    held: list[Route] = []
+    page.route("**/api/day", lambda route: held.append(route))  # no answer while watched
+    running = page.locator(".ce-row[data-job=refresh] .ce-bar.ce-run")  # from 8:45 to "now"
+    start, length = line.evaluate(PLACE), running.evaluate(LENGTH)
+    page.wait_for_timeout(2000)
+    assert line.evaluate(PLACE) > start
+    assert running.evaluate(LENGTH) > length
+    page.unroute("**/api/day")
+    for route in held:
+        route.continue_()
+
+
+def test_only_what_changed_is_redrawn(served, page, let_go):
+    url, _, _ = served
+    changed: dict[str, str | None] = {"rule": None}
+
+    def publish_rule(doc):
+        for row in doc["rows"]:
+            if row["key"] == "publish" and changed["rule"] is not None:
+                row["rule"] = changed["rule"]
+
+    rewritten(page, "**/api/day", publish_rule)
+    page.goto(url)
+    build = page.locator(".ce-row[data-job=build]")
+    publish = page.locator(".ce-row[data-job=publish]")
+    listed = page.locator("#jobs tr[data-job=build]")
+    expect(build).to_have_count(1)
+    for marked in (build, publish, listed):
+        marked.evaluate("found => { found.kept = true; }")
+    changed["rule"] = "a rule that changed"
+    expect(publish.locator("small")).to_have_text("a rule that changed")
+    asks(page, 3)
+    assert build.evaluate("row => row.kept === true")
+    assert listed.evaluate("line => line.kept === true")
+    assert publish.evaluate("row => row.kept === undefined")  # drawn again: a new element
+
+
+def test_the_page_says_when_the_dashboard_does_not_answer(served, page, page_errors, let_go):
+    url, _, _ = served
+    page.goto(url)
+    notices = page.locator("#notices")
+    expect(page.locator(".ce-row[data-job=build]")).to_have_count(1)
+    expect(notices).to_be_hidden()
+    page.route("**/api/day", lambda route: route.abort())
+    expect(notices).to_have_text(NOT_ANSWERING, timeout=6000)
+    page.unroute("**/api/day")
+    expect(notices).to_be_hidden(timeout=6000)
+    page_errors.clear()  # the refused requests, as Chromium logs them
+
+
+def test_an_answer_that_is_an_error_says_its_own_sentence(served, page, page_errors, let_go):
+    """The dashboard answered: it is not restarting, so its own sentence is the notice."""
+    url, _, _ = served
+    page.goto(url)
+    notices = page.locator("#notices")
+    expect(page.locator(".ce-row[data-job=build]")).to_have_count(1)
+    page.route("**/api/day", lambda route: route.fulfill(status=500, json={"error": FAILED}))
+    expect(notices).to_have_text(FAILED, timeout=6000)
+    page.route("**/api/day", lambda route: route.fulfill(status=500, body="<p>broken</p>"))
+    expect(notices).to_have_text(NOT_ANSWERING, timeout=6000)  # not the dashboard's answer
+    page.unroute_all()
+    expect(notices).to_be_hidden(timeout=6000)
+    page_errors.clear()  # the 500s, as Chromium logs them
+
+
+def test_the_page_reloads_itself_when_the_dashboard_has_restarted(served, page, let_go):
+    url, _, _ = served
+    boot: dict[str, str | None] = {"boot": None}
+    rewritten(page, "**/api/day", set_when_given(boot, "boot"))
+    page.goto(url)
+    expect(page.locator(".ce-row[data-job=build]")).to_have_count(1)
+    page.evaluate("window.kept = true")
+    with page.expect_event("load", timeout=6000):
+        boot["boot"] = "a later start"
+    assert page.evaluate("window.kept") is None
+
+
+def test_a_page_with_a_dialog_open_reloads_when_it_closes(served, page, let_go):
+    url, _, _ = served
+    boot: dict[str, str | None] = {"boot": None}
+    rewritten(page, "**/api/day", set_when_given(boot, "boot"))
+    open_pane(page, url, "publish")
+    dialog = the_dialog(page, "skip")
+    page.evaluate("window.kept = true")
+    boot["boot"] = "a later start"
+    asks(page, 2)
+    assert page.evaluate("window.kept") is True  # not while the dialog is open
+    with page.expect_event("load", timeout=6000):
+        dialog.get_by_role("button", name="Cancel").click()
+    assert page.evaluate("window.kept") is None
+    expect(page.locator("#pane-name")).to_have_text("Publish")  # the address kept the pane
+
+
+def test_a_page_left_open_across_a_restart_says_so_and_reloads(served, page, page_errors, let_go):
+    """The dashboard has restarted: the page's token is an old one, so its request is refused, and
+    the day's document comes from a later start."""
+    url, _, home = served
+    boot: dict[str, str | None] = {"boot": None}
+
+    def refused(route):
+        answer = route.fetch()
+        assert answer.status == 403
+        boot["boot"] = "a later start"  # from the moment the page's token is refused
+        route.fulfill(response=answer)
+
+    rewritten(page, "**/api/day", set_when_given(boot, "boot"))
+    page.route("**/api/preview", refused)
+    open_pane(page, url, "publish")
+    page.locator('meta[name="cats-eye-token"]').evaluate("meta => { meta.content = 'old'; }")
+    page.click("button[data-control=skip]")
+    dialog = page.locator("dialog[open]")
+    expect(dialog).to_contain_text(RESTARTED)
+    expect(dialog.get_by_role("button", name="Do it")).to_be_hidden()
+    page.evaluate("window.kept = true")
+    with page.expect_event("load", timeout=6000):
+        dialog.get_by_role("button", name="Close").click()
+    assert page.evaluate("window.kept") is None
+    assert requests_made(home) == 0
+    assert page_errors and all("403" in error for error in page_errors)  # the refusal
+    page_errors.clear()
+
+
+def test_a_refusal_with_no_restart_is_not_said_to_be_one(served, page, page_errors):
+    """The page knows the start of the dashboard that gave it its token: while that start still
+    answers, a refused request is not taken for a restart, and the page does not reload."""
+    url, _, home = served
+    open_pane(page, url, "publish")
+    boot = page.locator('meta[name="cats-eye-boot"]').get_attribute("content")
+    assert boot and boot == page.request.get(url + "/api/day").json()["boot"]
+    page.locator('meta[name="cats-eye-token"]').evaluate("meta => { meta.content = 'old'; }")
+    page.evaluate("window.kept = true")
+    page.click("button[data-control=skip]")
+    dialog = page.locator("dialog[open]")
+    expect(dialog.locator("#ask-failed")).to_have_text("The dashboard is not answering.")
+    expect(dialog.get_by_text(RESTARTED)).to_be_hidden()
+    dialog.get_by_role("button", name="Close").click()
+    asks(page, 1)
+    assert page.evaluate("window.kept") is True
+    assert requests_made(home) == 0
+    assert page_errors and all("403" in error for error in page_errors)  # the refusal
+    page_errors.clear()

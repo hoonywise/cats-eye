@@ -1,10 +1,17 @@
 // Asking the dashboard: JSON both ways, and the page's token on every request that changes
 // something. A failure rejects with an Error whose message is a sentence to show: the answer's
-// own `error`, or NOT_ANSWERING. A request whose answer has not fully come within
-// ANSWER_WITHIN_MS is given up, as not answering.
+// own `error`, or NOT_ANSWERING. Its `status` is the answer's HTTP status, or 0 when no answer
+// came. A request whose answer has not fully come within ANSWER_WITHIN_MS is given up, as not
+// answering.
 
-const NOT_ANSWERING = "The dashboard is not answering.";
+export const NOT_ANSWERING = "The dashboard is not answering.";
 const ANSWER_WITHIN_MS = 10_000;
+
+function failure(message, status) {
+  const failed = new Error(message);
+  failed.status = status;
+  return failed;
+}
 
 function token() {
   const meta = document.querySelector('meta[name="cats-eye-token"]');
@@ -25,7 +32,7 @@ async function ask(path, options) {
     try {
       answer = await fetch(path, { cache: "no-store", ...options, signal: giveUp.signal });
     } catch {
-      throw new Error(NOT_ANSWERING);
+      throw failure(NOT_ANSWERING, 0);
     }
     let body = null;
     try {
@@ -35,7 +42,7 @@ async function ask(path, options) {
     }
     if (!answer.ok || body === null) {
       const said = body !== null && typeof body.error === "string" ? body.error : NOT_ANSWERING;
-      throw new Error(said);
+      throw failure(said, answer.status);
     }
     return body;
   } finally {
