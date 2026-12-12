@@ -117,6 +117,12 @@ def done(request: Request, name: str, before: State, after: State, tz: tzinfo) -
             return [f"{name} is on."]
         case "off":
             return [f"{name} is off.", *off_warnings(after.jobs, key)]
+        case "save_job":
+            return [f"{name} is saved."]
+        case "remove_job":
+            return [f"{name} is removed."]
+        case "set_shared":
+            return ["The shared things are saved."]
         case _:
             raise _unknown(request)
 
@@ -136,6 +142,12 @@ def will(request: Request, name: str, before: State, after: State, tz: tzinfo) -
             return f"{name} will be on. Its times count from now."
         case "off":
             return f"{name} will be off until it is turned on again."
+        case "save_job":
+            return f"{name} will be saved."
+        case "remove_job":
+            return f"{name} will be removed. Its past runs are kept."
+        case "set_shared":
+            return "The shared things will be saved."
         case _:
             raise _unknown(request)
 

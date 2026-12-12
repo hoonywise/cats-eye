@@ -139,18 +139,21 @@ class World:
         self._tick(self.now)
         return refused
 
-    def load(self, *jobs: Job, says_on: tuple[str, ...] = ()) -> str | None:
+    def load(
+        self, *jobs: Job, says_on: tuple[str, ...] = (), replace_page: bool = False
+    ) -> str | None:
         """Load these jobs as a jobs file that declares every shared thing they use.
 
         As `jobs save` writes it, a job that is off says `on = false` and a job that is on says
-        nothing about it, unless its key is in `says_on`: then it says `on = true`.
+        nothing about it, unless its key is in `says_on`: then it says `on = true`. With
+        `replace_page` the file is loaded even if it undoes changes made on the page.
         """
         shared: dict[str, str | None] = {thing: None for j in jobs for thing in j.shares}
         file = jobsfile.to_dict(JobsFile(jobs={j.key: j for j in jobs}, shared=shared))
         for key in says_on:
             assert file["jobs"][key].get("on", True), f'"{key}" is off, so it says on = false'
             file["jobs"][key]["on"] = True
-        return self.request("load_jobs", file=file)
+        return self.request("load_jobs", file=file, replace=replace_page)
 
     # ------------------------------------------------------------ looking
 

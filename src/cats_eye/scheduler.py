@@ -125,7 +125,10 @@ def _answer(
 ) -> tuple[State, bool]:
     """Apply one request and answer it, inside the caller's transaction; the state after it,
     and whether it was accepted. A request the rules fail on is refused and changes nothing, so
-    one bad request cannot hold up the others for ever."""
+    one bad request cannot hold up the others for ever.
+
+    The shared things are not part of the state, so they are saved here: a loaded file's replace
+    them, a saved job adds those it names, and `set_shared` replaces them."""
     try:
         after, refusal = rules.request(state, req, now, tz, live=live)
     except Exception:
@@ -134,6 +137,10 @@ def _answer(
     if refusal is None and req.kind == "load_jobs":
         loaded = jobsfile.from_dict(req.args["file"])  # the rules accepted it, so it reads
         store.replace_shared(conn, dict(loaded.shared))
+    elif refusal is None and req.kind == "save_job":
+        store.add_shared(conn, after.jobs[req.job_key or ""].shares)
+    elif refusal is None and req.kind == "set_shared":
+        store.replace_shared(conn, dict(req.args["things"]))  # the rules accepted them as they are
     store.finish_request(conn, request_id, refusal, now)
     _log.info("request %s (%s): %s", request_id, req.kind, refusal or "done")
     return after, refusal is None

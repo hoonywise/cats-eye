@@ -549,6 +549,42 @@ def test_loading_jobs_replaces_the_shared_things_too(home):
     conn.close()
 
 
+def test_saving_a_job_adds_the_shared_things_it_names(home):
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, job("a", command="x", start=at("10:00")), clock=clk, spawn=fake_spawn)
+    conn = db.connect(home)
+    store.replace_shared(conn, {"bi-token": "BI token"})
+    entry = {"name": "Report", "command": "x", "folder": ".", "shares": ["bi-token", "new-thing"]}
+    asked = store.add_request(
+        conn, Request("save_job", "report", {"job": entry, "new": True}), clk.now()
+    )
+    s.tick()
+    assert store.request_result(conn, asked) == ("done", None)
+    assert store.shared(conn) == {"bi-token": "BI token", "new-thing": None}
+    saved = store.get_job(conn, "report")
+    assert saved is not None and saved.changed_on_page
+    assert saved.shares == ("bi-token", "new-thing")
+    conn.close()
+
+
+def test_set_shared_replaces_the_table(home):
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, job("a", command="x", shares=("t",)), clock=clk, spawn=fake_spawn)
+    conn = db.connect(home)
+    store.replace_shared(conn, {"t": None, "old-thing": "Old"})
+    things = {"t": "The thing", "spare": None}
+    asked = store.add_request(conn, Request("set_shared", None, {"things": things}), clk.now())
+    dropped = store.add_request(conn, Request("set_shared", None, {"things": {}}), clk.now())
+    s.tick()
+    assert store.request_result(conn, asked) == ("done", None)
+    assert store.request_result(conn, dropped) == (
+        "refused",
+        '"t" is shared by A; change that job first',
+    )
+    assert store.shared(conn) == things
+    conn.close()
+
+
 def test_a_request_is_read_after_the_runs_that_came_due(home):
     """b starts after a. a ends, so b's run comes due; a skip of b asked at that same moment
     skips b's next run, not the one starting now."""
@@ -1076,6 +1112,25 @@ def test_requests_can_be_answered_with_no_scheduler_running(home):
         assert [row["kind"] for row in conn.execute("SELECT kind FROM changes")] == ["skip"]
         assert store.recent_runs(conn, "a", 5) == []  # no tick: its 08:00 run was not made
         assert scheduler.handle_requests(conn, now, LA, live=False) == 0
+    finally:
+        conn.close()
+
+
+def test_with_no_scheduler_running_the_shared_things_are_kept_up_to_date(home):
+    """The command line and the dashboard carry out requests themselves when no scheduler runs:
+    the shared table changes there as it does in the scheduler."""
+    now = local(8)
+    load(home, job("a", start=at("08:00")), now=now)
+    conn = db.connect(home)
+    try:
+        entry = {"name": "Report", "command": "x", "folder": ".", "shares": ["bi-token"]}
+        store.add_request(conn, Request("save_job", "report", {"job": entry, "new": True}), now)
+        assert scheduler.handle_requests(conn, now, LA, live=False) == 1
+        assert store.shared(conn) == {"bi-token": None}
+        things = {"bi-token": "BI token", "spare": None}
+        store.add_request(conn, Request("set_shared", None, {"things": things}), now)
+        assert scheduler.handle_requests(conn, now, LA, live=False) == 1
+        assert store.shared(conn) == things
     finally:
         conn.close()
 

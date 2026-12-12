@@ -11,7 +11,7 @@ import logging
 import os
 import shutil
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta
@@ -111,7 +111,11 @@ def _job(row: sqlite3.Row) -> Job:
     """The job from its spec; the columns win over anything the spec says."""
     job = jobsfile.job_from_dict(row["key"], json.loads(row["spec"]))
     return replace(
-        job, name=row["name"], on=bool(row["enabled"]), on_since=from_text(row["on_since"])
+        job,
+        name=row["name"],
+        on=bool(row["enabled"]),
+        on_since=from_text(row["on_since"]),
+        changed_on_page=bool(row["changed_on_page"]),
     )
 
 
@@ -138,6 +142,15 @@ def replace_shared(conn: sqlite3.Connection, things: dict[str, str | None]) -> N
     with db.transaction(conn):
         conn.execute("DELETE FROM shared")
         conn.executemany("INSERT INTO shared (key, name) VALUES (?, ?)", things.items())
+
+
+def add_shared(conn: sqlite3.Connection, keys: Iterable[str]) -> None:
+    """Add the keys that are not there yet, with no name; those there keep theirs."""
+    with db.transaction(conn):
+        conn.executemany(
+            "INSERT INTO shared (key, name) VALUES (?, NULL) ON CONFLICT(key) DO NOTHING",
+            [(key,) for key in keys],
+        )
 
 
 # ---------------------------------------------------------------- runs
@@ -411,7 +424,8 @@ def load_state(
     """The jobs, the changes and the runs the rules need: those still active, those whose jobs
     after it are not yet handled, and those whose slot is later than `scheduled_through` or
     `now`, whichever is earlier. `now` is `awake_since` unless given: the scheduler, awake
-    since long before, gives it.
+    since long before, gives it. And the keys of the jobs removed on the page: removed rows
+    whose `changed_on_page` is set.
 
     After the clock was set back, `now` is the earlier: the runs made while the clock was ahead
     are given too, so no rule takes their slots as still to come."""
@@ -424,27 +438,34 @@ def load_state(
         (to_text(since),),
     )
     changes = conn.execute("SELECT * FROM changes ORDER BY id")
+    removed = conn.execute(
+        "SELECT key FROM jobs WHERE removed_at IS NOT NULL AND changed_on_page = 1"
+    )
     return State(
         jobs(conn),
         tuple(_run(row) for row in rows),
         tuple(_change(row) for row in changes),
         through,
         awake_since,
+        frozenset(row["key"] for row in removed),
     )
 
 
 def _save_job(conn: sqlite3.Connection, job: Job, now: datetime) -> None:
+    """The job's row. `changed_on_page` is a column, never part of the spec: a jobs file never
+    holds it."""
     conn.execute(
-        "INSERT INTO jobs (key, name, enabled, on_since, spec, removed_at) "
-        "VALUES (?, ?, ?, ?, ?, NULL) ON CONFLICT(key) DO UPDATE SET name = excluded.name, "
+        "INSERT INTO jobs (key, name, enabled, on_since, spec, removed_at, changed_on_page) "
+        "VALUES (?, ?, ?, ?, ?, NULL, ?) ON CONFLICT(key) DO UPDATE SET name = excluded.name, "
         "enabled = excluded.enabled, on_since = excluded.on_since, spec = excluded.spec, "
-        "removed_at = NULL",
+        "removed_at = NULL, changed_on_page = excluded.changed_on_page",
         (
             job.key,
             job.name,
             int(job.on),
             to_text(job.on_since or now),
             json.dumps(jobsfile.job_to_dict(job)),
+            int(job.changed_on_page),
         ),
     )
 
@@ -477,7 +498,9 @@ def save_state(
     Returns the real id of each run that came with a negative one and was saved (a change is
     never referred to by its temporary id). It deletes no run: one that is only in `before` keeps
     its row (only `clean_up` deletes runs, those that ended long ago).
-    A job that is only in `before` is marked removed, and keeps its row for its history.
+    A job that is only in `before` is marked removed, and keeps its row for its history; the row's
+    `changed_on_page` says whether it was removed on the page (its key is in `removed_on_page`),
+    and is cleared on a removed row whose key left that set.
 
     A new run whose job already has a run for its slot is left unsaved, and so is each new run
     made for the jobs after it: two runs for one slot must never be, and one such run must not
@@ -488,7 +511,14 @@ def save_state(
         if before.jobs.get(key) != job:
             _save_job(conn, job, now)
     for key in before.jobs.keys() - after.jobs.keys():
-        conn.execute("UPDATE jobs SET removed_at = ? WHERE key = ?", (to_text(now), key))
+        conn.execute(
+            "UPDATE jobs SET removed_at = ?, changed_on_page = ? WHERE key = ?",
+            (to_text(now), int(key in after.removed_on_page), key),
+        )
+    for key in before.removed_on_page - after.removed_on_page - after.jobs.keys():
+        conn.execute(
+            "UPDATE jobs SET changed_on_page = 0 WHERE key = ? AND removed_at IS NOT NULL", (key,)
+        )
 
     ids: dict[int, int] = {}
     unsaved: set[int] = set()

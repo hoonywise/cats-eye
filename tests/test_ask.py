@@ -162,6 +162,21 @@ def test_the_sentences():
     assert said.off_warnings(after_off.jobs, "build") == []
 
 
+def test_the_sentences_for_one_job_and_for_the_shared_things():
+    state = a_world().state
+    save = Request("save_job", "report", {"job": {}, "new": True})
+    remove = Request("remove_job", "report")
+    shared = Request("set_shared", None, {"things": {}})
+    assert said.done(save, "Report", state, state, LA) == ["Report is saved."]
+    assert said.will(save, "Report", state, state, LA) == "Report will be saved."
+    assert said.done(remove, "Report", state, state, LA) == ["Report is removed."]
+    assert said.will(remove, "Report", state, state, LA) == (
+        "Report will be removed. Its past runs are kept."
+    )
+    assert said.done(shared, "", state, state, LA) == ["The shared things are saved."]
+    assert said.will(shared, "", state, state, LA) == "The shared things will be saved."
+
+
 def test_a_move_finds_its_own_change_when_a_tick_changed_another_move_too():
     # Between the two readings a live scheduler moved the 6:00 PM run again, editing move 5 in
     # place, and in the same tick used move 6 to make the 12:00 PM run. Both differ, and move 6

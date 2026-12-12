@@ -272,7 +272,7 @@ def _jobs_load(args: argparse.Namespace) -> int:
             print(f"Warning: the folder of {job.name} does not exist: {job.folder}")
     # The file as it was read, not `jobsfile.to_dict(parsed)`: that drops defaults, and a reload
     # turns a job back on only when the file says `on = true`.
-    request = Request("load_jobs", None, {"file": tomllib.loads(text)})
+    request = Request("load_jobs", None, {"file": tomllib.loads(text), "replace": args.replace})
     with _database(args) as conn:
         return _carry_out(
             args,
@@ -626,6 +626,11 @@ def build_parser() -> argparse.ArgumentParser:
     load.add_argument("file", type=Path)
     load.add_argument(
         "--allow-empty", action="store_true", help="load a file with no jobs, removing every job"
+    )
+    load.add_argument(
+        "--replace",
+        action="store_true",
+        help="load the file even if it undoes changes made on the page",
     )
     load.set_defaults(func=_jobs_load)
     save = jobs_commands.add_parser("save", help="write the jobs to a jobs file")

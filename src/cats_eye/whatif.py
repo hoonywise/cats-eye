@@ -25,6 +25,9 @@ _GOING = frozenset({forecast.PLANNED, *(state.value for state in ACTIVE)})
 _NOT_ABOUT_WHAT_STAYS = frozenset({"run_now", "stop"})
 # Requests whose own sentence names the run of the change they make.
 _NAME_A_RUN = frozenset({"skip", "move"})
+# Requests whose change is made outside the state: accepted, they leave it as it was, and still
+# something changes (the scheduler saves the shared things).
+_OUTSIDE_THE_STATE = frozenset({"set_shared"})
 
 type _Names = Callable[[str], str]
 type _Pair = tuple[forecast.PlanItem | None, forecast.PlanItem | None]
@@ -53,8 +56,8 @@ def _preview(
     after, refusal = rules.request(before, request, now, tz, live=live)
     if refusal is not None:
         return Preview(refusal, (), None)
-    if after == before:  # accepted, and nothing changes: the one place this is said
-        return Preview(None, (NOTHING,), after)
+    if after == before and request.kind not in _OUTSIDE_THE_STATE:
+        return Preview(None, (NOTHING,), after)  # accepted, and nothing changes: said only here
     name = _names(conn, after, before)
     key = request.job_key or ""
     # The request's own sentence first; for `off`, its warnings. When either plan cannot be

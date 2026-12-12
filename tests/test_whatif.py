@@ -86,6 +86,16 @@ def test_a_request_that_changes_nothing_says_so(home):
     assert lines(conn, "on", "build", local(9, 30)) == (whatif.NOTHING,)
 
 
+def test_saving_the_shared_things_is_said_though_the_state_does_not_change(home):
+    """The rules only check the shared things; the scheduler saves them outside the state."""
+    conn = morning_in_the_database(home)
+    things = {"bi-token": "BI token", "spare": None}
+    found = whatif.preview(
+        conn, Request("set_shared", None, {"things": things}), local(9, 30), LA, live=True
+    )
+    assert found.refusal is None and found.lines == ("The shared things will be saved.",)
+
+
 def test_stopping_a_run_names_the_jobs_after_it(home):
     w = World(job("a", start=at("08:00")), job("b", start=after("a")), start=local(7))
     w.to(local(8, 10))
