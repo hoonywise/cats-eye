@@ -889,9 +889,11 @@ def _load_jobs(
 ) -> tuple[State, str | None]:
     """The jobs file replaces every job (`_take_jobs`), or a mistake in it refuses the request.
 
-    Unless the request says `replace`, it is refused too when it would undo what was done on the
-    page (`_undone`). A load that is carried out leaves no job changed and no job removed on the
-    page: from then on, the file is the master copy.
+    Unless the request says `replace`, it is refused too when it would undo a change made to a
+    job on the page, or bring back a job removed there (`_undone`). That guards the jobs only:
+    the shared things set on the settings page are replaced by the file's `[shared]` table, as
+    the scheduler saves it. A load that is carried out leaves no job changed and no job removed
+    on the page: from then on, the file is the master copy.
     """
     file = req.args.get("file")
     if not isinstance(file, Mapping):
