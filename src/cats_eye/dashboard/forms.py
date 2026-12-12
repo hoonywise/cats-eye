@@ -5,9 +5,9 @@ Nothing here decides whether a job can be saved: the rules read the entry as a j
 it, and their refusal names every mistake.
 """
 
+import os
 import re
 from collections.abc import Collection, Mapping
-from pathlib import Path
 from typing import Any
 
 from cats_eye import durations, jobsfile
@@ -65,9 +65,11 @@ def key_from_name(name: str, taken: Collection[str]) -> str:
 
 def folder_warning(entry: Mapping[str, Any]) -> str | None:
     """A warning when the entry's folder is text that names no folder on this PC; a job may be
-    saved before its folder is made, so this is never a refusal."""
+    saved before its folder is made, so this is never a refusal. A folder that cannot be looked
+    at (no permission, a name too long) is not known to exist, so it is warned about the same
+    way: `os.path.isdir` says False for it, where `Path.is_dir` would raise."""
     folder = entry.get("folder")
-    if isinstance(folder, str) and not Path(folder).is_dir():
+    if isinstance(folder, str) and not os.path.isdir(folder):
         return FOLDER_MISSING.format(folder=folder)
     return None
 

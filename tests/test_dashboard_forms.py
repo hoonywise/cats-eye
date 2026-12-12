@@ -1,6 +1,7 @@
 """The job form: a job as the entry a jobs file holds, the routes that give it, and saving or
 removing a job from the page."""
 
+import os
 import re
 from dataclasses import replace
 
@@ -73,6 +74,31 @@ def test_a_folder_that_does_not_exist_is_a_warning_not_a_refusal(home, tmp_path)
     assert post(client, "/api/requests", save(entry)).get_json()["outcome"] == "done"
     saved_job = store.get_job(conn, "report")
     assert saved_job is not None and saved_job.folder == nowhere
+
+
+def test_a_folder_that_cannot_be_looked_at_is_a_warning_not_an_error(home, tmp_path, monkeypatch):
+    """A folder the dashboard cannot look at (no permission, a name too long) is not known to
+    exist: it is warned about like a missing one, and the job can still be saved."""
+    morning_in_the_database(home)
+    client = client_for(home)
+    locked = str(tmp_path / "locked" / "work")
+    looking = os.stat
+
+    def stat(path, *args, **kwargs):
+        if os.fspath(path) == locked:
+            raise PermissionError(13, "Permission denied", locked)
+        return looking(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    too_long = str(tmp_path / ("x" * 300))  # a name longer than any file system allows
+    for folder in (locked, too_long):
+        entry = {"name": "Report", "command": "true", "folder": folder}
+        answer = post(client, "/api/preview", save(entry))
+        assert answer.status_code == 200, folder
+        asked = answer.get_json()
+        assert asked["refusal"] is None
+        assert asked["warning"] == f"The folder does not exist on this PC: {folder}"
+        assert asked["lines"][0] == "Report will be saved."
 
 
 def test_a_mistake_in_the_form_is_the_refusal(home, tmp_path):
