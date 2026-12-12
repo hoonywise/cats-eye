@@ -35,6 +35,12 @@ function byId(id) {
   return document.getElementById(id);
 }
 
+// How long between asks. A test may make it longer with <html data-every-ms>.
+function everyMs() {
+  const set = Number(document.documentElement.dataset.everyMs);
+  return set > 0 ? set : EVERY_MS;
+}
+
 function dayLink(day) {
   return `/?day=${encodeURIComponent(day)}`;
 }
@@ -269,8 +275,8 @@ function drawDay(doc, came) {
   part("jobs", doc.jobs, () => drawJobs(doc.jobs));
 }
 
-// One ask at a time, every EVERY_MS; `refresh` asks at once, or as soon as the ask under way has
-// its answer.
+// One ask at a time, every EVERY_MS (`everyMs`); `refresh` asks at once, or as soon as the ask
+// under way has its answer.
 let timer = null;
 let asking = false;
 let again = false;
@@ -288,7 +294,7 @@ async function keepUpdating() {
     await update();
   } finally {
     asking = false;
-    const wait = again ? 0 : Math.max(0, EVERY_MS - (performance.now() - began));
+    const wait = again ? 0 : Math.max(0, everyMs() - (performance.now() - began));
     again = false;
     timer = window.setTimeout(keepUpdating, wait);
   }

@@ -206,9 +206,23 @@ def test_a_refusal_is_said_and_can_only_be_closed(served, page, let_go):
     assert requests_made(home) == 0
 
 
-def test_the_documents_are_asked_for_at_once_after_a_change(served, page):
+def paced(page: "Page", url: str, every_ms: int) -> None:
+    """The home page at `url` asks for its documents every `every_ms`: its <html> says
+    data-every-ms, as a test may make it."""
+
+    def answer(route: "Route") -> None:
+        got = route.fetch()
+        body = got.text().replace("<html ", f'<html data-every-ms="{every_ms}" ', 1)
+        route.fulfill(response=got, body=body)
+
+    page.route(f"{url}/", answer)
+
+
+def test_the_documents_are_asked_for_at_once_after_a_change(served, page, let_go):
     url, _, _ = served
+    paced(page, url, 60_000)  # only the ask made at once after "Do it" can come in time
     open_pane(page, url, "publish")
+    expect(page.locator("html")).to_have_attribute("data-every-ms", "60000")
     switch = page.locator("#pane-switch")
     expect(switch).to_have_attribute("aria-checked", "true")
     seen: list[str] = []  # in order: each ask by its path, and the answer to /api/requests
@@ -228,7 +242,7 @@ def test_the_documents_are_asked_for_at_once_after_a_change(served, page):
     expect(page.locator("#jobs tr[data-job=publish]")).to_contain_text("off")
     done = seen.index("answered")
     for path in ("/api/day", "/api/jobs/publish"):
-        assert path in seen[done:], path  # asked again after the answer, not only on its timer
+        assert path in seen[done:], path  # asked again after the answer: its timer is a minute
 
 
 # ---------------------------------------------------------------- the job pane
