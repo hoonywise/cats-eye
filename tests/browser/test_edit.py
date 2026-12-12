@@ -208,6 +208,31 @@ def test_a_mistake_is_shown_on_the_form(served, page):
     assert requests_made(home) == 0
 
 
+def test_a_value_the_field_would_drop_is_sent_as_typed_and_refused_in_the_files_words(served, page):
+    """A tries value such as `1e` (a number field reads it as empty) and a half-typed time in
+    "counted from" (a time field reads it as empty) reach the jobs file's rules as typed."""
+    url, _, home = served
+    page.goto(f"{url}/jobs/report/edit")
+    expect(page.locator("#f-name")).to_have_value("Report")
+    page.fill("#f-tries", "1e")
+    page.fill("#f-retry-wait", "5m")
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("#form-mistakes li")).to_have_text(
+        ["report: tries must be a whole number from 0 to 10"]
+    )
+    page.fill("#f-tries", "0")
+    page.fill("#f-retry-wait", "")
+    page.check("input[name=start][value=every]")
+    page.fill("#f-every", "6h")
+    page.fill("#f-from", "8:4")
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("#form-mistakes li")).to_have_text(
+        ['report: "8:4" is not a time; use HH:MM from 00:00 to 23:59']
+    )
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    assert requests_made(home) == 0
+
+
 def test_a_mistake_that_holds_a_semicolon_is_one_line(served, page):
     """The jobs file's sentence for a time names what was typed and holds "; " itself; each
     mistake still has a line of its own."""

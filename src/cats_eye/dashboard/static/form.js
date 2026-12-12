@@ -243,8 +243,11 @@ function checkOf() {
 function failsOf() {
   const tries = byId("f-tries");
   const wait = given("f-retry-wait");
-  if ((tries.value === "" || tries.value === tries.defaultValue) && wait === null) return null;
-  const fails = { tries: tries.value === "" ? 0 : Number(tries.value) };
+  const typed = tries.value.trim();
+  if ((typed === "" || typed === tries.defaultValue) && wait === null) return null;
+  // A whole number is sent as one; anything else as typed, for the jobs file to refuse in its
+  // own words.
+  const fails = { tries: /^[0-9]+$/.test(typed) ? Number(typed) : typed === "" ? 0 : typed };
   if (wait !== null) fails.wait = wait;
   return fails;
 }
