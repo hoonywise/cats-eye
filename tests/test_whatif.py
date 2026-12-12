@@ -255,3 +255,35 @@ def test_skipping_a_job_that_starts_after_another_gives_its_time(home):
         "The next run of B will be skipped.",
         "B's 10:10 AM run will be skipped: skipped by the owner.",
     )
+
+
+def test_turning_off_a_job_while_it_runs_says_exactly_this(home):
+    w = World(job("a", start=at("08:00", "12:00")), job("b", start=after("a")), start=local(7))
+    w.to(local(8, 10))
+    conn = saved(home, w, {"a": 3600, "b": 60})
+    assert lines(conn, "off", "a", local(8, 10)) == (
+        "A will be off until it is turned on again.",
+        "Warning: B starts after it and will not start by itself until it is on again.",
+        "A's 12:00 PM run is no longer planned.",
+        "B's 1:00 PM run is no longer planned.",
+        "Its run going now is not stopped.",
+        "Still planned after it: B.",
+    )
+
+
+def test_skipping_a_job_that_another_starts_after(home):
+    conn = morning_in_the_database(home)
+    assert lines(conn, "skip", "download", local(9, 30)) == (
+        "The next run of Download will be skipped (Tue Dec 8, 12:00 PM).",
+        "Load's run will be skipped: Download was skipped.",
+    )
+
+
+def test_a_plan_that_cannot_be_made_keeps_the_off_warnings(home, monkeypatch):
+    conn = morning_in_the_database(home)
+    monkeypatch.setattr(forecast, "_MAX_STEPS", 1)
+    assert lines(conn, "off", "download", local(9, 30)) == (
+        "Download will be off until it is turned on again.",
+        "Warning: Load starts after it and will not start by itself until it is on again.",
+        today.PLAN_FAILED,
+    )
