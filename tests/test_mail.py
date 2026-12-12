@@ -483,3 +483,8 @@ def test_mail_set_accepts_the_edges_of_the_port_range(
         "p@example.com",
     ]
     assert cli.main(["--home", str(home), *args, "--password-stdin"]) == 0
+
+
+def test_the_two_sentences_the_command_line_and_the_page_share():
+    assert mail.password_not_saved(ValueError("locked")) == "The password was not saved: locked."
+    assert mail.set_up_words("me@example.org") == "Mail is set up to send from me@example.org."

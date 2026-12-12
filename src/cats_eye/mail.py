@@ -20,6 +20,17 @@ NO_PASSWORD = "No password was given, so nothing was changed."
 TEST_SUBJECT = "cats-eye: test"
 TEST_BODY = "This is a test from cats-eye."
 
+
+def password_not_saved(error: BaseException) -> str:
+    """The sentence for a password the password store would not take."""
+    return f"The password was not saved: {error}."
+
+
+def set_up_words(sender: str) -> str:
+    """The sentence for mail that is set up."""
+    return f"Mail is set up to send from {sender}."
+
+
 _ADDRESS = re.compile(r"[^@\s]+@[^@\s]+")
 
 

@@ -505,7 +505,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
                 secrets.put(mail.PASSWORD_NAME, password)
             except secrets.Unavailable as error:
                 log.error("mail settings: the password was not saved (%s)", error)
-                return {"error": f"The password was not saved: {error}."}, 400
+                return {"error": mail.password_not_saved(error)}, 400
         else:
             try:
                 stored = secrets.get(mail.PASSWORD_NAME)
@@ -520,7 +520,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             mail.save(conn, settings)
         finally:
             conn.close()
-        return {"ok": True, "lines": [f"Mail is set up to send from {settings.sender}."]}
+        return {"ok": True, "lines": [mail.set_up_words(settings.sender)]}
 
     @app.post("/api/settings/mail/test")
     def test_mail() -> ResponseReturnValue:
