@@ -242,7 +242,7 @@ def _new(item: forecast.PlanItem, name: _Names, tz: tzinfo) -> str:
         return f"{job}'s run will be {_words(item.state, item.note)}."
     if item.start is None:
         return f"{job} is planned, {item.note}." if item.note else f"{job} is planned."
-    return _starts(job, item, item.start, tz, waits=item.note == forecast.WAITS_ITS_TURN)
+    return _starts(job, item.start, item.end, tz, waits=item.note == forecast.WAITS_ITS_TURN)
 
 
 def _moved(item: forecast.PlanItem, name: _Names, tz: tzinfo) -> str | None:
@@ -257,15 +257,15 @@ def _moved(item: forecast.PlanItem, name: _Names, tz: tzinfo) -> str | None:
         return _new(item, name, tz)
     if show_time(item.start, tz) == show_time(item.due, tz):
         return None
-    return _starts(job, item, item.start, tz, waits=True)
+    return _starts(job, item.start, item.end, tz, waits=True)
 
 
-def _starts(job: str, item: forecast.PlanItem, start: datetime, tz: tzinfo, *, waits: bool) -> str:
+def _starts(job: str, start: datetime, end: datetime | None, tz: tzinfo, *, waits: bool) -> str:
     """The line for an item that starts in the plan: when, and when it ends."""
     starts = f"{job} {'waits its turn, ' if waits else ''}starts about {show_time(start, tz)}"
-    if item.end is None:
+    if end is None:
         return f"{starts}, with no estimate yet for when it ends."
-    return f"{starts}, and ends about {show_time(item.end, tz)}."
+    return f"{starts}, and ends about {show_time(end, tz)}."
 
 
 def _ends(item: forecast.PlanItem) -> bool:
