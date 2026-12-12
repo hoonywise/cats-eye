@@ -10,9 +10,10 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from cats_eye import db, doctor, jobsfile, mail, store
-from cats_eye.model import Job
-from tests.builders import LA, local
+from cats_eye import ask, db, doctor, jobsfile, mail, store
+from cats_eye.dashboard import forms
+from cats_eye.model import Job, Request
+from tests.builders import LA, after, local
 from tests.cli_helpers import morning_in_the_database
 from tests.dash_helpers import served_from
 from tests.helpers import FakeSMTP
@@ -167,6 +168,31 @@ def test_changing_a_jobs_time(served, page):
     expect(page).to_have_url(re.compile(r"/#job=report$"))
     expect(row.locator(".ce-name small")).to_have_text("at 11:00 AM")
     expect(rule_line(page, "When").locator(".ce-rule-text")).to_have_text("at 11:00 AM")
+
+
+def test_a_form_opened_before_the_job_changed_cannot_save_over_the_change(served, page):
+    """The form sends the entry it was filled from: Report changed meanwhile (another tab), so
+    its Save is refused as any refusal is, and nothing is saved."""
+    url, clock, home = served
+    page.goto(f"{url}/jobs/report/edit")
+    expect(page.locator("#f-command")).to_have_value("true")
+    with closing(db.connect(home)) as conn:
+        entry = {**forms.entry_of(store.jobs(conn)["report"]), "command": "python report2.py"}
+        elsewhere = Request("save_job", "report", {"job": entry, "new": False})
+        assert ask.send(conn, home, elsewhere, clock, LA) == ("done", None)
+    asked = requests_made(home)
+    page.check("input[name=start][value=at]")
+    page.fill("#f-at", "11:00")
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("#form-mistakes li")).to_have_text(
+        ["Report was changed since this form was opened. Open it again to see the change"]
+    )
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    assert requests_made(home) == asked
+    with closing(db.connect(home)) as conn:
+        report = store.get_job(conn, "report")
+    assert report is not None
+    assert (report.command, report.start) == ("python report2.py", after("publish"))
 
 
 def test_every_setting_comes_back_as_it_was(served, page):

@@ -8,6 +8,8 @@
 // /api/preview): a refusal is shown at the top of the form, one of its mistakes a line (the
 // answer's `mistakes`; its text cannot be split into them), and nothing is sent. Otherwise the
 // dialog says what saving would do and sends it on "Do it". "Remove this job" goes the same way.
+// Save of a job that exists also sends the entry the form was filled from (`was`): the rules
+// refuse it when the job has changed since, so a form left open does not put back what it had.
 import { get, post } from "./api.js";
 import { ask } from "./dialog.js";
 import { make } from "./dom.js";
@@ -289,7 +291,9 @@ async function save() {
   await keyAsked; // the key made from the name as it is now
   const key = byId("f-key").value;
   const entry = entryOf();
-  const body = { kind: "save_job", job: key, args: { job: entry, new: isNew } };
+  const args = { job: entry, new: isNew };
+  if (!isNew) args.was = doc.entry; // the rules refuse it when the job has changed since
+  const body = { kind: "save_job", job: key, args };
   if (await act(`${byId("save").textContent} · ${entry.name}`, body)) {
     window.location.assign(`/#job=${encodeURIComponent(key)}`);
   }
