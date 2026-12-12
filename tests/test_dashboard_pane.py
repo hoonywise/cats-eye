@@ -275,6 +275,26 @@ def test_recent_runs_show_exit_codes_and_link_to_their_output(home):
     ]
 
 
+def test_a_recent_run_that_succeeded_after_a_failed_try_says_the_try_was_earlier(home):
+    # As `runs` says it: the exit code is an earlier try's, not the run's.
+    w = World(job("build", start=at("08:45")), start=local(8))
+    w.to(local(8, 50))
+    w.finish("build")
+    conn = saved(home, w)
+    (run,) = store.recent_runs(conn, "build", 10)
+    (first,) = store.tries(conn, run.id)
+    store.end_try(conn, first.id, local(8, 47), 1, "failed")  # `saved` wrote exit code 0
+    second = store.add_try(conn, run.id, 2, local(8, 48), f"output/{run.id}/try-2.log")
+    store.end_try(conn, second, local(8, 50), 0, "succeeded")
+    doc = pane.document(conn, "build", local(9), LA, live=True)
+    assert doc is not None
+    (shown,) = doc["runs"]
+    assert (shown["words"], shown["exit"]) == (
+        "succeeded (5m)",
+        "an earlier try failed: exit code 1",
+    )
+
+
 def test_recent_runs_still_going_or_never_started(home):
     conn = morning_in_the_database(home)
 

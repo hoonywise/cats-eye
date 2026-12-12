@@ -239,8 +239,8 @@ def _listed(items: list[str], last: str) -> str:
 
 def _run(conn: sqlite3.Connection, run: Run, tz: tzinfo) -> dict[str, Any]:
     """A recent run: its day, its start and end, its state in a symbol and in words (as `today`
-    words a run with no plan item), the exit codes of its failed tries, and where its output is
-    shown."""
+    words a run with no plan item), the exit codes of its failed tries as `runs` says them
+    (`today.exit_note`), and where its output is shown."""
     if run.started_at is None:
         span = ""
     elif run.ended_at is None:
@@ -253,6 +253,6 @@ def _run(conn: sqlite3.Connection, run: Run, tz: tzinfo) -> dict[str, Any]:
         "span": span,
         "symbol": day.SYMBOLS[run.state.value],
         "words": today.run_words(run),
-        "exit": today.exit_words(store.tries(conn, run.id)),
+        "exit": today.exit_note(run, store.tries(conn, run.id)),
         "output": f"/runs/{run.id}",
     }

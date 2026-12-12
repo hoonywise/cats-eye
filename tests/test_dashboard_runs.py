@@ -80,6 +80,39 @@ def test_a_failed_try_shows_its_exit_code(home):
     assert "failed" in body and "exit code 7" in body
 
 
+def a_try_line(body: str, number: int = 1) -> str:
+    """The line under "Try <number>": its times, its result and its exit code."""
+    after = body.split(f"<h2>Try {number}</h2>", 1)[1]
+    return after.split("<p>", 1)[1].split("</p>", 1)[0]
+
+
+def test_a_succeeded_try_shows_its_exit_code(home):
+    body = page(home, a_run_with_output(home, b"done\n"))  # `saved` wrote exit code 0
+    assert a_try_line(body).endswith(": succeeded (exit code 0)")
+
+
+def test_a_not_yet_try_shows_its_exit_code(home):
+    run_id = a_run_with_output(home, b"not there yet\n")
+    conn = db.connect(home)
+    conn.execute("UPDATE tries SET result = 'not_yet', exit_code = 75 WHERE run_id = ?", (run_id,))
+    conn.commit()
+    conn.close()
+    assert a_try_line(page(home, run_id)).endswith(": not yet (exit code 75)")
+
+
+def test_a_try_still_running_shows_no_exit_code(home):
+    run_id = a_run_with_output(home, b"working\n")
+    conn = db.connect(home)
+    conn.execute("UPDATE runs SET state = 'running', ended_at = NULL WHERE id = ?", (run_id,))
+    conn.execute(
+        "UPDATE tries SET result = NULL, ended_at = NULL, exit_code = NULL WHERE run_id = ?",
+        (run_id,),
+    )
+    conn.commit()
+    conn.close()
+    assert a_try_line(page(home, run_id)).endswith(" AM: running")
+
+
 def test_an_output_path_outside_the_output_folder_is_not_read(home):
     run_id = a_run_with_output(home, b"fine\n")
     (home / "secret.txt").write_text("TOP SECRET")

@@ -213,7 +213,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
                         attempt.result,
                         current=run.state is RunState.RUNNING and attempt is attempts[-1],
                     ),
-                    "exit": today.exit_words([attempt]),
+                    "exit": today.try_exit_words(attempt),
                     "text": None if saved is None else saved[0],
                     "cut": saved is not None and saved[1],
                     "note": note,

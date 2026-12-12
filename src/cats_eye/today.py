@@ -383,13 +383,33 @@ def exit_words(tries: Sequence[Try]) -> str:
     if not codes:
         return ""
     if all(code is None for code in codes):
-        return "no exit code"
+        return _code_words(None)
     if None in codes:
-        return ", then ".join(
-            "no exit code" if code is None else f"exit code {code}" for code in codes
-        )
+        return ", then ".join(_code_words(code) for code in codes)
     distinct = list(dict.fromkeys(str(code) for code in codes))
     return ("exit code " if len(distinct) == 1 else "exit codes ") + ", ".join(distinct)
+
+
+def exit_note(run: Run, tries: Sequence[Try]) -> str:
+    """The exit codes of the run's failed tries as `runs` says them after its state: for a failed
+    run, `exit_words`; for a run in any other state, `an earlier try failed: <exit_words>`;
+    nothing when no try failed."""
+    exits = exit_words(tries)
+    if not exits or run.state is RunState.FAILED:
+        return exits
+    return f"an earlier try failed: {exits}"
+
+
+def try_exit_words(found: Try) -> str:
+    """One try's own exit code, whatever its result; `no exit code` for a failed try that has
+    none; nothing for any other try that has none, such as one still running."""
+    if found.exit_code is None and found.result != "failed":
+        return ""
+    return _code_words(found.exit_code)
+
+
+def _code_words(code: int | None) -> str:
+    return "no exit code" if code is None else f"exit code {code}"
 
 
 def _moment(moment: datetime, now: datetime, tz: tzinfo) -> str:
@@ -407,12 +427,8 @@ def _run_line(
         started, length, output = "never started", "-", "-"
     else:
         tries = store.tries(conn, run.id)
-        if exits := exit_words(tries):
-            words += (
-                f" ({exits})"
-                if run.state is RunState.FAILED
-                else f" (an earlier try failed: {exits})"
-            )
+        if note := exit_note(run, tries):
+            words += f" ({note})"
         started = f"started {_moment(run.started_at, now, tz)}"
         ended = run.ended_at
         length = (
