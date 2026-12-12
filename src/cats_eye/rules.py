@@ -235,7 +235,7 @@ def _after_ended(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
         if run.state in FAILED:
             count = _not_run(state.jobs, run, run.state, now)
             effects += _alert("failed", run, job, count=count)
-        if not run.with_followers or run.state is RunState.NOT_YET:
+        if not followers_follow(run) or run.state is RunState.NOT_YET:
             continue
         if (
             run.state is RunState.SUCCEEDED
@@ -276,6 +276,12 @@ def _after_ended(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
     for key in switched_off:
         state = _turn_off(state, key, now)
     return state, effects
+
+
+def followers_follow(run: Run) -> bool:
+    """Whether the jobs that start after the run's job follow this run once it ends: true but for
+    a Run now asked for without them."""
+    return run.with_followers
 
 
 def _following(
@@ -339,7 +345,7 @@ def _followers(
 def _not_run(jobs: Mapping[str, Job], run: Run, ended_as: RunState, now: datetime) -> int:
     """The count for an alert about a run that ended that way, when it ended or else now; 0 for a
     Run now that does not reach the jobs after it."""
-    if not run.with_followers:
+    if not followers_follow(run):
         return 0
     return not_run_after(jobs, run.job_key, ended_as, ended_at=run.ended_at or now, now=now)
 

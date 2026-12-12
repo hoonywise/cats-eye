@@ -291,20 +291,25 @@ def _stays(
     request: Request, after: State, will_be: Iterable[forecast.PlanItem], name: _Names
 ) -> list[str]:
     """What goes on as it is: the request's job's run going now, and the jobs still planned
-    after it; and, for a skip or a move of a job that is off, when it would matter."""
+    after it when they follow that run (`rules.followers_follow`); and, for a skip or a move of a
+    job that is off, when it would matter."""
     key = request.job_key or ""
     found: list[str] = []
-    going = any(
-        run.job_key == key and run.state is RunState.RUNNING and not run.stop_requested
-        for run in after.runs
+    going = next(
+        (
+            run
+            for run in after.runs
+            if run.job_key == key and run.state is RunState.RUNNING and not run.stop_requested
+        ),
+        None,
     )
-    if going and request.kind not in _NOT_ABOUT_WHAT_STAYS:
+    if going is not None and request.kind not in _NOT_ABOUT_WHAT_STAYS:
         found.append("Its run going now is not stopped.")
         after_it = {job.key for job in said.followers(after.jobs, key)}
         planned = sorted(
             {name(item.job_key) for item in will_be if not _ends(item) and item.job_key in after_it}
         )
-        if planned:
+        if planned and rules.followers_follow(going):
             found.append(f"Still planned after it: {', '.join(planned)}.")
     job = after.jobs.get(key)
     if request.kind in _NAME_A_RUN and job is not None and not job.on:

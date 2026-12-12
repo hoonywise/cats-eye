@@ -247,6 +247,33 @@ def test_a_skip_while_the_job_runs(home):
     )
 
 
+def test_the_jobs_after_a_run_by_hand_without_them_are_not_said_to_follow_it(home):
+    # A's run going now was asked for by hand without the jobs after it: B follows A's 2:00 PM
+    # run, not this one.
+    w = World(job("a", start=at("10:00", "14:00")), job("b", start=after("a")), start=local(8))
+    w.to(local(9))
+    assert w.request("run_now", "a") is None  # it starts at once
+    conn = saved(home, w, {"a": 1800, "b": 60})
+    said = lines(conn, "skip", "a", local(9))
+    assert said == (
+        "The next run of A will be skipped (Tue Dec 8, 10:00 AM).",
+        "B's 10:30 AM run will be skipped: A was skipped.",
+        "Its run going now is not stopped.",
+    )
+    assert "Still planned after it: B." not in said
+
+
+def test_the_jobs_after_a_run_by_hand_with_them_are_said_to_follow_it(home):
+    w = World(job("a", start=at("10:00", "14:00")), job("b", start=after("a")), start=local(8))
+    w.to(local(9))
+    assert w.request("run_now", "a", with_followers=True) is None
+    conn = saved(home, w, {"a": 1800, "b": 60})
+    assert lines(conn, "skip", "a", local(9))[-2:] == (
+        "Its run going now is not stopped.",
+        "Still planned after it: B.",
+    )
+
+
 def test_skipping_a_job_that_starts_after_another_gives_its_time(home):
     # Its skip has no slot, so no run is named by the own sentence: the plan gives the time.
     w = World(job("a", start=at("10:00")), job("b", start=after("a")), start=local(9))
