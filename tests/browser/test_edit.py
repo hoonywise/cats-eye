@@ -37,6 +37,8 @@ def saved_from_the_dialog(page: "Page", first_line: str, outcome: str) -> None:
     """The dialog opened by the form says `first_line` first; "Do it", then the outcome; Close."""
     dialog = page.locator("dialog[open]")
     expect(dialog.locator("#ask-lines li").first).to_have_text(first_line)
+    expect(dialog.locator("#ask-warning")).to_have_count(1)  # the check below looks at something
+    expect(dialog.locator("#ask-warning")).to_be_hidden()  # an existing folder: no warning
     dialog.get_by_role("button", name="Do it").click()
     expect(dialog.locator(".ce-outcome li")).to_have_text([outcome])
     dialog.get_by_role("button", name="Close").click()
@@ -54,7 +56,6 @@ def test_adding_a_job(served, page):
     page.check("input[name=start][value=at]")
     page.fill("#f-at", "11:00")
     page.get_by_role("button", name="Save").click()
-    expect(page.locator("dialog[open] #ask-warning")).to_be_hidden()
     saved_from_the_dialog(page, "Weekly extract will be saved.", "Weekly extract is saved.")
     expect(page).to_have_url(re.compile(r"/#job=weekly-extract$"))
     row = page.locator(".ce-row[data-job=weekly-extract]")
