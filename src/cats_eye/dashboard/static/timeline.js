@@ -190,7 +190,7 @@ function hours(range) {
 // A row's elements, and for each piece its drawn marks (each with the mark it draws), its label
 // and where the label begins: `gap` pixels after the place `at` (0 to 100) where its last mark
 // ends, or nowhere yet (`at` null) for a piece with no marks. `placeLabels` places the labels once
-// the row is laid out. `text` is the row's part of the document as it was drawn, and `moves`
+// the row is laid out. `doc` is the row's part of the document as it was drawn, and `moves`
 // says something in it is placed at "now".
 function jobRow(row, range, nowMs, now) {
   const name = make("div", "ce-name");

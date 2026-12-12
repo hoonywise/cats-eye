@@ -266,6 +266,14 @@ def test_the_form_pages(home):
     assert client.get("/jobs/nothing/edit").status_code == 404
 
 
+def test_the_two_day_pickers_are_told_apart(home):
+    """A screen reader names each group: the days of "at these times" and those of "every"."""
+    morning_in_the_database(home).close()
+    form = client_for(home).get("/jobs/new").get_data(as_text=True)
+    labels = re.findall(r'role="group" aria-label="(On these days[^"]*)"', form)
+    assert labels == ["On these days, at these times", "On these days, every"]
+
+
 def test_removing_a_job_from_the_page(home):
     morning_in_the_database(home)
     client = client_for(home)

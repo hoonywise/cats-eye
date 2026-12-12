@@ -128,9 +128,9 @@ The page (`static/*.js`, `templates/base.html`), after Task 13 and the review's 
 
 Found by the review of pull request B (#7) and left for later (minor):
 - A "Do it" whose answer takes longer than `PAGE_WAIT_S` but less than the scheduler's 10 s give-up says "not answering" though the request may be carried out; a second press is refused harmlessly.
-- `today.last_words` (the jobs list's "last") picks the latest ended run by due time, not by when it ended.
+- `today.last_words` (the jobs list's "last") picks the latest ended run by due time, not by when it ended. Fixed in pull request C.
 - Tests: the 0.5 s window in the refresh test; the log rotation test proves nothing on macOS; the Tab loop is copied in two browser tests.
-- Reads: `plan_of` reads the state twice per preview; the pane makes one tries query per recent run; `timeline.js` keeps each row's data twice.
+- Reads: `plan_of` reads the state twice per preview; the pane makes one tries query per recent run (fixed in pull request C); `timeline.js` keeps each row's data twice (fixed in pull request C).
 
 ## Global Constraints
 

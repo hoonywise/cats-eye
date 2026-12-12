@@ -35,11 +35,11 @@
 <legend>When it starts</legend>
 <div class="ce-choice"><label><input type="radio" name="start" value="at"> at these times:</label>
 <input class="ce-field" id="f-at" aria-label="At these times" placeholder="08:45, 13:00" spellcheck="false">
-<span class="ce-days" role="group" aria-label="On these days">on {% for day in days %}<label class="ce-tick"><input type="checkbox" name="at-days" value="{{ day }}" checked> {{ day|capitalize }}</label>{% endfor %}</span></div>
+<span class="ce-days" role="group" aria-label="On these days, at these times">on {% for day in days %}<label class="ce-tick"><input type="checkbox" name="at-days" value="{{ day }}" checked> {{ day|capitalize }}</label>{% endfor %}</span></div>
 <div class="ce-choice"><label><input type="radio" name="start" value="every"> every</label>
 <input class="ce-field ce-short" id="f-every" aria-label="Every" placeholder="6h" spellcheck="false">
 counted from <input class="ce-field ce-short" id="f-from" aria-label="Counted from" placeholder="00:00" spellcheck="false">
-<span class="ce-days" role="group" aria-label="On these days">on {% for day in days %}<label class="ce-tick"><input type="checkbox" name="every-days" value="{{ day }}" checked> {{ day|capitalize }}</label>{% endfor %}</span>
+<span class="ce-days" role="group" aria-label="On these days, every">on {% for day in days %}<label class="ce-tick"><input type="checkbox" name="every-days" value="{{ day }}" checked> {{ day|capitalize }}</label>{% endfor %}</span>
 <label class="ce-tick"><input type="checkbox" id="f-until-success"> until it succeeds, then switch itself off</label></div>
 <div class="ce-choice"><label><input type="radio" name="start" value="after"> after</label>
 <select class="ce-field" id="f-after" aria-label="After this job"></select>
