@@ -1,4 +1,4 @@
-from cats_eye import forecast, rules, today, whatif
+from cats_eye import forecast, rules, store, today, whatif
 from cats_eye.model import Request
 from tests.builders import LA, World, after, at, job, local
 from tests.cli_helpers import morning_in_the_database, saved
@@ -89,13 +89,78 @@ def test_a_request_that_changes_nothing_says_so(home):
 
 
 def test_saving_the_shared_things_is_said_though_the_state_does_not_change(home):
-    """The rules only check the shared things; the scheduler saves them outside the state."""
+    """The rules only check the shared things; the scheduler saves them outside the state. What
+    the table changes is said by comparing it with the one stored (none here)."""
     conn = morning_in_the_database(home)
     things = {"bi-token": "BI token", "spare": None}
     found = whatif.preview(
         conn, Request("set_shared", None, {"things": things}), local(9, 30), LA, live=True
     )
-    assert found.refusal is None and found.lines == ("The shared things will be saved.",)
+    assert found.refusal is None and found.lines == (
+        "The shared things will be saved.",
+        "bi-token will be added, named BI token.",
+        "spare will be added.",
+    )
+
+
+def shared_lines(home, stored, things):
+    """The lines for set_shared with `things`, in the morning with `stored` as the shared things."""
+    conn = morning_in_the_database(home)
+    store.replace_shared(conn, stored)
+    return lines(conn, "set_shared", None, local(9, 30), things=things)
+
+
+def test_shared_things_that_change_nothing_say_so(home):
+    """A Rename with the name as it was, or an Add of a key with its name: nothing changes."""
+    table = {"bi-token": "BI token", "spare": None}
+    assert shared_lines(home, table, dict(table)) == (whatif.NOTHING,)
+
+
+def test_shared_things_say_each_change_in_key_order(home):
+    stored = {"bi-token": "BI token", "db-a": "Database A", "old": None, "spare": "Spare"}
+    things = {
+        "bi-token": "BI token",
+        "spare": None,
+        "printer": "Printer",
+        "new": None,
+        "db-a": "Database B",
+    }
+    assert shared_lines(home, stored, things) == (
+        "The shared things will be saved.",
+        "db-a will be renamed Database B.",
+        "new will be added.",
+        "old will be removed.",
+        "printer will be added, named Printer.",
+        "spare will lose its name.",
+    )
+
+
+def test_a_table_from_an_older_page_says_the_thing_it_drops(home):
+    # The page was filled when there were a and b; c was added since. Its Rename of a sends the
+    # table it has, which has no c.
+    stored = {"a": None, "b": None, "bi-token": None, "c": None}
+    things = {"a": "Renamed A", "b": None, "bi-token": None}
+    assert shared_lines(home, stored, things) == (
+        "The shared things will be saved.",
+        "a will be renamed Renamed A.",
+        "c will be removed.",
+    )
+
+
+def test_an_add_of_a_key_there_already_is_said_to_rename_it(home):
+    stored = {"bi-token": None, "db-a": "Database A"}
+    assert shared_lines(home, stored, {"bi-token": None, "db-a": "Database Z"}) == (
+        "The shared things will be saved.",
+        "db-a will be renamed Database Z.",
+    )
+
+
+def test_an_add_of_a_key_there_already_with_no_name_is_said_to_take_its_name(home):
+    stored = {"bi-token": None, "db-a": "Database A"}
+    assert shared_lines(home, stored, {"bi-token": None, "db-a": None}) == (
+        "The shared things will be saved.",
+        "db-a will lose its name.",
+    )
 
 
 def test_saving_a_new_time_says_what_moves(home):

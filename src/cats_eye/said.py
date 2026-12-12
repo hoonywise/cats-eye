@@ -95,6 +95,26 @@ def off_warnings(jobs: Mapping[str, Job], job_key: str) -> list[str]:
     ]
 
 
+def shared_changes(stored: Mapping[str, str | None], table: Mapping[str, str | None]) -> list[str]:
+    """What saving the shared things `table` would change in the `stored` ones, one sentence a
+    thing that differs, in key order; none when they are the same."""
+    lines: list[str] = []
+    for key in sorted(stored.keys() | table.keys()):
+        if key not in table:
+            lines.append(f"{key} will be removed.")
+            continue
+        name = table[key]
+        if key not in stored:
+            lines.append(
+                f"{key} will be added." if name is None else f"{key} will be added, named {name}."
+            )
+        elif name != stored[key]:
+            lines.append(
+                f"{key} will lose its name." if name is None else f"{key} will be renamed {name}."
+            )
+    return lines
+
+
 def _unknown(request: Request) -> ValueError:
     return ValueError(f"no sentence for a {request.kind} request")
 

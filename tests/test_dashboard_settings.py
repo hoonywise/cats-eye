@@ -304,7 +304,7 @@ def test_a_shared_thing_is_renamed_through_the_rules(home, request):
     assert post(client, "/api/preview", body).get_json() == {
         "refusal": None,
         "mistakes": [],
-        "lines": ["The shared things will be saved."],
+        "lines": ["The shared things will be saved.", "spare will be renamed Spare seat."],
     }
     assert post(client, "/api/requests", body).get_json() == {
         "outcome": "done",

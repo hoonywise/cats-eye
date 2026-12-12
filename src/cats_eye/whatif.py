@@ -3,7 +3,9 @@
 Nothing here decides anything and nothing is written. Each line is read from one of three
 places: the rules' answer to the request, the request's own sentence (`said`), and the plan for
 the rest of the day made from the state before and from the state after (`today.plan_of`). The
-plan assumes each try succeeds, so nothing is said about retries.
+plan assumes each try succeeds, so nothing is said about retries. A change to the shared things
+is made outside the state: it is said from its table compared with the one stored
+(`said.shared_changes`).
 """
 
 import sqlite3
@@ -25,9 +27,6 @@ _GOING = frozenset({forecast.PLANNED, *(state.value for state in ACTIVE)})
 _NOT_ABOUT_WHAT_STAYS = frozenset({"run_now", "stop"})
 # Requests whose own sentence names the run of the change they make.
 _NAME_A_RUN = frozenset({"skip", "move"})
-# Requests whose change is made outside the state: accepted, they leave it as it was, and still
-# something changes (the scheduler saves the shared things).
-_OUTSIDE_THE_STATE = frozenset({"set_shared"})
 # Requests that can give the job's runs new slots (a new time): its runs are matched in order.
 _NEW_SLOTS = frozenset({"save_job"})
 
@@ -58,8 +57,15 @@ def _preview(
     after, refusal = rules.request(before, request, now, tz, live=live)
     if refusal is not None:
         return Preview(refusal, (), None)
-    if after == before and request.kind not in _OUTSIDE_THE_STATE:
-        return Preview(None, (NOTHING,), after)  # accepted, and nothing changes: said only here
+    if request.kind == "set_shared":
+        # Accepted, it leaves the state as it was: the scheduler saves the table outside it. What
+        # it changes is said by comparing it with the table stored.
+        found = said.shared_changes(store.shared(conn), request.args["things"])
+        if not found:
+            return Preview(None, (NOTHING,), after)
+        return Preview(None, (said.will(request, "", before, after, tz), *found), after)
+    if after == before:
+        return Preview(None, (NOTHING,), after)  # accepted, and nothing changes
     name = _names(conn, after, before)
     key = request.job_key or ""
     # The request's own sentence first; for `off`, its warnings. When either plan cannot be
