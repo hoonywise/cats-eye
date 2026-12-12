@@ -189,9 +189,12 @@ def _entry_document(conn: sqlite3.Connection, key: str) -> dict[str, Any] | None
 
 def _new_entry_document(conn: sqlite3.Connection, name: str) -> dict[str, Any]:
     """The same for a new job: an empty entry, every job's name, and the key made from `name`
-    (none without a name)."""
-    jobs, shared = _form_reads(conn)
-    made = forms.key_from_name(name, jobs) if name.strip() else ""
+    (none without a name). The key made is none a job has ever had: a removed job's runs are
+    kept under its key, and a new job given it would take them over."""
+    with store.one_reading(conn):
+        jobs, shared = _form_reads(conn)
+        taken = store.job_keys(conn)
+    made = forms.key_from_name(name, taken) if name.strip() else ""
     names = {key: job.name for key, job in jobs.items()}
     return {"key": made, "entry": {}, "names": names, "shared": shared}
 

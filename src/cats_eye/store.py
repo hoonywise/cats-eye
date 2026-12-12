@@ -133,6 +133,11 @@ def jobs(conn: sqlite3.Connection) -> dict[str, Job]:
     return {row["key"]: _job(row) for row in rows}
 
 
+def job_keys(conn: sqlite3.Connection) -> set[str]:
+    """The key of every job there has been, removed ones too: their runs are kept under it."""
+    return {row["key"] for row in conn.execute("SELECT key FROM jobs")}
+
+
 def shared(conn: sqlite3.Connection) -> dict[str, str | None]:
     rows = conn.execute("SELECT key, name FROM shared ORDER BY key").fetchall()
     return {row["key"]: row["name"] for row in rows}

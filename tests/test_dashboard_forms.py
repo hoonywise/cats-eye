@@ -213,6 +213,20 @@ def test_a_new_jobs_entry_is_empty_and_its_key_is_made_from_its_name(home):
     assert client.get("/api/new-job?name=New").get_json()["key"] == "new"
 
 
+def test_a_key_made_from_a_name_is_never_a_removed_jobs(home):
+    """A removed job's runs stay under its key: a new job given it would take them over. A key
+    typed by hand may still bring a removed job's key back, on purpose."""
+    morning_in_the_database(home).close()
+    client = client_for(home)
+    for key in ("load", "download"):  # Load starts after Download
+        removed = post(client, "/api/requests", {"kind": "remove_job", "job": key, "args": {}})
+        assert removed.get_json()["outcome"] == "done"
+    assert client.get("/api/new-job?name=Download").get_json()["key"] == "download-2"
+    entry = {"name": "Download", "command": "true", "folder": "."}
+    typed = post(client, "/api/requests", save(entry, key="download", new=True))
+    assert typed.get_json()["outcome"] == "done"
+
+
 def test_a_job_keyed_new_is_changed_like_any_other(home):
     """A new job's empty entry is at a path no job's key can take, so a job whose key is "new"
     gets its own entry and its own form."""
