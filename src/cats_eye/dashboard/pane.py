@@ -14,14 +14,13 @@ from typing import Any
 from cats_eye import durations, forecast, rules, store, times, today
 from cats_eye.clock import show, show_day, show_time
 from cats_eye.dashboard import day
-from cats_eye.model import ACTIVE, Change, Check, Job, Request, Run, RunState, State
+from cats_eye.model import ACTIVE, Change, Check, Job, Request, Run, State
 
 RECENT_RUNS = 10
 NOTHING_TODAY = "nothing today"
 
 # A piece in one of these states has not ended: it is going on, or still to come.
 _NOT_ENDED = frozenset({forecast.PLANNED, *(state.value for state in ACTIVE)})
-_FAILED = frozenset({RunState.FAILED, RunState.TIMED_OUT})
 # The controls whose `off` is the rules' answer to a request of the same kind.
 _ASKED = ("run_now", "skip", "stop", "on", "off")
 # Each event a job can email about, as "Email me" says it, in the order it says them.
@@ -88,14 +87,13 @@ def _state_today(entries: Iterable[today.Entry], key: str) -> str:
 def _changes_today(changes: Iterable[Change], key: str, now: datetime, tz: tzinfo) -> list[str]:
     """Each change of the job still to be used, in the order made. A change that has expired is
     left out: only no tick has dropped it yet."""
-    mine = [c for c in changes if c.job_key == key and not c.used and c.expires_at > now]
-    moved = {c.slot: c.new_due_at for c in mine if c.kind == "move" and c.new_due_at is not None}
+    mine = rules.changes_to_come(changes, key, now)
     lines: list[str] = []
     for change in mine:
         if change.kind == "skip" and change.slot is None:  # a job that starts after another
             lines.append("Its next run will be skipped.")
         elif change.kind == "skip" and change.slot is not None:
-            due = moved.get(change.slot) or change.slot
+            due = rules.due_after_moves(mine, key, change.slot)
             lines.append(f"Its next run ({show(due, tz)}) will be skipped.")
         elif change.slot is not None and change.new_due_at is not None:
             old, new = show_time(change.slot, tz), show_time(change.new_due_at, tz)
@@ -128,7 +126,7 @@ def _controls(
     is Run now, shown when the job's latest run that ended failed or timed out."""
     off = {kind: rules.request(state, Request(kind, key), now, tz, live=live)[1] for kind in _ASKED}
     latest = next((run for run in recent if run.state not in ACTIVE), None)
-    failed = latest is not None and latest.state in _FAILED
+    failed = latest is not None and latest.state in rules.FAILED
     return {
         "run_now": _control(True, off["run_now"]),
         "rerun": _control(failed, off["run_now"]),

@@ -5,7 +5,7 @@ The command line and the dashboard both say these, so they are made here and now
 from collections.abc import Mapping
 from datetime import tzinfo
 
-from cats_eye import ask
+from cats_eye import ask, rules
 from cats_eye.clock import show, show_time
 from cats_eye.model import After, Change, Job, Request, State
 
@@ -30,8 +30,7 @@ def skipped(name: str, job_key: str, before: State, after: State, tz: tzinfo) ->
     slot = change.slot if change else None
     if slot is None:
         return f"The next run of {name} will be skipped."
-    moves = [c for c in _changes(after, job_key, "move").values() if c.slot == slot]
-    due = next((c.new_due_at for c in moves if c.new_due_at), slot)
+    due = rules.due_after_moves(after.changes, job_key, slot)
     return f"The next run of {name} will be skipped ({show(due, tz)})."
 
 

@@ -43,7 +43,7 @@ _HHMM = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
 # scheduler itself has been awake this long: after the PC sleeps, runners get time to beat again.
 _HEARTBEAT_LIMIT = timedelta(seconds=60)
 _WAITING = frozenset({RunState.WAITING_CHECK, RunState.WAITING_TURN, RunState.RETRYING})
-_FAILED = frozenset({RunState.FAILED, RunState.TIMED_OUT})
+FAILED = frozenset({RunState.FAILED, RunState.TIMED_OUT})
 
 NOT_RUNNING = "cats-eye was not running"
 SKIPPED_BY_OWNER = "skipped by the owner"
@@ -232,7 +232,7 @@ def _after_ended(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
         job = state.jobs.get(run.job_key)
         if job is None:
             continue
-        if run.state in _FAILED:
+        if run.state in FAILED:
             count = _not_run(state.jobs, run, run.state, now)
             effects += _alert("failed", run, job, count=count)
         if not run.with_followers or run.state is RunState.NOT_YET:
@@ -768,11 +768,11 @@ def runs_to_come_today(
     taken = _taken_slots(state.runs, job.key)
     moved = {
         c.slot: c.new_due_at
-        for c in _unused(state.changes, job.key, "move")
-        if c.slot is not None
+        for c in changes_to_come(state.changes, job.key, now)
+        if c.kind == "move"
+        and c.slot is not None
         and c.new_due_at is not None
         and c.slot not in taken
-        and c.expires_at > now
     }
     to_come = {
         slot: slot
@@ -992,6 +992,24 @@ def _last_beat(run: Run) -> datetime:
 
 def _taken_slots(runs: Iterable[Run], job_key: str) -> set[datetime]:
     return {r.slot for r in runs if r.job_key == job_key and r.slot is not None}
+
+
+def changes_to_come(changes: Iterable[Change], job_key: str, now: datetime) -> list[Change]:
+    """The job's changes not yet used and not expired, in the order made."""
+    return [c for c in changes if c.job_key == job_key and not c.used and c.expires_at > now]
+
+
+def due_after_moves(changes: Iterable[Change], job_key: str, slot: datetime) -> datetime:
+    """The moment a slot's run is due: the new time of a move of that slot when there is one,
+    else the slot."""
+    return next(
+        (
+            c.new_due_at
+            for c in changes
+            if c.job_key == job_key and c.kind == "move" and c.slot == slot and c.new_due_at
+        ),
+        slot,
+    )
 
 
 def _unused(changes: Iterable[Change], job_key: str, kind: str) -> list[Change]:
