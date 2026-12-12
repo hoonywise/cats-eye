@@ -1,6 +1,9 @@
+import pathlib
+
 import pytest
 
-from cats_eye import db, store
+from cats_eye import db, paths, store
+from cats_eye.dashboard.app import OUTPUT_SHOWN_BYTES
 from tests.cli_helpers import morning_in_the_database
 from tests.dash_helpers import client_for
 
@@ -69,7 +72,6 @@ def test_a_short_output_does_not_say_it_was_cut(home):
 
 def test_a_failed_try_shows_its_exit_code(home):
     run_id = a_run_with_output(home, b"boom\n")
-    conn = morning_in_the_database(home) if False else None
     conn = db.connect(home)
     conn.execute("UPDATE tries SET result = 'failed', exit_code = 7 WHERE run_id = ?", (run_id,))
     conn.commit()
@@ -161,3 +163,27 @@ def test_a_cut_off_try_is_interrupted_and_the_one_running_now_is_running(home):
     conn.close()
     body = page(home, run_id)
     assert "AM: interrupted" in body and "AM: running" in body
+
+
+def test_an_output_of_exactly_the_shown_size_is_not_cut(home):
+    body = page(home, a_run_with_output(home, b"A" * (OUTPUT_SHOWN_BYTES - 5) + b"last\n"))
+    assert "last" in body
+    assert "Showing the end" not in body
+
+
+def test_output_that_cannot_be_read_says_so(home, monkeypatch):
+    run_id = a_run_with_output(home, b"fine\n")
+    opened = pathlib.Path.open
+
+    def refuse(self, *args, **kwargs):
+        if self.name.startswith("try-"):
+            raise PermissionError("secret detail of the error")
+        return opened(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "open", refuse)
+    body = page(home, run_id)
+    assert "The output of this try could not be read." in body
+    assert "No output is kept" not in body
+    log = (paths.logs_dir(home) / "dashboard.log").read_text(encoding="utf-8")
+    assert f"run {run_id}: its output could not be read (PermissionError)" in log
+    assert "secret detail" not in log

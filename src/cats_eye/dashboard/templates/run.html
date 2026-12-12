@@ -15,7 +15,7 @@
 <h2>Try {{ t.number }}</h2>
 <p>{{ t.started }}{% if t.ended %} to {{ t.ended }}{% endif %}: {{ t.result }}{% if t.exit %} ({{ t.exit }}){% endif %}</p>
 {% if t.text is none %}
-<p>{{ missing }}</p>
+<p>{{ t.note }}</p>
 {% elif t.text == "" %}
 <p>{{ empty }}</p>
 {% else %}

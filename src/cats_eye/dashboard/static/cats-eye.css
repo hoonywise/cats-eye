@@ -785,7 +785,7 @@ main {
 }
 
 .ce-runtimes dt {
-  color: var(--muted, inherit);
+  color: var(--ink2);
 }
 
 .ce-runtimes dd {

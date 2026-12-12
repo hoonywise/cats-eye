@@ -27,11 +27,12 @@ FAILED = "Something went wrong. The dashboard log has details."
 NOT_A_DAY = "The day must be a date written as YYYY-MM-DD."
 NO_SUCH_JOB = "There is no such job."
 OUTPUT_SHOWN_BYTES = 200_000  # a run's page shows this much of the end of each try's output
-OUTPUT_CUT = "Showing the end of the output (the last 200 KB)."
+OUTPUT_CUT = f"Showing the end of the output (the last {OUTPUT_SHOWN_BYTES // 1000} KB)."
 OUTPUT_EMPTY = (
     "This try printed nothing. A job that writes to its own log file prints nothing here."
 )
 OUTPUT_NONE = "No output is kept for this try."
+OUTPUT_UNREADABLE = "The output of this try could not be read."
 # The page's six controls; Run again is Run now with the jobs after it.
 PAGE_KINDS = frozenset({"run_now", "skip", "move", "stop", "on", "off"})
 PAGE_WAIT_S = 5.0  # how long a control waits for a running scheduler to answer
@@ -97,18 +98,19 @@ def _name(conn: sqlite3.Connection, key: str) -> str:
 def _saved_output(home: Path, kept: str) -> tuple[str, bool] | None:
     """The end of a try's saved output and whether the start was cut off; None when there is no
     file to show. `kept` is a path from the data folder: it is read only when, with every `..` and
-    link resolved, it is inside the output folder."""
+    link resolved, it is inside the output folder. A file inside that cannot be read raises
+    OSError."""
     try:
         inside = (home / "output").resolve()
         path = (home / kept).resolve()
         if not path.is_relative_to(inside) or not path.is_file():
             return None
-        with path.open("rb") as handle:
-            size = handle.seek(0, 2)
-            handle.seek(max(0, size - OUTPUT_SHOWN_BYTES))
-            data = handle.read(OUTPUT_SHOWN_BYTES)
     except OSError:
         return None
+    with path.open("rb") as handle:
+        size = handle.seek(0, 2)
+        handle.seek(max(0, size - OUTPUT_SHOWN_BYTES))
+        data = handle.read(OUTPUT_SHOWN_BYTES)
     return data.decode("utf-8", errors="replace"), size > OUTPUT_SHOWN_BYTES
 
 
@@ -184,16 +186,23 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         """One run: its state and times, then each try with the end of its saved output."""
         conn = db.connect(home)
         try:
-            run = store.get_run(conn, run_id)
-            if run is None:
-                abort(404)
-            job = store.get_job(conn, run.job_key)
-            attempts = store.tries(conn, run_id)
+            with store.one_reading(conn):
+                run = store.get_run(conn, run_id)
+                if run is None:
+                    abort(404)
+                job_name = _name(conn, run.job_key)
+                attempts = store.tries(conn, run_id)
         finally:
             conn.close()
         tries = []
         for attempt in attempts:
-            saved = _saved_output(home, attempt.output)
+            note = OUTPUT_NONE
+            try:
+                saved = _saved_output(home, attempt.output)
+            except OSError as error:
+                saved = None
+                note = OUTPUT_UNREADABLE
+                log.error("run %s: its output could not be read (%s)", run_id, type(error).__name__)
             ended = None if attempt.ended_at is None else show(attempt.ended_at, tz)
             tries.append(
                 {
@@ -207,12 +216,13 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
                     "exit": today.exit_words([attempt]),
                     "text": None if saved is None else saved[0],
                     "cut": saved is not None and saved[1],
+                    "note": note,
                 }
             )
         return render_template(
             "run.html",
             job_key=run.job_key,
-            job_name=run.job_key if job is None else job.name,
+            job_name=job_name,
             symbol=day.SYMBOLS[run.state.value],
             words=today.run_words(run),
             due=show(run.due_at, tz),
@@ -221,7 +231,6 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             tries=tries,
             cut=OUTPUT_CUT,
             empty=OUTPUT_EMPTY,
-            missing=OUTPUT_NONE,
         )
 
     @app.get("/api/day")
