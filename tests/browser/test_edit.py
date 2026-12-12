@@ -13,7 +13,7 @@ import pytest
 from cats_eye import ask, db, doctor, jobsfile, mail, store
 from cats_eye.dashboard import forms
 from cats_eye.model import Job, Request
-from tests.builders import LA, after, local
+from tests.builders import LA, after, at, local
 from tests.cli_helpers import morning_in_the_database
 from tests.dash_helpers import served_from
 from tests.helpers import FakeSMTP
@@ -193,6 +193,33 @@ def test_a_form_opened_before_the_job_changed_cannot_save_over_the_change(served
         report = store.get_job(conn, "report")
     assert report is not None
     assert (report.command, report.start) == ("python report2.py", after("publish"))
+
+
+def test_a_value_with_a_line_break_is_kept_when_only_the_time_changes(served, page):
+    """The values box holds one NAME=value a line, so it cannot show a value with a line break
+    as it is: the form sends the values as they came unless the box was changed."""
+    url, _, home = served
+    env = {"X": "first\nY=second", "MODE": "full"}
+    entry = {"name": "Report", "command": "true", "folder": ".", "env": env}
+    stored(home, "report", {**entry, "start": {"at": ["10:00"]}})
+    page.goto(f"{url}/jobs/report/edit")
+    expect(page.locator("#f-at")).to_have_value("10:00")
+    page.fill("#f-at", "11:00")
+    page.get_by_role("button", name="Save").click()
+    saved_from_the_dialog(page, "Report will be saved.", "Report is saved.")
+    with closing(db.connect(home)) as conn:
+        report = store.get_job(conn, "report")
+    assert report is not None
+    assert (dict(report.env), report.start) == (env, at("11:00"))
+    # A box that was changed is sent as typed.
+    page.goto(f"{url}/jobs/report/edit")
+    expect(page.locator("#f-at")).to_have_value("11:00")
+    page.fill("#f-env", "MODE=quick")
+    page.get_by_role("button", name="Save").click()
+    saved_from_the_dialog(page, "Report will be saved.", "Report is saved.")
+    with closing(db.connect(home)) as conn:
+        report = store.get_job(conn, "report")
+    assert report is not None and dict(report.env) == {"MODE": "quick"}
 
 
 def test_every_setting_comes_back_as_it_was(served, page):

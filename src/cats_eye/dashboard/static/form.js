@@ -21,6 +21,7 @@ let doc = null; // the form's document, once it has come
 let keyTyped = false; // the person has typed in the key field: it is no longer made from the name
 let keyAsked = Promise.resolve(); // the key being made from the name as typed last
 let busy = false; // a Save or a Remove is under way
+let envFilled = ""; // the values box as the form filled it
 
 function byId(id) {
   return document.getElementById(id);
@@ -93,6 +94,7 @@ function fill(entry) {
       .map(([name, text]) => `${name}=${text}`)
       .join("\n");
   }
+  envFilled = byId("f-env").value;
   if (entry.start !== undefined) fillStart(entry.start);
   fillShares(entry.shares ?? []);
   if (entry.waits_for !== undefined) fillCheck(entry.waits_for);
@@ -166,7 +168,10 @@ function entryOf() {
     command: byId("f-command").value,
     folder: byId("f-folder").value,
   };
-  const env = envOf(byId("f-env").value);
+  // The box cannot show a value that holds a line break as it is: the values go as they came,
+  // unless the box was changed.
+  const box = byId("f-env").value;
+  const env = box === envFilled ? (doc.entry.env ?? null) : envOf(box);
   if (env !== null) entry.env = env;
   const start = startOf();
   if (start !== null) entry.start = start;
