@@ -268,6 +268,33 @@ def test_the_pane_opens_from_the_keyboard(served, page):
     expect(page.locator("#pane-name")).to_have_text("Download")
 
 
+def test_a_row_drawn_again_keeps_the_focus_on_its_job_name(served, page, let_go):
+    url, _, _ = served
+    changed: dict[str, str | None] = {"rule": None}
+
+    def change(doc: dict[str, Any]) -> None:
+        for row in doc["rows"]:
+            if row["key"] == "refresh" and changed["rule"] is not None:
+                row["rule"] = changed["rule"]
+
+    rewritten(page, "**/api/day*", change)
+    page.goto(url)
+    expect(page.locator(".ce-row[data-job=refresh]")).to_have_count(1)
+    on = "() => document.activeElement.closest('.ce-row[data-job]')?.dataset.job ?? null"
+    for _ in range(40):  # Tab through the page until Refresh's name has the focus
+        page.keyboard.press("Tab")
+        if page.evaluate(on) == "refresh":
+            break
+    name = page.locator(".ce-row[data-job=refresh] .ce-job")
+    expect(name).to_be_focused()
+    page.locator(".ce-row[data-job=refresh]").evaluate("row => { row.kept = true; }")
+    changed["rule"] = "a rule said another way"  # Refresh's row is made again
+    page.wait_for_function(
+        "() => document.querySelector('.ce-row[data-job=refresh]').kept !== true", timeout=8000
+    )
+    expect(name).to_be_focused()
+
+
 def test_the_focus_follows_the_dialog_and_the_pane(served, page):
     url, _, _ = served
     page.goto(url)

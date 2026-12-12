@@ -105,7 +105,12 @@ export function update(root, doc, rangeId, nowMs) {
   });
   if (before.foot.label !== doc.now_label) before.foot = foot(doc.now_label, now);
   before.rows = rows;
+  const focused = document.activeElement;
   putInOrder(root, [before.hours, ...rows.map((row) => row.drawn), before.foot.drawn]);
+  for (const fresh of made) {
+    const old = kept.get(fresh.key);
+    if (old !== undefined) keepFocus(old, fresh, focused);
+  }
   made.map(measure).forEach(placeLabels);
   follow(root, before, nowMs, rows.filter((row) => !made.includes(row)));
 }
@@ -130,11 +135,19 @@ function follow(root, shown, nowMs, rows) {
       // A mark came into the hours shown or left them: the row is made again.
       const fresh = jobRow(row.doc, shown.range, nowMs, now);
       shown.rows[shown.rows.indexOf(row)] = fresh;
+      const focused = document.activeElement;
       root.replaceChild(fresh.drawn, row.drawn);
+      keepFocus(row, fresh, focused);
       moved.push(fresh);
     }
   }
   moved.map(measure).forEach(placeLabels);
+}
+
+// A row made again takes the keyboard focus when its name button, in the old row, had it.
+function keepFocus(old, fresh, focused) {
+  if (focused === null || !old.drawn.contains(focused) || !focused.classList.contains("ce-job")) return;
+  fresh.drawn.querySelector(".ce-job")?.focus();
 }
 
 // Each element of `wanted` at its place among the children of `root`, in order; an element
