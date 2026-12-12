@@ -42,7 +42,7 @@ _HHMM = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
 # A running run whose runner has not beaten for this long is interrupted, but only once the
 # scheduler itself has been awake this long: after the PC sleeps, runners get time to beat again.
 _HEARTBEAT_LIMIT = timedelta(seconds=60)
-_WAITING = frozenset({RunState.WAITING_CHECK, RunState.WAITING_TURN, RunState.RETRYING})
+WAITING = frozenset({RunState.WAITING_CHECK, RunState.WAITING_TURN, RunState.RETRYING})
 FAILED = frozenset({RunState.FAILED, RunState.TIMED_OUT})
 
 NOT_RUNNING = "cats-eye was not running"
@@ -147,7 +147,7 @@ def _stops(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]
     stopped = {
         run.id: replace(run, state=RunState.STOPPED, ended_at=now)
         for run in state.runs
-        if run.stop_requested and run.state in _WAITING
+        if run.stop_requested and run.state in WAITING
     }
     return _end_removed(_with(state, stopped), now), []
 
@@ -165,7 +165,7 @@ def _end_removed(state: State, now: datetime) -> State:
             ended_at=now,
         )
         for r in state.runs
-        if r.state in _WAITING and r.job_key not in state.jobs
+        if r.state in WAITING and r.job_key not in state.jobs
     }
     return _with(state, ended)
 
@@ -934,7 +934,7 @@ def _skip_waiting(state: State, keys: set[str], reason: str, now: datetime) -> S
     skipped = {
         r.id: replace(r, state=RunState.SKIPPED, reason=reason, ended_at=now, followers_done=True)
         for r in state.runs
-        if r.job_key in keys and r.state in _WAITING
+        if r.job_key in keys and r.state in WAITING
     }
     return _with(state, skipped)
 

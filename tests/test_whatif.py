@@ -154,6 +154,21 @@ def test_a_run_that_would_wait_its_turn_says_so(home):
     )
 
 
+def test_a_shift_under_a_minute_has_no_move_line(home):
+    # A takes 30 seconds and holds what B shares: B's 9:30:00 start becomes 9:30:20, and both
+    # show as 9:30 AM.
+    w = World(
+        job("a", shares=("t",)),
+        job("b", start=at("09:30"), shares=("t",)),
+        start=local(9, 29, 50),
+    )
+    conn = saved(home, w, {"a": 30, "b": 600})
+    assert lines(conn, "run_now", "a", local(9, 29, 50)) == (
+        "A will be asked to run now.",
+        "A starts about 9:29 AM, and ends about 9:30 AM.",
+    )
+
+
 def test_a_new_run_with_no_estimate_is_not_taken_for_one_already_planned(home):
     # Report (no usual length) is planned after Publish at 10:04; the run asked for now is new,
     # and the 10:04 run stays where it was.

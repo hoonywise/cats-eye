@@ -18,7 +18,6 @@ from cats_eye.model import ACTIVE, WORDS, Request, RunState, State
 
 NOTHING = "Nothing would change."
 
-_WAITING = frozenset({RunState.WAITING_CHECK, RunState.WAITING_TURN, RunState.RETRYING})
 # The states of a plan item that does not end without starting.
 _GOING = frozenset({forecast.PLANNED, *(state.value for state in ACTIVE)})
 # Requests after which nothing is said about the run going now: a stop is about that run, and
@@ -108,7 +107,7 @@ def _differences(
     ended: set[int] = set()
     for run in before.runs:
         then = now_runs.get(run.id)
-        if run.state in _WAITING and then is not None and then.state not in ACTIVE:
+        if run.state in rules.WAITING and then is not None and then.state not in ACTIVE:
             ended.add(run.id)
             its = next((i for i in planned if i.run_id == run.id), None)
             moment = (None if its is None else _when(its)) or run.due_at
@@ -225,9 +224,9 @@ def _difference(
             return f"{job}'s run will be {words}."
         return f"{job}'s {show_time(moment, tz)} run will be {words}."
     if was.start is not None and will.start is not None:
-        if was.start == will.start:
-            return None  # only the end can differ
         old, new = show_time(was.start, tz), show_time(will.start, tz)
+        if old == new:
+            return None  # the same start as shown; only the end can differ
         return f"{job} moves from about {old} to about {new}."
     if was.start is None and will.start is None and not _ends(was):
         return None  # planned with no time, before and after

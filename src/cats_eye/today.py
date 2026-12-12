@@ -45,7 +45,6 @@ _MONTHS = (
     "November",
     "December",
 )
-_WAITING = frozenset({RunState.WAITING_CHECK, RunState.WAITING_TURN, RunState.RETRYING})
 
 
 @dataclass(frozen=True)
@@ -99,7 +98,7 @@ def counts(runs: Iterable[Run]) -> tuple[int, int]:
     states = [run.state for run in runs]
     return (
         sum(1 for state in states if state is RunState.RUNNING),
-        sum(1 for state in states if state in _WAITING),
+        sum(1 for state in states if state in rules.WAITING),
     )
 
 
