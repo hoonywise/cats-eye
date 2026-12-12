@@ -239,6 +239,20 @@ def test_rerun_is_offered_after_a_failure(home, ending, shown):
     assert doc["controls"]["run_now"] == {"shown": True, "off": None}
 
 
+def test_rerun_follows_the_run_that_ended_last(home):
+    # The 9:00 run is dropped at 9:00 while the 8:00 run still goes; the 8:00 run fails at 10:00.
+    # The 9:00 run is due later, but the failure ended last.
+    w = World(job("build", start=at("08:00", "09:00")), start=local(7))
+    w.to(local(9))
+    assert w.run("build").reason == rules.STILL_BUSY
+    w.to(local(10))
+    w.finish("build", exit_code=1)
+    conn = saved(home, w)
+    doc = pane.document(conn, "build", local(10, 5), LA, live=True)
+    assert doc is not None
+    assert doc["controls"]["rerun"] == {"shown": True, "off": None}
+
+
 def test_on_is_offered_for_a_job_that_is_off_and_off_for_one_that_is_on(home):
     w = World(job("build", start=at("08:45")), job("hand", on=False), start=local(8))
     conn = saved(home, w)

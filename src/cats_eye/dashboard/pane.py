@@ -123,9 +123,14 @@ def _controls(
     recent: Iterable[Run],
 ) -> dict[str, dict[str, Any]]:
     """Whether each control is shown, and the rules' reason when it cannot be used now. Run again
-    is Run now, shown when the job's latest run that ended failed or timed out."""
+    is Run now, shown when the job's run that ended last (by its end, then its id) failed or
+    timed out: a run due later can end first, dropped while an earlier one still went."""
     off = {kind: rules.request(state, Request(kind, key), now, tz, live=live)[1] for kind in _ASKED}
-    latest = next((run for run in recent if run.state not in ACTIVE), None)
+    latest = max(
+        (run for run in recent if run.state not in ACTIVE),
+        key=lambda run: (run.ended_at or run.due_at, run.id),
+        default=None,
+    )
     failed = latest is not None and latest.state in rules.FAILED
     return {
         "run_now": _control(True, off["run_now"]),
