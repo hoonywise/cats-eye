@@ -175,9 +175,10 @@ function entryOf() {
   if (env !== null) entry.env = env;
   const start = startOf();
   if (start !== null) entry.start = start;
+  // Each once: the ticked ones, then the one typed when it is not among them.
   const shares = ticked("shares");
   const named = byId("f-new-share").value.trim();
-  if (named !== "") shares.push(named);
+  if (named !== "" && !shares.includes(named)) shares.push(named);
   if (shares.length > 0) entry.shares = shares;
   const check = checkOf();
   if (check !== null) entry.waits_for = check;

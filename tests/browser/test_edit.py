@@ -7,6 +7,7 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 import pytest
 
@@ -220,6 +221,20 @@ def test_a_value_with_a_line_break_is_kept_when_only_the_time_changes(served, pa
     with closing(db.connect(home)) as conn:
         report = store.get_job(conn, "report")
     assert report is not None and dict(report.env) == {"MODE": "quick"}
+
+
+def test_a_shared_thing_typed_that_is_already_ticked_is_sent_once(served, page):
+    url, _, home = served
+    page.goto(f"{url}/jobs/publish/edit")
+    expect(page.locator("input[name=shares][value=bi-token]")).to_be_checked()
+    page.fill("#f-new-share", "bi-token")
+    with page.expect_request(lambda sent: urlparse(sent.url).path == "/api/preview") as asked:
+        page.get_by_role("button", name="Save").click()
+    assert asked.value.post_data_json["args"]["job"]["shares"] == ["bi-token"]
+    saved_from_the_dialog(page, "Publish will be saved.", "Publish is saved.")
+    with closing(db.connect(home)) as conn:
+        publish = store.get_job(conn, "publish")
+    assert publish is not None and publish.shares == ("bi-token",)
 
 
 def test_every_setting_comes_back_as_it_was(served, page):
