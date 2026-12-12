@@ -17,15 +17,21 @@ from flask import Flask, Response, abort, render_template, request
 from flask.typing import ResponseReturnValue
 from werkzeug.exceptions import HTTPException
 
-from cats_eye import ask, db, logs, said, store, whatif
-from cats_eye.clock import Clock
+from cats_eye import ask, db, logs, said, store, today, whatif
+from cats_eye.clock import Clock, show
 from cats_eye.dashboard import HOST, day, pane
-from cats_eye.model import Request
+from cats_eye.model import WORDS, Request, RunState
 
 TOKEN_HEADER = "X-Cats-Eye-Token"
 FAILED = "Something went wrong. The dashboard log has details."
 NOT_A_DAY = "The day must be a date written as YYYY-MM-DD."
 NO_SUCH_JOB = "There is no such job."
+OUTPUT_SHOWN_BYTES = 200_000  # a run's page shows this much of the end of each try's output
+OUTPUT_CUT = "Showing the end of the output (the last 200 KB)."
+OUTPUT_EMPTY = (
+    "This try printed nothing. A job that writes to its own log file prints nothing here."
+)
+OUTPUT_NONE = "No output is kept for this try."
 # The page's six controls; Run again is Run now with the jobs after it.
 PAGE_KINDS = frozenset({"run_now", "skip", "move", "stop", "on", "off"})
 PAGE_WAIT_S = 5.0  # how long a control waits for a running scheduler to answer
@@ -88,6 +94,33 @@ def _name(conn: sqlite3.Connection, key: str) -> str:
     return key if job is None else job.name
 
 
+def _saved_output(home: Path, kept: str) -> tuple[str, bool] | None:
+    """The end of a try's saved output and whether the start was cut off; None when there is no
+    file to show. `kept` is a path from the data folder: it is read only when, with every `..` and
+    link resolved, it is inside the output folder."""
+    try:
+        inside = (home / "output").resolve()
+        path = (home / kept).resolve()
+        if not path.is_relative_to(inside) or not path.is_file():
+            return None
+        with path.open("rb") as handle:
+            size = handle.seek(0, 2)
+            handle.seek(max(0, size - OUTPUT_SHOWN_BYTES))
+            data = handle.read(OUTPUT_SHOWN_BYTES)
+    except OSError:
+        return None
+    return data.decode("utf-8", errors="replace"), size > OUTPUT_SHOWN_BYTES
+
+
+def _try_words(result: str | None) -> str:
+    if result is None:
+        return "running"
+    try:
+        return WORDS[RunState(result)]
+    except ValueError:
+        return result
+
+
 def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, boot: str) -> Flask:
     """The app for a dashboard on `port` whose pages carry `token`. `boot` names this start of the
     dashboard."""
@@ -143,6 +176,48 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
     def home_page() -> str:
         """The home screen: a shell its scripts fill from the day document."""
         return render_template("home.html")
+
+    @app.get("/runs/<int:run_id>")
+    def run_output(run_id: int) -> ResponseReturnValue:
+        """One run: its state and times, then each try with the end of its saved output."""
+        conn = db.connect(home)
+        try:
+            run = store.get_run(conn, run_id)
+            if run is None:
+                abort(404)
+            job = store.get_job(conn, run.job_key)
+            attempts = store.tries(conn, run_id)
+        finally:
+            conn.close()
+        tries = []
+        for attempt in attempts:
+            saved = _saved_output(home, attempt.output)
+            ended = None if attempt.ended_at is None else show(attempt.ended_at, tz)
+            tries.append(
+                {
+                    "number": attempt.number,
+                    "started": show(attempt.started_at, tz),
+                    "ended": ended,
+                    "result": _try_words(attempt.result),
+                    "exit": None if attempt.exit_code is None else f"exit code {attempt.exit_code}",
+                    "text": None if saved is None else saved[0],
+                    "cut": saved is not None and saved[1],
+                }
+            )
+        return render_template(
+            "run.html",
+            job_key=run.job_key,
+            job_name=run.job_key if job is None else job.name,
+            symbol=day.SYMBOLS[run.state.value],
+            words=today.run_words(run),
+            due=show(run.due_at, tz),
+            started=None if run.started_at is None else show(run.started_at, tz),
+            ended=None if run.ended_at is None else show(run.ended_at, tz),
+            tries=tries,
+            cut=OUTPUT_CUT,
+            empty=OUTPUT_EMPTY,
+            missing=OUTPUT_NONE,
+        )
 
     @app.get("/api/day")
     def day_document() -> ResponseReturnValue:

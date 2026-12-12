@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}{{ job_name }} run - cats-eye{% endblock %}
+{% block main %}
+<p><a class="ce-btn" href="/#job={{ job_key|urlencode }}">Back to {{ job_name }}</a></p>
+<section class="ce-run">
+<h1>{{ job_name }}</h1>
+<p class="ce-runstate"><span aria-hidden="true">{{ symbol }}</span> {{ words }}</p>
+<dl class="ce-runtimes">
+<dt>Due</dt><dd>{{ due }}</dd>
+<dt>Started</dt><dd>{{ started or "not started" }}</dd>
+<dt>Ended</dt><dd>{{ ended or "not ended" }}</dd>
+</dl>
+{% for t in tries %}
+<section class="ce-try">
+<h2>Try {{ t.number }}</h2>
+<p>{{ t.started }}{% if t.ended %} to {{ t.ended }}{% endif %}: {{ t.result }}{% if t.exit %} ({{ t.exit }}){% endif %}</p>
+{% if t.text is none %}
+<p>{{ missing }}</p>
+{% elif t.text == "" %}
+<p>{{ empty }}</p>
+{% else %}
+{% if t.cut %}<p>{{ cut }}</p>{% endif %}
+<pre class="ce-output">{{ t.text }}</pre>
+{% endif %}
+</section>
+{% else %}
+<p>This run has no tries.</p>
+{% endfor %}
+</section>
+{% endblock %}

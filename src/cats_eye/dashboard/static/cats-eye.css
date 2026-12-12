@@ -771,3 +771,38 @@ main {
   padding: 5px 14px;
   font-size: 12.5px;
 }
+
+/* The run output page. */
+.ce-run {
+  max-width: 960px;
+}
+
+.ce-runtimes {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 2px 14px;
+  margin: 0 0 16px;
+}
+
+.ce-runtimes dt {
+  color: var(--muted, inherit);
+}
+
+.ce-runtimes dd {
+  margin: 0;
+}
+
+.ce-try h2 {
+  font-size: 14px;
+  margin: 16px 0 4px;
+}
+
+.ce-output {
+  border: 1px solid var(--axis);
+  border-radius: 6px;
+  padding: 10px 12px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12.5px;
+}

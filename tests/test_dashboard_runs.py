@@ -1,0 +1,129 @@
+from cats_eye import db, store
+from tests.cli_helpers import morning_in_the_database
+from tests.dash_helpers import client_for
+
+
+def a_run_with_output(home, data: bytes | None):
+    """The morning, with Build's try given that output file (None: no file). Its run id."""
+    conn = morning_in_the_database(home)
+    run = store.recent_runs(conn, "build", 1)[0]
+    (attempt,) = store.tries(conn, run.id)
+    if data is not None:
+        path = home / attempt.output
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return run.id
+
+
+def page(home, run_id):
+    return client_for(home).get(f"/runs/{run_id}").get_data(as_text=True)
+
+
+def test_the_output_is_shown_as_text(home):
+    run_id = a_run_with_output(home, b"loaded 3 rows\n<script>alert(1)</script>\n")
+    body = client_for(home).get(f"/runs/{run_id}").get_data(as_text=True)
+    assert "loaded 3 rows" in body and "succeeded" in body and "Build" in body
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in body and "<script>alert(1)" not in body
+
+
+def test_the_page_shows_when_the_run_was_due_started_and_ended(home):
+    body = page(home, a_run_with_output(home, b"x\n"))
+    assert "Due" in body and "Started" in body and "Ended" in body
+    assert "5:30" in body and "6:12" in body
+    assert "Try 1" in body
+    assert 'href="/#job=build"' in body
+
+
+def test_only_the_end_of_a_very_large_output_is_shown(home):
+    run_id = a_run_with_output(home, b"A" * 300_000 + b"the last line\n")
+    body = client_for(home).get(f"/runs/{run_id}").get_data(as_text=True)
+    assert "Showing the end of the output (the last 200 KB)." in body
+    assert "the last line" in body and body.count("A") < 250_000
+
+
+def test_output_that_is_not_utf8_is_still_shown(home):
+    run_id = a_run_with_output(home, b"caf\xe9 ok\n")
+    answer = client_for(home).get(f"/runs/{run_id}")
+    assert answer.status_code == 200 and "caf� ok" in answer.get_data(as_text=True)
+
+
+def test_a_try_that_printed_nothing_says_so(home):
+    body = page(home, a_run_with_output(home, b""))
+    assert (
+        "This try printed nothing. A job that writes to its own log file prints nothing here."
+        in body
+    )
+
+
+def test_a_try_with_no_file_says_so(home):
+    body = page(home, a_run_with_output(home, None))
+    assert "No output is kept for this try." in body
+    assert "Showing the end" not in body
+
+
+def test_a_short_output_does_not_say_it_was_cut(home):
+    assert "Showing the end" not in page(home, a_run_with_output(home, b"short\n"))
+
+
+def test_a_failed_try_shows_its_exit_code(home):
+    run_id = a_run_with_output(home, b"boom\n")
+    conn = morning_in_the_database(home) if False else None
+    conn = db.connect(home)
+    conn.execute("UPDATE tries SET result = 'failed', exit_code = 7 WHERE run_id = ?", (run_id,))
+    conn.commit()
+    conn.close()
+    body = page(home, run_id)
+    assert "failed" in body and "exit code 7" in body
+
+
+def test_an_output_path_outside_the_output_folder_is_not_read(home):
+    run_id = a_run_with_output(home, b"fine\n")
+    (home / "secret.txt").write_text("TOP SECRET")
+    for outside in ("../cats-eye.db", "secret.txt", "output/../secret.txt"):
+        conn = db.connect(home)
+        conn.execute("UPDATE tries SET output = ? WHERE run_id = ?", (outside, run_id))
+        conn.commit()
+        conn.close()
+        body = page(home, run_id)
+        assert "No output is kept for this try." in body
+        assert "TOP SECRET" not in body
+
+
+def test_a_link_that_leads_out_of_the_output_folder_is_not_read(home):
+    run_id = a_run_with_output(home, b"fine\n")
+    outside = home / "secret.txt"
+    outside.write_text("TOP SECRET")
+    link = home / "output" / "link.txt"
+    try:
+        link.symlink_to(outside)
+    except OSError:  # Windows without the right to make links
+        return
+    conn = db.connect(home)
+    conn.execute("UPDATE tries SET output = 'output/link.txt' WHERE run_id = ?", (run_id,))
+    conn.commit()
+    conn.close()
+    assert "TOP SECRET" not in page(home, run_id)
+
+
+def test_a_run_whose_job_was_removed_still_shows(home):
+    run_id = a_run_with_output(home, b"kept\n")
+    conn = db.connect(home)
+    conn.execute("UPDATE jobs SET removed_at = '2026-12-08T17:00:00Z' WHERE key = 'build'")
+    conn.commit()
+    conn.close()
+    assert "kept" in page(home, run_id) and "Build" in page(home, run_id)
+
+
+def test_a_run_whose_job_is_gone_from_the_database_uses_the_key(home):
+    run_id = a_run_with_output(home, b"kept\n")
+    conn = db.connect(home)
+    conn.execute("DELETE FROM jobs WHERE key = 'build'")
+    conn.commit()
+    conn.close()
+    body = page(home, run_id)
+    assert "kept" in body and "build" in body
+
+
+def test_an_unknown_run_is_not_found(home):
+    morning_in_the_database(home)
+    assert client_for(home).get("/runs/99999").status_code == 404
