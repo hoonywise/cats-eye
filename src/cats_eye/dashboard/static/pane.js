@@ -5,7 +5,7 @@
 // the fields are never made again, so what is being typed in stays.
 import { get } from "./api.js";
 import { ask } from "./dialog.js";
-import { make } from "./timeline.js";
+import { make, part as drawPart } from "./dom.js";
 
 const CHOSEN = /^#job=(.+)$/;
 
@@ -82,12 +82,8 @@ function drawMissing(sentence) {
   byId("pane-cols").hidden = true;
 }
 
-// Draws `value` with `drawer` unless it is what was drawn last under `name`. A drawer that gives
-// false drew nothing: it is tried again with the next document.
 function part(name, value, drawer) {
-  const text = JSON.stringify(value);
-  if (drawn[name] === text) return;
-  if (drawer(value) !== false) drawn[name] = text;
+  drawPart(drawn, name, value, drawer);
 }
 
 function drawPane(doc) {

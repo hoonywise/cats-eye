@@ -12,7 +12,8 @@
 import { get, NOT_ANSWERING } from "./api.js";
 import { reloadWhenFree, SENT } from "./dialog.js";
 import { askPane, choose, chosenJob, sync } from "./pane.js";
-import { draw, make, tick, update as redraw } from "./timeline.js";
+import { make, part as drawPart } from "./dom.js";
+import { draw, tick, update as redraw } from "./timeline.js";
 
 const EVERY_MS = 3000;
 const TICK_MS = 1000;
@@ -219,12 +220,8 @@ function jobLine(job) {
 
 // ---------------------------------------------------------------- asking, every 3 seconds
 
-// Draws `value` with `drawer` unless it is what was drawn last under `name`.
 function part(name, value, drawer) {
-  const text = JSON.stringify(value);
-  if (drawnParts[name] === text) return;
-  drawer();
-  drawnParts[name] = text;
+  drawPart(drawnParts, name, value, drawer);
 }
 
 async function update() {

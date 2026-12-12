@@ -6,6 +6,8 @@
 // differs from what was drawn, and `tick` moves the now line and every mark that says "now" to
 // the page's own now, so a row is not made again while it only moves.
 
+import { make } from "./dom.js";
+
 // Marks drawn as bars, from their start to their end; a small pill when they have no end.
 const BARS = new Map([
   ["ok", "ce-ok"],
@@ -29,14 +31,6 @@ const NO_MARKS_GAP = 8; // a piece with no marks has its label this far after al
 const CUT_GAP = 2; // pixels left between a label and the thing that limits it
 const LEAST_ROOM = 24; // a label with less room is not shown: its marks' titles hold its words
 const MOST_HOURS_LABELLED = 16; // with more hours than this, every other hour is labelled
-
-// A new element, with its class and its text (set as text, never read as HTML).
-export function make(tag, className = "", text = null) {
-  const made = document.createElement(tag);
-  if (className) made.className = className;
-  if (text !== null) made.textContent = text;
-  return made;
-}
 
 function percent(place) {
   return `${place}%`;

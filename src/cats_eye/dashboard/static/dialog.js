@@ -6,7 +6,7 @@
 // when the day's document says the dashboard has started again since, the dialog says so and the
 // page reloads when the dialog closes.
 import { get, post } from "./api.js";
-import { make } from "./timeline.js";
+import { make } from "./dom.js";
 
 // Sent on `document` once a request has gone to the dashboard, whatever came of it.
 export const SENT = "cats-eye-sent";
