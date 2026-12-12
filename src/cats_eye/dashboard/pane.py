@@ -14,7 +14,7 @@ from typing import Any
 from cats_eye import durations, forecast, rules, store, times, today
 from cats_eye.clock import show, show_day, show_time
 from cats_eye.dashboard import day, forms
-from cats_eye.model import ACTIVE, Change, Check, Job, Request, Run, State
+from cats_eye.model import ACTIVE, Change, Check, Job, Request, Run, State, Try
 
 RECENT_RUNS = 10
 NOTHING_TODAY = "nothing today"
@@ -71,7 +71,7 @@ def _document(
         "controls": _controls(state, key, now, tz, live, on, recent),
         "rules": _rules(job, names, store.shared(conn), length_words, editable=not removed),
         "usual": usual_words,
-        "runs": [_run(conn, run, tz) for run in recent],
+        "runs": _runs(conn, recent, tz),
     }
 
 
@@ -252,7 +252,13 @@ def _listed(items: list[str], last: str) -> str:
 # ---------------------------------------------------------------- the recent runs
 
 
-def _run(conn: sqlite3.Connection, run: Run, tz: tzinfo) -> dict[str, Any]:
+def _runs(conn: sqlite3.Connection, runs: list[Run], tz: tzinfo) -> list[dict[str, Any]]:
+    """The recent runs, their tries asked for in one query."""
+    tries = store.tries_of(conn, [run.id for run in runs])
+    return [_run(run, tries[run.id], tz) for run in runs]
+
+
+def _run(run: Run, tries: list[Try], tz: tzinfo) -> dict[str, Any]:
     """A recent run: its day, its start and end, its state in a symbol and in words (as `today`
     words a run with no plan item), the exit codes of its failed tries as `runs` says them
     (`today.exit_note`), and where its output is shown."""
@@ -268,6 +274,6 @@ def _run(conn: sqlite3.Connection, run: Run, tz: tzinfo) -> dict[str, Any]:
         "span": span,
         "symbol": day.SYMBOLS[run.state.value],
         "words": today.run_words(run),
-        "exit": today.exit_note(run, store.tries(conn, run.id)),
+        "exit": today.exit_note(run, tries),
         "output": f"/runs/{run.id}",
     }

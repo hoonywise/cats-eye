@@ -557,3 +557,25 @@ def test_a_beat_for_a_try_the_run_has_moved_on_from_writes_nothing(home):
         conn.execute("UPDATE runs SET state = 'interrupted' WHERE id = ?", (rid,))
     assert store.beat_run(conn, rid, local(9, 3), only_if_try=2) is False
     assert beat_of(conn, rid) == local(9, 2)
+
+
+def test_tries_of_gives_each_runs_tries_in_order_in_one_query(home):
+    conn = db.connect(home)
+    first_run = save_one(conn, a_run(slot=local(8)))
+    second_run = save_one(conn, a_run(slot=local(9)))
+    empty_run = save_one(conn, a_run(slot=local(10)))
+    store.add_try(conn, first_run, 2, local(8, 10), "")
+    store.add_try(conn, first_run, 1, local(8, 0), "")
+    store.add_try(conn, second_run, 1, local(9, 0), "")
+    got = store.tries_of(conn, [first_run, second_run, empty_run])
+    assert {run_id: [t.number for t in tries] for run_id, tries in got.items()} == {
+        first_run: [1, 2],
+        second_run: [1],
+        empty_run: [],
+    }
+    assert got[first_run] == store.tries(conn, first_run)
+    assert store.tries_of(conn, []) == {}
+    seen: list[str] = []
+    conn.set_trace_callback(seen.append)
+    store.tries_of(conn, [first_run, second_run])
+    assert len([q for q in seen if q.lstrip().upper().startswith("SELECT")]) == 1

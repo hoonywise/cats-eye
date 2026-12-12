@@ -11,7 +11,7 @@ import logging
 import os
 import shutil
 import sqlite3
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta
@@ -301,21 +301,35 @@ def end_try(
         )
 
 
+def _try(row: sqlite3.Row) -> Try:
+    return Try(
+        row["id"],
+        row["run_id"],
+        row["number"],
+        from_text(row["started_at"]),
+        None if row["ended_at"] is None else from_text(row["ended_at"]),
+        row["exit_code"],
+        row["result"],
+        row["output"],
+    )
+
+
 def tries(conn: sqlite3.Connection, run_id: int) -> list[Try]:
     rows = conn.execute("SELECT * FROM tries WHERE run_id = ? ORDER BY number", (run_id,))
-    return [
-        Try(
-            row["id"],
-            row["run_id"],
-            row["number"],
-            from_text(row["started_at"]),
-            None if row["ended_at"] is None else from_text(row["ended_at"]),
-            row["exit_code"],
-            row["result"],
-            row["output"],
-        )
-        for row in rows
-    ]
+    return [_try(row) for row in rows]
+
+
+def tries_of(conn: sqlite3.Connection, run_ids: Collection[int]) -> dict[int, list[Try]]:
+    """The tries of each of the runs, in try order, in one query; a run with no tries has an
+    empty list."""
+    found: dict[int, list[Try]] = {run_id: [] for run_id in run_ids}
+    marks = ", ".join("?" for _ in found)
+    rows = conn.execute(
+        f"SELECT * FROM tries WHERE run_id IN ({marks}) ORDER BY run_id, number", tuple(found)
+    )
+    for row in rows:
+        found[row["run_id"]].append(_try(row))
+    return found
 
 
 def success_lengths(conn: sqlite3.Connection, job_key: str, limit: int = 10) -> list[int]:
