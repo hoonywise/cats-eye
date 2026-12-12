@@ -187,7 +187,8 @@ function hours(range) {
 // says something in it is placed at "now".
 function jobRow(row, range, nowMs, now) {
   const name = make("div", "ce-name");
-  const called = make("span", "ce-job", row.name);
+  const called = make("button", "ce-job", row.name); // opens the job's pane, from the keyboard too
+  called.type = "button";
   called.title = row.name;
   const rule = make("small", "", row.rule);
   rule.title = row.rule;

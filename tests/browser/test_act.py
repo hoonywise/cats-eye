@@ -206,6 +206,28 @@ def test_the_pane_opens_and_stays_open_through_updates(served, page, let_go):
     expect(page.locator(".ce-row[data-job=publish]")).to_have_class(SELECTED)
 
 
+def test_the_pane_opens_from_the_keyboard(served, page):
+    url, _, _ = served
+    page.goto(url)
+    expect(page.locator(".ce-row[data-job=publish]")).to_have_count(1)
+    on = "() => document.activeElement.closest('.ce-row[data-job]')?.dataset.job ?? null"
+    for _ in range(40):  # Tab through the page until Publish's name has the focus
+        page.keyboard.press("Tab")
+        if page.evaluate(on) == "publish":
+            break
+    focused = page.locator(":focus")
+    expect(focused).to_have_role("button")
+    expect(focused).to_have_accessible_name("Publish")
+    page.keyboard.press("Enter")
+    expect(page.locator("#pane-name")).to_have_text("Publish")
+    assert page.url.endswith("#job=publish")
+    page.get_by_role("button", name="Back to all jobs").click()
+    listed = page.locator("#jobs tr[data-job=download]").get_by_role("button", name="Download")
+    listed.focus()
+    page.keyboard.press("Enter")
+    expect(page.locator("#pane-name")).to_have_text("Download")
+
+
 def test_back_to_all_jobs_and_a_line_of_the_job_list(served, page):
     url, _, _ = served
     open_pane(page, url, "publish")

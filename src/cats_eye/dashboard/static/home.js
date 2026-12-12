@@ -192,8 +192,11 @@ function drawJobs(jobs) {
 function jobLine(job) {
   const line = make("tr");
   line.dataset.job = job.key;
-  const name = make("th", "ce-job", job.name);
+  const name = make("th", "ce-job");
   name.scope = "row";
+  const opens = make("button", "", job.name); // opens the job's pane, from the keyboard too
+  opens.type = "button";
+  name.append(opens);
   const days = make("td", "ce-days");
   for (const day of job.days) {
     const link = make("a", "", day.symbol);
@@ -315,7 +318,8 @@ window.addEventListener("resize", () => {
 byId("earlier").addEventListener("change", (event) => {
   if (event.target.value) window.location.assign(dayLink(event.target.value));
 });
-// A job's row, or its line in the job list (but for a day's link), opens its pane.
+// A job's row, or its line in the job list (but for a day's link), opens its pane. The job's name
+// in each is a button, so Tab and Enter open it too.
 byId("timeline").addEventListener("click", (event) => {
   const row = event.target.closest(".ce-row[data-job]");
   if (row !== null) choose(row.dataset.job);

@@ -266,9 +266,22 @@ main {
   min-width: 0;
 }
 
+/* The job's name, in a row and in the job list: a button that opens its pane, drawn as text. */
+.ce-name .ce-job,
+.ce-list .ce-job button {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
 .ce-name .ce-job {
   display: block;
-  font-weight: 600;
+  max-width: 100%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
