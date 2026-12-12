@@ -25,6 +25,10 @@ if TYPE_CHECKING:
 NOT_ANSWERING = (
     "The dashboard is not answering. It may be restarting. This page will catch up by itself."
 )
+UNSURE = (
+    "The dashboard did not answer in time. The change may still be made: "
+    "look at the page before you press Do it again."
+)
 RESTARTED = "Not done: the dashboard has restarted. This page will reload."
 SELECTED = re.compile(r"\bsel\b")
 PLACE = "line => parseFloat(line.style.left)"  # the now line's place, from 0 to 100
@@ -841,3 +845,16 @@ def test_a_refusal_with_no_restart_is_not_said_to_be_one(served, page, page_erro
     assert requests_made(home) == 0
     assert page_errors and all("403" in error for error in page_errors)  # the refusal
     page_errors.clear()
+
+
+def test_a_request_that_got_no_answer_in_time_says_the_change_may_be_made(served, page, let_go):
+    url, _, _ = served
+    open_pane(page, url, "publish")
+    page.evaluate("document.documentElement.dataset.answerWithinMs = '600'")
+    held: list[Route] = []
+    page.route("**/api/requests", lambda route: held.append(route))  # never answered
+    dialog = the_dialog(page, "skip")
+    dialog.get_by_role("button", name="Do it").click()
+    expect(page.locator("#ask-unsure")).to_have_text(UNSURE, timeout=6000)
+    expect(page.locator("#ask-failed")).to_be_hidden()
+    assert held

@@ -19,6 +19,7 @@ const PARTS = [
   "ask-refusal",
   "ask-restarted",
   "ask-failed",
+  "ask-unsure",
   "ask-outcome",
   "ask-do",
   "ask-cancel",
@@ -55,14 +56,17 @@ async function restartedSince() {
   }
 }
 
-// Says why a request failed: the dashboard has restarted, or the failure's own sentence. Nothing,
-// when the dialog was closed meanwhile.
-async function sayFailed(error, isClosed) {
+// Says why a request failed: the dashboard has restarted, the change may have been made, or the
+// failure's own sentence. Nothing, when the dialog was closed meanwhile. `sent`: the failed ask
+// was the request itself; with no answer to it, not even a refusal, the change may be made.
+async function sayFailed(error, isClosed, sent = false) {
   const restarted = error.status === 403 && (await restartedSince());
   if (isClosed()) return;
   if (restarted) {
     reloadOnClose = true;
     showOnly("ask-restarted", "ask-close");
+  } else if (sent && !error.answered && error.status === 0) {
+    showOnly("ask-unsure", "ask-close");
   } else {
     byId("ask-failed").textContent = error.message;
     showOnly("ask-failed", "ask-close");
@@ -124,7 +128,7 @@ export function ask(title, body) {
           listed("ask-outcome", answer.lines);
           showOnly("ask-outcome", "ask-close");
         } catch (error) {
-          await sayFailed(error, () => false);
+          await sayFailed(error, () => false, true);
         } finally {
           sending = false;
           if (!dialog.open) dialog.showModal(); // closed while it was on its way
