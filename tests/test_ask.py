@@ -1,6 +1,11 @@
+import logging
+import os
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
 import pytest
 
-from cats_eye import ask, rules, said, store
+from cats_eye import ask, logs, paths, rules, said, store
 from cats_eye.clock import FakeClock
 from cats_eye.model import Request
 from tests.builders import LA, World, after, at, job, local
@@ -17,6 +22,58 @@ def test_a_run_now_nobody_can_carry_out_is_refused(home):
     conn = morning_in_the_database(home)
     outcome = ask.send(conn, home, Request("run_now", "build"), FakeClock(local(9, 30)), LA)
     assert outcome == ("refused", rules.NOT_LIVE)
+
+
+def scheduler_handlers() -> list[logging.Handler]:
+    return list(logging.getLogger("cats_eye.scheduler").handlers)
+
+
+def test_answering_here_leaves_the_scheduler_logger_as_it_found_it(home):
+    """The dashboard answers requests here and lives on: a handler left behind would hold the
+    scheduler's log open, and a second one would write every line twice."""
+    conn = morning_in_the_database(home)
+    before = scheduler_handlers()
+    assert ask.send(conn, home, Request("skip", "refresh"), FakeClock(local(9, 30)), LA) == (
+        "done",
+        None,
+    )
+    assert scheduler_handlers() == before
+
+
+def test_after_answering_here_the_scheduler_log_can_be_rotated(home):
+    """Rotating renames the file. Windows refuses to rename a file another process holds open, so
+    a dashboard that kept it open would stop the scheduler's log from rotating."""
+    conn = morning_in_the_database(home)
+    ask.send(conn, home, Request("skip", "refresh"), FakeClock(local(9, 30)), LA)
+    log = paths.logs_dir(home) / "scheduler.log"
+    assert log.exists()
+    os.replace(log, log.with_name("scheduler.log.1"))
+
+
+def test_a_refusal_answered_here_is_in_the_scheduler_log(home):
+    conn = morning_in_the_database(home)
+    outcome = ask.send(conn, home, Request("run_now", "build"), FakeClock(local(9, 30)), LA)
+    assert outcome == ("refused", rules.NOT_LIVE)
+    log = (paths.logs_dir(home) / "scheduler.log").read_text(encoding="utf-8")
+    assert f"(run_now): {rules.NOT_LIVE}" in log
+
+
+def test_a_scheduler_log_handler_that_was_there_before_is_left_alone(home):
+    conn = morning_in_the_database(home)
+    logger = logs.setup(home, "scheduler")
+    target = paths.logs_dir(home) / "scheduler.log"
+    (mine,) = [
+        h
+        for h in logger.handlers
+        if isinstance(h, RotatingFileHandler) and Path(h.baseFilename) == target
+    ]
+    try:
+        ask.send(conn, home, Request("skip", "refresh"), FakeClock(local(9, 30)), LA)
+        assert [h for h in logger.handlers if h is mine] == [mine]
+        assert mine.stream is not None and not mine.stream.closed
+    finally:
+        logger.removeHandler(mine)
+        mine.close()
 
 
 def test_the_scheduler_is_live_while_its_heartbeat_is_fresh(home):

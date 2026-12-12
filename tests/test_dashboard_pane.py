@@ -153,7 +153,7 @@ def test_each_rule_line(home):
         {"label": "If it fails", "text": "it does not try again"},
         {"label": "Too long", "text": "no limit"},
         {"label": "If missed", "text": "it may still start up to 4h late"},
-        {"label": "Late start", "text": "an alert after 1h of waiting"},
+        {"label": "Late start", "text": "no alert: late starts are not emailed"},
         {"label": "If interrupted", "text": "it is left as it is"},
         {"label": "Email me", "text": "never"},
         {"label": "Runs", "text": "true", "more": "in ."},

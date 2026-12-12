@@ -164,7 +164,7 @@ def _rules(
             else f"it is stopped after {durations.show(job.too_long_s)}",
         ),
         _line("If missed", f"it may still start up to {durations.show(job.if_missed_s)} late"),
-        _line("Late start", f"an alert after {durations.show(job.late_start_s)} of waiting"),
+        _line("Late start", _late_start(job)),
         _line(
             "If interrupted",
             "it runs again, once" if job.if_interrupted == "run_again" else "it is left as it is",
@@ -209,6 +209,13 @@ def _if_it_fails(job: Job) -> str:
     if job.tries == 1:
         return f"it tries again once, {wait} later"
     return f"it tries again {job.tries} times, {wait} apart"
+
+
+def _late_start(job: Job) -> str:
+    """The late-start time does nothing but send that email, so without it there is no alert."""
+    if "late" not in job.email:
+        return "no alert: late starts are not emailed"
+    return f"an alert after {durations.show(job.late_start_s)} of waiting"
 
 
 def _email(events: frozenset[str]) -> str:
