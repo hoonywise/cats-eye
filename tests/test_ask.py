@@ -231,3 +231,14 @@ def test_why_a_request_is_not_done():
         "Saved. The scheduler has not picked it up yet.",
         0,
     )
+
+
+@pytest.mark.parametrize("kind", ["save_job", "remove_job", "set_shared", "load_jobs"])
+def test_a_change_to_the_jobs_or_the_shared_things_is_now_or_never(kind):
+    """The rules can refuse these when the scheduler reads them: saved for later, the refusal
+    would be seen by no one, so a request no scheduler answers in time is cancelled."""
+    assert kind in ask.NOW_OR_NEVER
+    assert said.not_done(Request(kind), "cancelled", None) == (
+        "Not done: the scheduler did not answer.",
+        1,
+    )

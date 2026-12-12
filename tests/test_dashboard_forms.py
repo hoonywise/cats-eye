@@ -6,8 +6,9 @@ import re
 from contextlib import closing
 from dataclasses import replace
 
-from cats_eye import db, jobsfile, store
-from cats_eye.dashboard import forms, pane
+from cats_eye import db, jobsfile, paths, store
+from cats_eye.dashboard import app, forms, pane
+from cats_eye.proc import Lock
 from tests.builders import LA, local
 from tests.cli_helpers import morning_in_the_database
 from tests.dash_helpers import client_for, post
@@ -91,6 +92,29 @@ def test_a_form_opened_before_the_job_changed_cannot_save_over_the_change(home):
     not_an_entry = post(client, "/api/preview", save(fresh, was=["report"]))
     assert not_an_entry.status_code == 400
     assert not_an_entry.get_json() == {"error": "was must be an object."}
+
+
+def test_a_save_no_scheduler_answers_in_time_is_not_done(home, monkeypatch):
+    """Cancelled, not "saved": carried out later, its refusal would be seen by no one."""
+    morning_in_the_database(home).close()
+    client = client_for(home)
+    monkeypatch.setattr(app, "PAGE_WAIT_S", 0.2)
+    lock = Lock.acquire(paths.lock_file(home))  # a scheduler that never answers
+    assert lock is not None
+    entry = {"name": "Report", "command": "true", "folder": ".", "start": {"at": ["11:00"]}}
+    try:
+        answer = post(client, "/api/requests", save(entry))
+    finally:
+        lock.release()
+    assert answer.get_json() == {
+        "outcome": "cancelled",
+        "lines": ["Not done: the scheduler did not answer."],
+    }
+    with closing(db.connect(home)) as conn:
+        rows = conn.execute("SELECT kind, state FROM requests").fetchall()
+        assert [tuple(row) for row in rows] == [("save_job", "cancelled")]
+        report = store.get_job(conn, "report")
+    assert report is not None and report.start != jobsfile.job_from_dict("report", entry).start
 
 
 def test_a_folder_that_does_not_exist_is_a_warning_not_a_refusal(home, tmp_path):

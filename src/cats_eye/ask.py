@@ -12,9 +12,12 @@ from cats_eye.model import Request
 ANSWER_WAIT_S = 10.0  # how long to wait for a running scheduler to answer a request
 ASK_EVERY_S = 0.2
 LIVE_ONLY = frozenset({"shutdown"})  # only a running scheduler can carry these out
-# Requests that must not take effect later, when the person has forgotten them: cancelled when
-# no scheduler answers in time.
-NOW_OR_NEVER = frozenset({"run_now", "shutdown"})
+# Requests that must not take effect later, when the person has forgotten them, and changes to
+# the jobs or the shared things, which the rules can refuse when they are carried out, where no
+# one would see it: cancelled when no scheduler answers in time.
+NOW_OR_NEVER = frozenset(
+    {"run_now", "shutdown", "save_job", "remove_job", "set_shared", "load_jobs"}
+)
 
 
 def scheduler_is_live(conn: sqlite3.Connection, now: datetime) -> bool:
@@ -60,7 +63,7 @@ def send(
 ) -> tuple[str, str | None]:
     """Add the request and get it answered. With no scheduler running (its lock is free) this
     process answers it; otherwise it waits for the scheduler (`wait_s`, else ANSWER_WAIT_S). The
-    outcome is "done", "refused" (with the reason), "cancelled" (a run-now or restart nobody
+    outcome is "done", "refused" (with the reason), "cancelled" (a request of NOW_OR_NEVER nobody
     answered), "not running" (a restart with no scheduler to stop) or "new" (still waiting)."""
     wait = ANSWER_WAIT_S if wait_s is None else wait_s
     request_id = store.add_request(conn, request, clock.now())

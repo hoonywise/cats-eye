@@ -1,5 +1,6 @@
 import json
 import threading
+from contextlib import closing
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -257,14 +258,35 @@ def test_load_that_the_rules_would_refuse_is_not_saved_while_the_scheduler_does_
         kinds = [r["kind"] for r in conn.execute("SELECT kind FROM requests ORDER BY id")]
         assert "load_jobs" not in kinds[2:]  # the first load_jobs is from `loaded`
         assert run_cli(home, "jobs", "load", str(source), "--replace", clk=clk) == (
-            0,
-            "Saved. The scheduler has not picked it up yet.\n",
+            1,
+            "Not done: the scheduler did not answer.\n",
         )
-        kinds = [r["kind"] for r in conn.execute("SELECT kind FROM requests ORDER BY id")]
-        assert kinds[2:] == ["load_jobs"]
+        rows = conn.execute("SELECT kind, state FROM requests ORDER BY id").fetchall()
+        assert [tuple(row) for row in rows][2:] == [("load_jobs", "cancelled")]
     finally:
         held.release()
         conn.close()
+
+
+def test_a_load_no_scheduler_answers_in_time_is_not_done(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Cancelled, not "saved": carried out later, its refusal would be seen by no one."""
+    clk = FakeClock(local(8))
+    source = loaded(home, tmp_path, clk=clk)
+    monkeypatch.setattr(ask, "ANSWER_WAIT_S", 0.3)
+    held = proc.Lock.acquire(paths.lock_file(home))
+    assert held is not None
+    try:
+        assert run_cli(home, "jobs", "load", str(source), clk=clk) == (
+            1,
+            "Not done: the scheduler did not answer.\n",
+        )
+    finally:
+        held.release()
+    with closing(db.connect(home)) as conn:
+        rows = conn.execute("SELECT kind, state FROM requests ORDER BY id").fetchall()
+    assert [tuple(row) for row in rows] == [("load_jobs", "done"), ("load_jobs", "cancelled")]
 
 
 def test_saving_does_not_overwrite_a_file_without_force(home: Path, tmp_path: Path):
