@@ -117,10 +117,11 @@ def _differences(
 
     named = _named_slot(request, before, after)
 
+    def is_named(item: forecast.PlanItem) -> bool:
+        return named is not None and item.job_key == own and item.slot == named
+
     def kept(item: forecast.PlanItem) -> bool:
-        return item.run_id not in ended and not (
-            named is not None and item.job_key == own and item.slot == named
-        )
+        return item.run_id not in ended and not is_named(item)
 
     listed = {item.job_key for item in will_be}
     pairs = _pairs([i for i in planned if kept(i)], [i for i in will_be if kept(i)])
@@ -131,6 +132,11 @@ def _differences(
         elif (line := _difference(was, will, name, tz, listed)) is not None:
             moment = _when(was) or (None if will is None else _when(will))
             found.append((was.job_key, moment, line))
+    # The moved run, in the plan after, when it does not start at the time its sentence says.
+    if request.kind == "move":
+        for item in will_be:
+            if is_named(item) and (line := _moved(item, name, tz)) is not None:
+                found.append((item.job_key, _when(item), line))
 
     found.sort(key=lambda f: (f[0] != own, f[1] is None, f[1] or now, name(f[0])))
     return [line for _, _, line in found]
@@ -237,8 +243,27 @@ def _new(item: forecast.PlanItem, name: _Names, tz: tzinfo) -> str:
         return f"{job}'s run will be {_words(item.state, item.note)}."
     if item.start is None:
         return f"{job} is planned, {item.note}." if item.note else f"{job} is planned."
-    waits = "waits its turn, " if item.note == forecast.WAITS_ITS_TURN else ""
-    starts = f"{job} {waits}starts about {show_time(item.start, tz)}"
+    return _starts(job, item, item.start, tz, waits=item.note == forecast.WAITS_ITS_TURN)
+
+
+def _moved(item: forecast.PlanItem, name: _Names, tz: tzinfo) -> str | None:
+    """The line for the run a move moved, as the plan after has it; None when it starts at its
+    new time (its due time), to the minute as shown, which the move's own sentence says. A run
+    that starts later than that waited its turn: a check passes at once in the plan."""
+    job = name(item.job_key)
+    assert item.due is not None  # the item of a run
+    if _ends(item):
+        return f"{job}'s {show_time(item.due, tz)} run will be {_words(item.state, item.note)}."
+    if item.start is None:
+        return _new(item, name, tz)
+    if show_time(item.start, tz) == show_time(item.due, tz):
+        return None
+    return _starts(job, item, item.start, tz, waits=True)
+
+
+def _starts(job: str, item: forecast.PlanItem, start: datetime, tz: tzinfo, *, waits: bool) -> str:
+    """The line for an item that starts in the plan: when, and when it ends."""
+    starts = f"{job} {'waits its turn, ' if waits else ''}starts about {show_time(start, tz)}"
     if item.end is None:
         return f"{starts}, with no estimate yet for when it ends."
     return f"{starts}, and ends about {show_time(item.end, tz)}."

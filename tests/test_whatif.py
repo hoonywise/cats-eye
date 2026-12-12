@@ -289,6 +289,62 @@ def test_a_plan_that_cannot_be_made_keeps_the_off_warnings(home, monkeypatch):
     )
 
 
+def test_a_moved_run_that_will_be_skipped_says_so(home):
+    # A's 8:00 run is expected to end about 11:00, so at 10:00 A is still busy and its moved run
+    # is dropped.
+    w = World(job("a", start=at("08:00", "12:00")), start=local(7))
+    w.to(local(8, 10))
+    conn = saved(home, w, {"a": 3 * 3600})
+    assert lines(conn, "move", "a", local(8, 10), to="10:00") == (
+        "Today's 12:00 PM run of A moves to 10:00 AM.",
+        "A's 10:00 AM run will be skipped: its earlier run had not finished.",
+        "Its run going now is not stopped.",
+    )
+
+
+def test_a_moved_run_that_will_wait_its_turn_says_so(home):
+    # Y holds the shared thing until about 11:00, so A's run moved to 10:00 waits for it.
+    w = World(
+        job("y", start=at("08:00"), shares=("t",)),
+        job("a", start=at("12:00"), shares=("t",)),
+        start=local(7),
+    )
+    w.to(local(8, 10))
+    conn = saved(home, w, {"y": 3 * 3600, "a": 600})
+    assert lines(conn, "move", "a", local(8, 10), to="10:00") == (
+        "Today's 12:00 PM run of A moves to 10:00 AM.",
+        "A waits its turn, starts about 11:00 AM, and ends about 11:10 AM.",
+    )
+
+
+def test_a_moved_run_with_no_estimate_that_will_wait_its_turn_says_so(home):
+    w = World(
+        job("y", start=at("08:00"), shares=("t",)),
+        job("a", start=at("12:00"), shares=("t",)),
+        start=local(7),
+    )
+    w.to(local(8, 10))
+    conn = saved(home, w, {"y": 3 * 3600, "a": None})
+    assert lines(conn, "move", "a", local(8, 10), to="10:00") == (
+        "Today's 12:00 PM run of A moves to 10:00 AM.",
+        "A waits its turn, starts about 11:00 AM, with no estimate yet for when it ends.",
+    )
+
+
+def test_a_moved_run_that_starts_within_the_minute_of_its_new_time_is_not_said_again(home):
+    # Y ends at 10:00:30, so A's run moved to 10:00 starts at 10:00:30: shown as 10:00 AM.
+    w = World(
+        job("y", start=at("08:00"), shares=("t",)),
+        job("a", start=at("12:00"), shares=("t",)),
+        start=local(7),
+    )
+    w.to(local(8, 10))
+    conn = saved(home, w, {"y": 2 * 3600 + 30, "a": 600})
+    assert lines(conn, "move", "a", local(8, 10), to="10:00") == (
+        "Today's 12:00 PM run of A moves to 10:00 AM.",
+    )
+
+
 def test_a_move_names_the_run_it_moves(home):
     conn = morning_in_the_database(home)
     # Download runs every 6 hours from 12:00 AM: at 9:30 its runs left today are 12:00 and 18:00.
