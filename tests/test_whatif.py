@@ -117,6 +117,27 @@ def test_saving_a_new_time_says_what_moves(home):
     )
 
 
+def test_a_new_time_that_will_be_skipped_too_is_said(home):
+    # The run that started at 8:00 is expected to run to noon, so the 10:00 run will be skipped.
+    # Its time changed to 11:00, it will be skipped too: the two skipped runs are matched across
+    # slots, and the new time, which will not run, is said.
+    w = World(job("a", start=at("08:00", "10:00")), start=local(7))
+    w.to(local(9))
+    conn = saved(home, w, {"a": 4 * 3600})
+    entry = {
+        "name": "A",
+        "command": "true",
+        "folder": ".",
+        "start": {"at": ["08:00", "11:00"]},
+        "usual_length": "4h",
+    }
+    assert lines(conn, "save_job", "a", local(9), job=entry, new=False) == (
+        "A will be saved.",
+        "A's 11:00 AM run will be skipped: its earlier run had not finished.",
+        "Its run going now is not stopped.",
+    )
+
+
 def test_saving_a_job_with_one_time_fewer_says_which_run_goes(home):
     w = World(job("a", start=at("10:00", "14:00")), start=local(9))
     conn = saved(home, w, {"a": 600})

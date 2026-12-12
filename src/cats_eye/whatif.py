@@ -232,13 +232,13 @@ def _difference(
         # has a run there, and that job is still planned.
         return None if was.job_key in listed else f"{job} is no longer planned today."
     if _ends(will):
-        if _ends(was):
+        if not _ends(was):
+            return _will_end(job, _when(was), will, tz)
+        # Neither runs. Matched across slots (a saved job's new time), the one after can be at
+        # another time: it is said at its own time, so a new time that will not run is said.
+        if _shown(_when(was), tz) == _shown(_when(will), tz):
             return None
-        moment = _when(was)
-        words = _words(will.state, will.note)
-        if moment is None:
-            return f"{job}'s run will be {words}."
-        return f"{job}'s {show_time(moment, tz)} run will be {words}."
+        return _will_end(job, _when(will), will, tz)
     if was.start is not None and will.start is not None:
         old, new = show_time(was.start, tz), show_time(will.start, tz)
         if old == new:
@@ -249,6 +249,19 @@ def _difference(
     # It had a time before and has none after, or the other way round, or it was not going to
     # run before: it is said as the plan after has it.
     return _new(will, name, tz)
+
+
+def _will_end(job: str, moment: datetime | None, item: forecast.PlanItem, tz: tzinfo) -> str:
+    """The line for an item of the plan after that ends without starting, named by `moment`."""
+    words = _words(item.state, item.note)
+    if moment is None:
+        return f"{job}'s run will be {words}."
+    return f"{job}'s {show_time(moment, tz)} run will be {words}."
+
+
+def _shown(moment: datetime | None, tz: tzinfo) -> str | None:
+    """The moment as the lines show it (to the minute); None for none."""
+    return None if moment is None else show_time(moment, tz)
 
 
 def _new(item: forecast.PlanItem, name: _Names, tz: tzinfo) -> str:
