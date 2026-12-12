@@ -909,8 +909,8 @@ def _load_jobs(
     if undone:
         return state, (
             "these jobs were last changed on the page, and this file would undo that: "
-            f"{', '.join(undone)}. Save the jobs first (jobs save), or add --replace to load the "
-            "file anyway"
+            f"{', '.join(undone)}. To keep a copy of the jobs as they are now, run jobs save "
+            "first; to load this file anyway, add --replace"
         )
     state = _take_jobs(state, loaded.jobs, says_on, now)  # a file's jobs are not changed_on_page
     return replace(state, removed_on_page=frozenset()), None

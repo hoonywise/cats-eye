@@ -13,7 +13,10 @@ from tests.builders import LA, World, after, at, job, local
 
 REPORT = {"name": "Report", "command": "true", "folder": ".", "start": {"at": ["10:00"]}}
 UNDO = "these jobs were last changed on the page, and this file would undo that: "
-UNDO_END = ". Save the jobs first (jobs save), or add --replace to load the file anyway"
+UNDO_END = (
+    ". To keep a copy of the jobs as they are now, run jobs save first; "
+    "to load this file anyway, add --replace"
+)
 
 
 def test_a_job_is_added_and_its_times_count_from_now():

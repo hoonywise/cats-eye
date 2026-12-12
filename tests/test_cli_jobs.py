@@ -224,8 +224,8 @@ def test_load_refuses_to_undo_the_page_and_replace_goes_on(home: Path, tmp_path:
     assert run_cli(home, "jobs", "load", str(source), clk=clk) == (
         1,
         "Not done: these jobs were last changed on the page, and this file would undo that: "
-        "Warehouse build. Save the jobs first (jobs save), or add --replace to load the file "
-        "anyway.\n",
+        "Warehouse build. To keep a copy of the jobs as they are now, run jobs save first; "
+        "to load this file anyway, add --replace.\n",
     )
     assert store.jobs(conn)["warehouse-build"].command == "python build_warehouse.py --full"
     assert run_cli(home, "jobs", "load", str(source), "--replace", clk=clk) == (
