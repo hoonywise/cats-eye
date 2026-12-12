@@ -1,3 +1,5 @@
+import pytest
+
 from cats_eye import db, store
 from tests.cli_helpers import morning_in_the_database
 from tests.dash_helpers import client_for
@@ -97,7 +99,7 @@ def test_a_link_that_leads_out_of_the_output_folder_is_not_read(home):
     try:
         link.symlink_to(outside)
     except OSError:  # Windows without the right to make links
-        return
+        pytest.skip("links cannot be made here")
     conn = db.connect(home)
     conn.execute("UPDATE tries SET output = 'output/link.txt' WHERE run_id = ?", (run_id,))
     conn.commit()
@@ -127,3 +129,35 @@ def test_a_run_whose_job_is_gone_from_the_database_uses_the_key(home):
 def test_an_unknown_run_is_not_found(home):
     morning_in_the_database(home)
     assert client_for(home).get("/runs/99999").status_code == 404
+
+
+def test_a_failed_try_with_no_exit_code_says_so(home):
+    run_id = a_run_with_output(home, b"x\n")
+    conn = db.connect(home)
+    conn.execute("UPDATE tries SET result = 'failed', exit_code = NULL WHERE run_id = ?", (run_id,))
+    conn.commit()
+    conn.close()
+    assert "no exit code" in page(home, run_id)
+
+
+def test_a_try_cut_off_on_an_interrupted_run_says_interrupted(home):
+    run_id = a_run_with_output(home, b"x\n")
+    conn = db.connect(home)
+    conn.execute("UPDATE runs SET state = 'interrupted' WHERE id = ?", (run_id,))
+    conn.execute("UPDATE tries SET result = NULL, ended_at = NULL WHERE run_id = ?", (run_id,))
+    conn.commit()
+    conn.close()
+    body = page(home, run_id)
+    assert "AM: interrupted" in body and "AM: running" not in body
+
+
+def test_a_cut_off_try_is_interrupted_and_the_one_running_now_is_running(home):
+    run_id = a_run_with_output(home, b"x\n")
+    conn = db.connect(home)
+    conn.execute("UPDATE runs SET state = 'running' WHERE id = ?", (run_id,))
+    conn.execute("UPDATE tries SET result = NULL, ended_at = NULL WHERE run_id = ?", (run_id,))
+    first = store.tries(conn, run_id)[0]
+    store.add_try(conn, run_id, 2, first.started_at, f"output/{run_id}/try-2.log")
+    conn.close()
+    body = page(home, run_id)
+    assert "AM: interrupted" in body and "AM: running" in body

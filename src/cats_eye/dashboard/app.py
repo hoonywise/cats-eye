@@ -112,9 +112,11 @@ def _saved_output(home: Path, kept: str) -> tuple[str, bool] | None:
     return data.decode("utf-8", errors="replace"), size > OUTPUT_SHOWN_BYTES
 
 
-def _try_words(result: str | None) -> str:
+def _try_words(result: str | None, *, current: bool) -> str:
+    """A try's result in words. A try with no result is running only when it is the last try of a
+    running run; any other was cut off, and the run was marked interrupted."""
     if result is None:
-        return "running"
+        return "running" if current else WORDS[RunState.INTERRUPTED]
     try:
         return WORDS[RunState(result)]
     except ValueError:
@@ -198,8 +200,11 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
                     "number": attempt.number,
                     "started": show(attempt.started_at, tz),
                     "ended": ended,
-                    "result": _try_words(attempt.result),
-                    "exit": None if attempt.exit_code is None else f"exit code {attempt.exit_code}",
+                    "result": _try_words(
+                        attempt.result,
+                        current=run.state is RunState.RUNNING and attempt is attempts[-1],
+                    ),
+                    "exit": today.exit_words([attempt]),
                     "text": None if saved is None else saved[0],
                     "cut": saved is not None and saved[1],
                 }
