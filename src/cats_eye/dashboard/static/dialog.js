@@ -1,6 +1,7 @@
 // The dialog before a change. It says what a request would do, as the rules and the plan say it
-// (POST /api/preview), sends it only when "Do it" is pressed (POST /api/requests), and then says
-// what was done. Its words are in the page (base.html); its lines come from the dashboard.
+// (POST /api/preview), with the preview's warning on a line of its own when it has one, sends it
+// only when "Do it" is pressed (POST /api/requests), and then says what was done. Its words are in
+// the page (base.html); its lines come from the dashboard.
 //
 // A request refused with 403 carries a token an earlier start of the dashboard gave the page:
 // when the day's document says the dashboard has started again since, the dialog says so and the
@@ -14,6 +15,7 @@ export const SENT = "cats-eye-sent";
 // The parts of the dialog that are shown or hidden, by id.
 const PARTS = [
   "ask-lines",
+  "ask-warning",
   "ask-refusal",
   "ask-restarted",
   "ask-failed",
@@ -141,8 +143,11 @@ export function ask(title, body) {
           byId("ask-reason").textContent = answer.refusal;
           showOnly("ask-refusal", "ask-close");
         } else {
+          const warning = typeof answer.warning === "string" ? answer.warning : null;
           listed("ask-lines", answer.lines);
-          showOnly("ask-lines", "ask-do", "ask-cancel");
+          byId("ask-warning").textContent = warning ?? "";
+          const shown = ["ask-lines", "ask-do", "ask-cancel"];
+          showOnly(...shown, ...(warning === null ? [] : ["ask-warning"]));
         }
       },
       (error) => sayFailed(error, () => closed),

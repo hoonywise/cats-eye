@@ -941,8 +941,12 @@ def _save_job(
     """One job, new or changed on the page. Its entry is read as a jobs file reads it, in a file
     of the jobs in their order with this one in its place (at the end when it is new) that
     declares every shared thing they name: the file's mistakes are the refusal. The job then
-    comes in as it would from that file (`_take_jobs`), changed on the page."""
+    comes in as it would from that file (`_take_jobs`), changed on the page. The page lets the
+    person type a new job's key, so a missing one is said plainly; one with other characters is
+    the file's mistake."""
     key = req.job_key or ""
+    if not key:
+        return state, "the job needs a key"
     entry = req.args.get("job")
     if not isinstance(entry, Mapping):
         return state, "the request has no job"

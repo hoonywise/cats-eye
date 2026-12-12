@@ -28,6 +28,8 @@ _NAME_A_RUN = frozenset({"skip", "move"})
 # Requests whose change is made outside the state: accepted, they leave it as it was, and still
 # something changes (the scheduler saves the shared things).
 _OUTSIDE_THE_STATE = frozenset({"set_shared"})
+# Requests that can give the job's runs new slots (a new time): its runs are matched in order.
+_NEW_SLOTS = frozenset({"save_job"})
 
 type _Names = Callable[[str], str]
 type _Pair = tuple[forecast.PlanItem | None, forecast.PlanItem | None]
@@ -126,7 +128,10 @@ def _differences(
         return item.run_id not in ended and not is_named(item)
 
     listed = {item.job_key for item in will_be}
-    pairs = _pairs([i for i in planned if kept(i)], [i for i in will_be if kept(i)])
+    # A saved job's changed time is a new slot: its runs to come are matched across slots, so
+    # a run whose time changed is said to move.
+    across = own if request.kind in _NEW_SLOTS else None
+    pairs = _pairs([i for i in planned if kept(i)], [i for i in will_be if kept(i)], across)
     for was, will in pairs:
         if was is None:
             assert will is not None  # a pair has at least one side
@@ -154,26 +159,33 @@ def _named_slot(request: Request, before: State, after: State) -> datetime | Non
 
 
 def _pairs(
-    planned: Sequence[forecast.PlanItem], will_be: Sequence[forecast.PlanItem]
+    planned: Sequence[forecast.PlanItem],
+    will_be: Sequence[forecast.PlanItem],
+    across: str | None = None,
 ) -> list[_Pair]:
     """The items of the two plans, matched. An item of a run in the state is matched with the
     item of the same run; one whose run is in only one plan (a run the request made) is alone.
-    The other items are matched by job and slot (`_same_start_first`)."""
+    The other items are matched by job and slot (`_same_start_first`); those of the job `across`
+    by job alone, whatever their slots."""
     by_run = {i.run_id: i for i in will_be if i.run_id is not None}
     was_runs = {i.run_id for i in planned if i.run_id is not None}
     pairs: list[_Pair] = []
     groups: dict[tuple[str, datetime | None], tuple[list[forecast.PlanItem], ...]] = {}
+
+    def group(item: forecast.PlanItem) -> tuple[str, datetime | None]:
+        return item.job_key, None if item.job_key == across else item.slot
+
     for item in planned:
         if item.run_id is not None:
             pairs.append((item, by_run.get(item.run_id)))
         else:
-            groups.setdefault((item.job_key, item.slot), ([], []))[0].append(item)
+            groups.setdefault(group(item), ([], []))[0].append(item)
     for item in will_be:
         if item.run_id is not None:
             if item.run_id not in was_runs:
                 pairs.append((None, item))
         else:
-            groups.setdefault((item.job_key, item.slot), ([], []))[1].append(item)
+            groups.setdefault(group(item), ([], []))[1].append(item)
     for olds, news in groups.values():
         pairs += _same_start_first(olds, news)
     return pairs
@@ -185,7 +197,8 @@ def _same_start_first(
     """The items of one job and slot, matched: first the items with the same start, then the
     rest in order. A slot has one run, so this matters for items with no slot, as every run of a
     job that starts after another has: when a move takes one such run past another, the run
-    that keeps its start is not taken to move."""
+    that keeps its start is not taken to move. It matters too for a saved job's runs, matched
+    across slots: a time that stays keeps its run, and a changed one moves."""
     rest = list(news)
     pairs: list[_Pair] = []
     unmatched: list[forecast.PlanItem] = []

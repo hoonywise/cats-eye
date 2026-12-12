@@ -72,6 +72,18 @@ def test_a_job_that_cannot_be_saved_is_refused_in_the_jobs_files_words(key, entr
     assert refused is not None and reason in refused and w.state.jobs == before.jobs
 
 
+def test_a_job_needs_a_key():
+    """The page lets the person type a new job's key, so an empty one is said plainly. A key with
+    other characters is refused in the jobs file's own words."""
+    w = World(job("a", start=at("08:00")), start=local(7))
+    assert w.request("save_job", None, job=REPORT, new=True) == "the job needs a key"
+    assert w.request("save_job", "", job=REPORT, new=True) == "the job needs a key"
+    assert w.request("save_job", "Report", job=REPORT, new=True) == (
+        "Report: a job key uses lowercase letters, digits and hyphens"
+    )
+    assert list(w.state.jobs) == ["a"]
+
+
 def test_every_mistake_of_an_entry_is_named():
     w = World(job("a", start=at("08:00")), start=local(7))
     entry = {**REPORT, "name": "A", "start": {"at": ["25:00"]}}

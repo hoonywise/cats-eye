@@ -13,7 +13,7 @@ from typing import Any
 
 from cats_eye import durations, forecast, rules, store, times, today
 from cats_eye.clock import show, show_day, show_time
-from cats_eye.dashboard import day
+from cats_eye.dashboard import day, forms
 from cats_eye.model import ACTIVE, Change, Check, Job, Request, Run, State
 
 RECENT_RUNS = 10
@@ -50,7 +50,8 @@ def _document(
     if job is None:
         return None
     state = store.load_state(conn, now)
-    on = key in state.jobs and job.on  # a removed job is never on
+    removed = key not in state.jobs
+    on = not removed and job.on  # a removed job is never on
     names = {other.key: other.name for other in state.jobs.values()}
     recent = store.recent_runs(conn, key, RECENT_RUNS)
     lengths = store.success_lengths(conn, key)
@@ -68,7 +69,7 @@ def _document(
         "today": _changes_today(state.changes, key, now, tz),
         "moves": _moves(rules.runs_to_come_today(state, key, now, tz), tz),
         "controls": _controls(state, key, now, tz, live, on, recent),
-        "rules": _rules(job, names, store.shared(conn), length_words),
+        "rules": _rules(job, names, store.shared(conn), length_words, editable=not removed),
         "usual": usual_words,
         "runs": [_run(conn, run, tz) for run in recent],
     }
@@ -152,9 +153,15 @@ def _control(shown: bool, off: str | None) -> dict[str, Any]:
 
 
 def _rules(
-    job: Job, names: dict[str, str], shared: Mapping[str, str | None], length: str
+    job: Job,
+    names: dict[str, str],
+    shared: Mapping[str, str | None],
+    length: str,
+    *,
+    editable: bool,
 ) -> list[dict[str, str]]:
-    """The job's rules, one plain sentence each, in the order the pane shows them."""
+    """The job's rules, one plain sentence each, in the order the pane shows them. When the job
+    can be changed (it is not removed), each says where the form holds its setting (`edit`)."""
     lines = [
         _line("When", today.start_words(job, names)),
         _line("Shares", _shares(job, shared)),
@@ -184,6 +191,9 @@ def _rules(
         {"label": "Runs", "text": job.command, "more": f"in {job.folder}"},
         _line("Usual length", length),
     ]
+    if editable:
+        for line in lines:
+            line["edit"] = forms.edit_link(job.key, line["label"])
     return lines
 
 
