@@ -593,6 +593,35 @@ def test_the_page_reloads_itself_when_the_dashboard_has_restarted(served, page, 
     assert page.evaluate("window.kept") is None
 
 
+def test_a_page_served_by_an_earlier_start_reloads(served, page, let_go):
+    url, _, _ = served
+    served_so: list[str] = []
+
+    def earlier(route: "Route") -> None:
+        """The first time, the page as an earlier start of the dashboard served it."""
+        if served_so:
+            route.continue_()
+            return
+        served_so.append("earlier")
+        text = route.fetch().text()
+        old = re.search(r'<meta name="cats-eye-boot" content="([^"]*)">', text)
+        assert old is not None
+        route.fulfill(
+            response=route.fetch(),
+            body=text.replace(old.group(0), '<meta name="cats-eye-boot" content="an earlier">'),
+        )
+
+    loads: list[str] = []
+    page.on("load", lambda _: loads.append("load"))
+    page.route(url, earlier)
+    page.goto(url)
+    page.wait_for_function("() => document.querySelector('.ce-row') !== null", timeout=6000)
+    page.wait_for_timeout(500)  # a reload, once the first answer shows the earlier start
+    assert served_so == ["earlier"]
+    assert loads == ["load", "load"]
+    expect(page.locator("meta[name=cats-eye-boot]")).not_to_have_attribute("content", "an earlier")
+
+
 def test_a_page_with_a_dialog_open_reloads_when_it_closes(served, page, let_go):
     url, _, _ = served
     boot: dict[str, str | None] = {"boot": None}

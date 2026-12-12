@@ -24,7 +24,9 @@ const source = asked === null ? "/api/day" : `/api/day?day=${encodeURIComponent(
 let shown = null; // the document drawn last
 let shownText = ""; // the same as text: a document that has not changed is not drawn again
 const drawnParts = {}; // each part of the page as the text of what it was drawn from
-let firstBoot = null;
+// The start of the dashboard that served this page: every answer is compared with it.
+const bootMeta = document.querySelector('meta[name="cats-eye-boot"]');
+const pageBoot = bootMeta === null ? "" : bootMeta.content;
 let clock = null; // { now: the document's now, at: it in ms, since: performance.now() it came }
 let rangeChoice = savedRange();
 let dayFieldFilled = false;
@@ -237,10 +239,8 @@ async function update() {
   }
   const came = performance.now();
   await paneAsked;
-  if (firstBoot === null) {
-    firstBoot = doc.boot;
-  } else if (doc.boot !== firstBoot) {
-    reloadWhenFree(); // the dashboard has started again, maybe as a new version
+  if (doc.boot !== pageBoot) {
+    reloadWhenFree(); // the dashboard has started again since it served this page
     return;
   }
   if (clock === null || clock.now !== doc.now) {
