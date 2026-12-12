@@ -140,11 +140,12 @@ def _mail_form(body: object) -> tuple[mail.Settings, str] | str:
 
 def _mail_document(settings: mail.Settings) -> dict[str, Any]:
     """The saved mail settings as the settings page shows them: the password only as whether one
-    is stored."""
+    is stored. The sign-in name is empty when it is the sender's address, so the field keeps
+    following "Send from" (`mail.read` fills it in again)."""
     return {
         "server": settings.server,
         "port": settings.port,
-        "user": settings.user,
+        "user": "" if settings.user == settings.sender else settings.user,
         "from": settings.sender,
         "to": ", ".join(settings.to),
         "password": mail.password_words(),

@@ -55,7 +55,7 @@ def test_saving_the_mail_settings_stores_the_password_and_never_shows_it(home, f
     assert shown.get_json()["mail"] == {
         "server": "mail.example",
         "port": 587,
-        "user": "a@example.com",
+        "user": "",
         "from": "a@example.com",
         "to": "b@example.com, c@example.com",
         "password": "stored",
@@ -74,6 +74,26 @@ def test_the_other_settings_can_change_without_typing_the_password_again(home, f
         post(client, "/api/settings/mail", {**MAIL, "port": 465, "password": ""}).status_code == 200
     )
     assert fake_keyring.stored[("cats-eye", "mail")] == "s3cret-xyz"
+
+
+def test_sign_in_as_left_empty_keeps_following_send_from(home, fake_keyring):
+    client = client_for(home)
+    post(client, "/api/settings/mail", {**MAIL, "from": "reports@example.com"})
+    shown = client.get("/api/settings").get_json()["mail"]
+    assert shown["user"] == ""
+    post(
+        client, "/api/settings/mail", {**MAIL, "from": "alerts@example.com", "user": shown["user"]}
+    )
+    saved = saved_mail(home)
+    assert saved is not None
+    assert saved.user == "alerts@example.com"
+    assert client.get("/api/settings").get_json()["mail"]["user"] == ""
+
+
+def test_a_sign_in_name_that_differs_from_send_from_is_given_back_as_it_is(home, fake_keyring):
+    client = client_for(home)
+    post(client, "/api/settings/mail", {**MAIL, "user": "login@example.com"})
+    assert client.get("/api/settings").get_json()["mail"]["user"] == "login@example.com"
 
 
 def test_a_first_save_needs_a_password(home, fake_keyring):
