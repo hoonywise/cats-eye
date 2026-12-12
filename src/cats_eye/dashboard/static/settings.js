@@ -15,6 +15,8 @@ import { make } from "./dom.js";
 
 // They sign in to the mail server and run doctor's commands, each allowed half a minute.
 const LONG_WAIT_MS = 120_000;
+// How long to wait before asking again after a failure: the home page's pace.
+const RETRY_MS = 3000;
 // Each mail setting of the document, and its field.
 const MAIL_FIELDS = [
   ["server", "m-server"],
@@ -228,9 +230,11 @@ async function openPage() {
   try {
     doc = await get("/api/settings");
   } catch (error) {
-    sayError("settings-error", error.message);
+    sayError("settings-error", error.message); // and ask again, as the home page does
+    window.setTimeout(openPage, RETRY_MS);
     return;
   }
+  sayError("settings-error", null);
   fillMail(doc.mail);
   drawShared(doc.shared);
   byId("mail-parts").disabled = false;

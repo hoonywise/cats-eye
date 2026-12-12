@@ -20,7 +20,7 @@ from tests.helpers import FakeSMTP
 expect: Any = pytest.importorskip("playwright.sync_api").expect
 
 if TYPE_CHECKING:
-    from playwright.sync_api import Locator, Page
+    from playwright.sync_api import Locator, Page, Route
 
 
 def requests_made(home: Path) -> int:
@@ -464,6 +464,26 @@ def test_a_test_email_that_was_not_sent_is_shown_as_a_failure(settings_served, p
     expect(failure).to_have_text("Not sent: the mail server did not answer.")
     expect(failure).to_have_class(re.compile(r"\bce-form-error\b"))
     expect(page.locator("#mail-said")).to_be_hidden()
+
+
+def test_the_settings_page_asks_again_when_the_first_ask_fails(settings_served, page, page_errors):
+    asked: list[int] = []
+
+    def answer(route: "Route") -> None:
+        asked.append(1)
+        if len(asked) == 1:
+            route.abort()
+        else:
+            route.continue_()
+
+    page.route("**/api/settings", answer)
+    page.goto(f"{settings_served.url}/settings")
+    expect(page.locator("#settings-error")).to_have_text("The dashboard is not answering.")
+    expect(page.locator("#m-server")).to_have_value("mail.example", timeout=8000)
+    expect(page.locator("#settings-error")).to_be_hidden()
+    expect(page.locator("#mail-parts")).to_be_enabled()
+    assert len(asked) == 2
+    page_errors.clear()  # the browser logs the ask that failed
 
 
 def test_shared_things_on_the_settings_page(settings_served, page):
