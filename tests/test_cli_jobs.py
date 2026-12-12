@@ -237,6 +237,36 @@ def test_load_refuses_to_undo_the_page_and_replace_goes_on(home: Path, tmp_path:
     conn.close()
 
 
+def test_load_that_the_rules_would_refuse_is_not_saved_while_the_scheduler_does_not_answer(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    clk = FakeClock(local(8))
+    source = loaded(home, tmp_path, clk=clk)
+    conn = db.connect(home)
+    build = jobsfile.job_to_dict(store.jobs(conn)["warehouse-build"])
+    entry = {**build, "command": "python build_warehouse.py --full"}
+    on_the_page = Request("save_job", "warehouse-build", {"job": entry, "new": False})
+    assert ask.send(conn, home, on_the_page, clk, LA) == ("done", None)
+    monkeypatch.setattr(ask, "ANSWER_WAIT_S", 0.3)
+    held = proc.Lock.acquire(paths.lock_file(home))
+    assert held is not None
+    try:
+        code, out = run_cli(home, "jobs", "load", str(source), clk=clk)
+        assert code == 1
+        assert out.startswith("Not done: these jobs were last changed on the page, ")
+        kinds = [r["kind"] for r in conn.execute("SELECT kind FROM requests ORDER BY id")]
+        assert "load_jobs" not in kinds[2:]  # the first load_jobs is from `loaded`
+        assert run_cli(home, "jobs", "load", str(source), "--replace", clk=clk) == (
+            0,
+            "Saved. The scheduler has not picked it up yet.\n",
+        )
+        kinds = [r["kind"] for r in conn.execute("SELECT kind FROM requests ORDER BY id")]
+        assert kinds[2:] == ["load_jobs"]
+    finally:
+        held.release()
+        conn.close()
+
+
 def test_saving_does_not_overwrite_a_file_without_force(home: Path, tmp_path: Path):
     loaded(home, tmp_path)
     target = tmp_path / "out.toml"

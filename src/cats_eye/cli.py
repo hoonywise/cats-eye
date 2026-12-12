@@ -20,6 +20,7 @@ from cats_eye import (
     keeper,
     mail,
     paths,
+    rules,
     runner,
     said,
     scheduler,
@@ -254,6 +255,18 @@ def _jobs_load(args: argparse.Namespace) -> int:
     # turns a job back on only when the file says `on = true`.
     request = Request("load_jobs", None, {"file": tomllib.loads(text), "replace": args.replace})
     with _database(args) as conn:
+        # Only the rules know whether the file would undo a change made on the page; ask them now,
+        # so a file they refuse is not "saved" for the scheduler to refuse where nobody sees it.
+        now = args.clock.now()
+        _state, reason = rules.request(
+            store.load_state(conn, now),
+            request,
+            now,
+            _zone(args),
+            live=ask.scheduler_is_live(conn, now),
+        )
+        if reason is not None:
+            return _not_done(request, "refused", reason)
         return _carry_out(
             args,
             conn,
