@@ -226,8 +226,10 @@ function part(name, value, drawer) {
   drawPart(drawnParts, name, value, drawer);
 }
 
+// The day's document is drawn first; the pane's document, which is asked for at the same time,
+// is drawn after it, and whatever happens to it never stops the day or the next ask.
 async function update() {
-  const paneAsked = askPane(); // the pane's document is asked for with each ask, while it is open
+  const paneAsked = askPane().catch(() => {}); // asked for with each ask, while the pane is open
   let doc;
   try {
     doc = await get(source);
@@ -237,8 +239,11 @@ async function update() {
     await paneAsked;
     return;
   }
-  const came = performance.now();
+  drawDay(doc, performance.now());
   await paneAsked;
+}
+
+function drawDay(doc, came) {
   if (doc.boot !== pageBoot) {
     reloadWhenFree(); // the dashboard has started again since it served this page
     return;

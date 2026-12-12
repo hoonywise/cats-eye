@@ -592,6 +592,52 @@ def test_a_choice_being_made_is_redrawn_once_it_is_left(served, page, let_go):
 # ---------------------------------------------------------------- live updates
 
 
+def test_the_day_is_drawn_while_the_panes_ask_hangs(served, page, let_go):
+    url, clock, _ = served
+    open_pane(page, url, "download")
+    held: list[Route] = []
+    page.route("**/api/jobs/download", held.append)  # never answered
+    line = page.locator(".ce-row[data-job=build] .ce-now")
+    before = line.evaluate(PLACE)
+    clock.advance(minutes=10)
+    page.wait_for_function(
+        """before => parseFloat(document.querySelector(".ce-row[data-job=build] .ce-now")
+            .style.left) > before + 1.0""",
+        arg=before,
+        timeout=6000,  # well under the 10 seconds a hanging ask is given
+    )
+    assert held
+
+
+def test_the_day_is_drawn_when_the_pane_cannot_be_drawn(served, page, let_go):
+    url, clock, _ = served
+    broken: dict[str, bool] = {"on": False}
+
+    def change(doc: dict[str, Any]) -> None:
+        if broken["on"]:
+            del doc["controls"]  # a document the pane cannot draw
+
+    rewritten(page, "**/api/jobs/download", change)
+    open_pane(page, url, "download")
+    line = page.locator(".ce-row[data-job=build] .ce-now")
+    before = line.evaluate(PLACE)
+    broken["on"] = True
+    clock.advance(minutes=10)
+    page.wait_for_function(
+        """before => parseFloat(document.querySelector(".ce-row[data-job=build] .ce-now")
+            .style.left) > before + 1.0""",
+        arg=before,
+        timeout=6000,
+    )
+    clock.advance(minutes=10)  # and the next ask is made too
+    page.wait_for_function(
+        """before => parseFloat(document.querySelector(".ce-row[data-job=build] .ce-now")
+            .style.left) > before + 2.0""",
+        arg=before,
+        timeout=6000,
+    )
+
+
 def test_the_now_line_moves_between_asks(served, page, let_go):
     url, clock, _ = served
     page.goto(url)
