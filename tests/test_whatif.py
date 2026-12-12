@@ -52,6 +52,17 @@ def test_a_move_takes_the_jobs_after_it_along(home):
     )
 
 
+def test_a_move_past_another_run_moves_only_the_run_after_it(home):
+    # B's runs have no slot. Its 2:10 PM run stays where it is; only the run after A's moved
+    # run moves.
+    w = World(job("a", start=at("10:00", "14:00")), job("b", start=after("a")), start=local(9))
+    conn = saved(home, w, {"a": 600, "b": 60})
+    assert lines(conn, "move", "a", local(9), to="15:00") == (
+        "Today's run of A moves to 3:00 PM.",
+        "B moves from about 10:10 AM to about 3:10 PM.",
+    )
+
+
 def test_run_now(home):
     conn = morning_in_the_database(home)
     assert lines(conn, "run_now", "build", local(9, 30)) == (

@@ -157,8 +157,7 @@ def _pairs(
 ) -> list[_Pair]:
     """The items of the two plans, matched. An item of a run in the state is matched with the
     item of the same run; one whose run is in only one plan (a run the request made) is alone.
-    The other items are matched by job and slot, in order within each (items with no slot, in
-    order within their job)."""
+    The other items are matched by job and slot (`_same_start_first`)."""
     by_run = {i.run_id: i for i in will_be if i.run_id is not None}
     was_runs = {i.run_id for i in planned if i.run_id is not None}
     pairs: list[_Pair] = []
@@ -175,8 +174,28 @@ def _pairs(
         else:
             groups.setdefault((item.job_key, item.slot), ([], []))[1].append(item)
     for olds, news in groups.values():
-        pairs += zip_longest(olds, news)
+        pairs += _same_start_first(olds, news)
     return pairs
+
+
+def _same_start_first(
+    olds: Sequence[forecast.PlanItem], news: Sequence[forecast.PlanItem]
+) -> list[_Pair]:
+    """The items of one job and slot, matched: first the items with the same start, then the
+    rest in order. A slot has one run, so this matters for items with no slot, as every run of a
+    job that starts after another has: when a move takes one such run past another, the run
+    that keeps its start is not taken to move."""
+    rest = list(news)
+    pairs: list[_Pair] = []
+    unmatched: list[forecast.PlanItem] = []
+    for item in olds:
+        starts = [new.start for new in rest]
+        same = starts.index(item.start) if item.start is not None and item.start in starts else None
+        if same is None:
+            unmatched.append(item)
+        else:
+            pairs.append((item, rest.pop(same)))
+    return pairs + list(zip_longest(unmatched, rest))
 
 
 def _difference(
