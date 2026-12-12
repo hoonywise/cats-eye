@@ -7,10 +7,12 @@
 // Shared things: Rename, Add and Remove each send the whole table with that one change, through
 // the dialog (set_shared); whether it can be done is the rules' answer. Checks: doctor's, each
 // line with its level's word from the page. Sending a test and running the checks can take a
-// while, so they wait longer than other requests, with the page's sentence shown meanwhile. Every
-// word is the page's or the dashboard's.
+// while, so they wait longer than other requests, with the page's sentence shown meanwhile. When
+// Save, Send a test or Run the checks fails because the dashboard has restarted (a 403 for the
+// page's old token), the page says so as the dialog does and reloads (`failureWords`). Every word
+// is the page's or the dashboard's.
 import { get, post } from "./api.js";
-import { ask } from "./dialog.js";
+import { ask, failureWords } from "./dialog.js";
 import { make } from "./dom.js";
 
 // They sign in to the mail server and run doctor's commands, each allowed half a minute.
@@ -80,7 +82,7 @@ async function mailAct(act) {
   try {
     await act();
   } catch (error) {
-    sayError("mail-error", error.message);
+    sayError("mail-error", await failureWords(error));
   } finally {
     mailBusy = false;
     byId("mail-parts").disabled = false;
@@ -205,7 +207,7 @@ async function runChecks() {
       }),
     );
   } catch (error) {
-    sayError("checks-error", error.message);
+    sayError("checks-error", await failureWords(error));
   } finally {
     byId("checks-waiting").hidden = true;
     button.disabled = false;

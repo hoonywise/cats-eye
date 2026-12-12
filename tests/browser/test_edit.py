@@ -589,6 +589,49 @@ def test_running_the_checks_waits_longer_than_the_usual_answer_time(settings_ser
     expect(page.locator("#checks-waiting")).to_be_hidden()
 
 
+RESTARTED = "Not done: the dashboard has restarted. This page will reload."
+
+
+@pytest.mark.parametrize(
+    "button, said",
+    [("Save", "#mail-error"), ("Send a test", "#mail-error"), ("Run the checks", "#checks-error")],
+)
+def test_a_settings_page_left_open_across_a_restart_says_so_and_reloads(
+    settings_served, page, page_errors, button, said
+):
+    """The dashboard has restarted: the page's token is an old one, so the request is refused
+    (403), and the day's document comes from a later start. As the dialog does, the page says so
+    and reloads."""
+    page.route("**/api/day", lambda route: route.fulfill(json={"boot": "a later start"}))
+    page.goto(f"{settings_served.url}/settings")
+    expect(page.locator("#m-password-state")).to_have_text("stored")
+    page.locator('meta[name="cats-eye-token"]').evaluate("meta => { meta.content = 'old'; }")
+    page.evaluate("window.kept = true")
+    with page.expect_event("load", timeout=8000):
+        page.get_by_role("button", name=button).click()
+        expect(page.locator(said)).to_have_text(RESTARTED)
+    assert page.evaluate("window.kept") is None
+    assert page_errors and all("403" in error for error in page_errors)  # the refusal
+    page_errors.clear()
+
+
+def test_a_refusal_with_no_restart_is_not_said_to_be_one_on_the_settings_page(
+    settings_served, page, page_errors
+):
+    """While the start that gave the page its token still answers, a refused request keeps its
+    own sentence, and the page does not reload."""
+    page.goto(f"{settings_served.url}/settings")
+    expect(page.locator("#m-password-state")).to_have_text("stored")
+    page.locator('meta[name="cats-eye-token"]').evaluate("meta => { meta.content = 'old'; }")
+    page.evaluate("window.kept = true")
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("#mail-error")).to_have_text("The dashboard is not answering.")
+    page.wait_for_timeout(3500)  # past the moment a restart would have reloaded the page
+    assert page.evaluate("window.kept") is True
+    assert page_errors and all("403" in error for error in page_errors)  # the refusal
+    page_errors.clear()
+
+
 def test_shared_things_on_the_settings_page(settings_served, page):
     served = settings_served
     page.goto(f"{served.url}/settings")

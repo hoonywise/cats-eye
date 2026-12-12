@@ -5,12 +5,16 @@
 //
 // A request refused with 403 carries a token an earlier start of the dashboard gave the page:
 // when the day's document says the dashboard has started again since, the dialog says so and the
-// page reloads when the dialog closes.
+// page reloads when the dialog closes. A page's requests that do not go through the dialog (the
+// settings page's mail and checks) say it with `failureWords`.
 import { get, post } from "./api.js";
 import { make } from "./dom.js";
 
 // Sent on `document` once a request has gone to the dashboard, whatever came of it.
 export const SENT = "cats-eye-sent";
+// How long a page that is not in the dialog shows that the dashboard has restarted before it
+// reloads: the home page's pace.
+const RELOAD_AFTER_MS = 3000;
 
 // The parts of the dialog that are shown or hidden, by id.
 const PARTS = [
@@ -56,11 +60,26 @@ async function restartedSince() {
   }
 }
 
+// True when the request failed because the dashboard has restarted since it gave the page its
+// token: it was refused (403), and the day's document comes from a later start.
+async function restartedBy(error) {
+  return error.status === 403 && (await restartedSince());
+}
+
+// For a request a page sends without the dialog: when it failed because the dashboard has
+// restarted, the dialog's sentence for that, and the page reloads a moment later; otherwise the
+// failure's own sentence.
+export async function failureWords(error) {
+  if (!(await restartedBy(error))) return error.message;
+  window.setTimeout(reloadWhenFree, RELOAD_AFTER_MS);
+  return byId("ask-restarted").textContent;
+}
+
 // Says why a request failed: the dashboard has restarted, the change may have been made, or the
 // failure's own sentence. Nothing, when the dialog was closed meanwhile. `sent`: the failed ask
 // was the request itself; with no answer to it, not even a refusal, the change may be made.
 async function sayFailed(error, isClosed, sent = false) {
-  const restarted = error.status === 403 && (await restartedSince());
+  const restarted = await restartedBy(error);
   if (isClosed()) return;
   if (restarted) {
     reloadOnClose = true;
