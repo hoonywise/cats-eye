@@ -7,7 +7,7 @@ from contextlib import closing
 import pytest
 
 from cats_eye import db, doctor, mail, paths, store
-from cats_eye.dashboard.app import TOKEN_HEADER
+from cats_eye.dashboard.app import NOT_MAIL_SETTINGS, TOKEN_HEADER
 from tests.builders import LA
 from tests.cli_helpers import morning_in_the_database
 from tests.conftest import RaisingKeyring
@@ -249,18 +249,16 @@ def test_a_password_that_cannot_be_checked_is_said_so(home, raising_keyring):
         ({**MAIL, "port": 0}, "The port must be a number from 1 to 65535."),
         ({**MAIL, "port": True}, "The port must be a number from 1 to 65535."),
         ({**MAIL, "server": " "}, "Give the name of the mail server."),
-        ({**MAIL, "server": None}, None),
-        ({k: v for k, v in MAIL.items() if k != "to"}, None),
-        ({**MAIL, "extra": 1}, None),
-        ([MAIL], None),
+        ({**MAIL, "server": None}, NOT_MAIL_SETTINGS),
+        ({k: v for k, v in MAIL.items() if k != "to"}, NOT_MAIL_SETTINGS),
+        ({**MAIL, "extra": 1}, NOT_MAIL_SETTINGS),
+        ([MAIL], NOT_MAIL_SETTINGS),
     ],
 )
 def test_mail_settings_of_the_wrong_shape_are_refused(home, fake_keyring, body, sentence):
-    from cats_eye.dashboard.app import NOT_MAIL_SETTINGS
-
     answer = post(client_for(home), "/api/settings/mail", body)
     assert answer.status_code == 400
-    assert answer.get_json() == {"error": sentence or NOT_MAIL_SETTINGS}
+    assert answer.get_json() == {"error": sentence}
     assert saved_mail(home) is None and fake_keyring.stored == {}
 
 
