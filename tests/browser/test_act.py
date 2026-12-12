@@ -456,9 +456,11 @@ def test_move_takes_the_run_chosen_and_a_time_in_5_minute_steps(served, page):
         "job": "download",
         "args": {"to": "19:00", "from": "18:00"},
     }
-    expect(dialog.locator("li")).to_have_text(["Today's run of Download moves to 7:00 PM."])
+    expect(dialog.locator("li")).to_have_text(["Today's 6:00 PM run of Download moves to 7:00 PM."])
     dialog.get_by_role("button", name="Do it").click()
-    expect(dialog.locator(".ce-outcome")).to_have_text("Today's run of Download moves to 7:00 PM.")
+    expect(dialog.locator(".ce-outcome")).to_have_text(
+        "Today's 6:00 PM run of Download moves to 7:00 PM."
+    )
     dialog.get_by_role("button", name="Close").click()
     expect(page.locator("#pane-today li")).to_have_text(["Its 6:00 PM run is moved to 7:00 PM."])
 

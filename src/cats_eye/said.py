@@ -35,12 +35,14 @@ def skipped(name: str, job_key: str, before: State, after: State, tz: tzinfo) ->
 
 
 def moved(name: str, job_key: str, to: str, before: State, after: State, tz: tzinfo) -> str:
-    """Today's run moves. The time is the new change's; `to` (what the person typed) is used only
-    when no change can be found."""
+    """Today's run moves. It is named by its slot's time and moves to the new change's time; `to`
+    (what the person typed) is used only when no change can be found."""
     change = made_change(before, after, job_key, "move")
     due = change.new_due_at if change else None
     when = to if due is None else show_time(due, tz)
-    return f"Today's run of {name} moves to {when}."
+    if change is None or change.slot is None:
+        return f"Today's run of {name} moves to {when}."
+    return f"Today's {show_time(change.slot, tz)} run of {name} moves to {when}."
 
 
 def followers(jobs: Mapping[str, Job], job_key: str) -> list[Job]:

@@ -459,7 +459,7 @@ def test_move_with_a_time_from_the_page(home):
     )
     assert moved.get_json() == {
         "outcome": "done",
-        "lines": ["Today's run of Download moves to 1:00 PM."],
+        "lines": ["Today's 12:00 PM run of Download moves to 1:00 PM."],
     }
     late = post(
         client, "/api/requests", {"kind": "move", "job": "download", "args": {"to": "25:00"}}
@@ -496,7 +496,7 @@ def test_move_with_a_from_time_from_the_page(home):
     )
     assert moved.get_json() == {
         "outcome": "done",
-        "lines": ["Today's run of Download moves to 7:00 PM."],
+        "lines": ["Today's 6:00 PM run of Download moves to 7:00 PM."],
     }
     after = [c for c in store.load_state(conn, local(9, 30)).changes if c.kind == "move"]
     assert [(c.slot, c.new_due_at) for c in after] == [(local(18), local(19))]  # not the 12:00 run

@@ -47,7 +47,7 @@ def test_a_move_takes_the_jobs_after_it_along(home):
     w = World(job("a", start=at("10:00")), job("b", start=after("a")), start=local(9))
     conn = saved(home, w, {"a": 600, "b": 60})
     assert lines(conn, "move", "a", local(9), to="11:00") == (
-        "Today's run of A moves to 11:00 AM.",
+        "Today's 10:00 AM run of A moves to 11:00 AM.",
         "B moves from about 10:10 AM to about 11:10 AM.",
     )
 
@@ -58,7 +58,7 @@ def test_a_move_past_another_run_moves_only_the_run_after_it(home):
     w = World(job("a", start=at("10:00", "14:00")), job("b", start=after("a")), start=local(9))
     conn = saved(home, w, {"a": 600, "b": 60})
     assert lines(conn, "move", "a", local(9), to="15:00") == (
-        "Today's run of A moves to 3:00 PM.",
+        "Today's 10:00 AM run of A moves to 3:00 PM.",
         "B moves from about 10:10 AM to about 3:10 PM.",
     )
 
@@ -287,3 +287,12 @@ def test_a_plan_that_cannot_be_made_keeps_the_off_warnings(home, monkeypatch):
         "Warning: Load starts after it and will not start by itself until it is on again.",
         today.PLAN_FAILED,
     )
+
+
+def test_a_move_names_the_run_it_moves(home):
+    conn = morning_in_the_database(home)
+    # Download runs every 6 hours from 12:00 AM: at 9:30 its runs left today are 12:00 and 18:00.
+    request = Request("move", "download", {"from": "18:00", "to": "19:00"})
+    found = whatif.preview(conn, request, local(9, 30), LA, live=True)
+    assert found.refusal is None
+    assert found.lines[0] == "Today's 6:00 PM run of Download moves to 7:00 PM."

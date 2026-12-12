@@ -138,7 +138,7 @@ def test_the_sentences():
     assert will(skip_follower, before, after_skip) == sentence
 
     move, before, after_move = asked(w, "move", "mail", to="11:30")
-    sentence = "Today's run of Name moves to 11:30 AM."
+    sentence = "Today's 11:00 AM run of Name moves to 11:30 AM."
     assert done(move, before, after_move) == [sentence]
     assert will(move, before, after_move) == sentence
     assert (
