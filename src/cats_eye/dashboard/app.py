@@ -33,6 +33,7 @@ OUTPUT_EMPTY = (
 )
 OUTPUT_NONE = "No output is kept for this try."
 OUTPUT_UNREADABLE = "The output of this try could not be read."
+OUTPUT_NOT_YET = "Nothing printed yet."  # the try running now: its file is empty or not made yet
 # The page's six controls; Run again is Run now with the jobs after it.
 PAGE_KINDS = frozenset({"run_now", "skip", "move", "stop", "on", "off"})
 PAGE_WAIT_S = 5.0  # how long a control waits for a running scheduler to answer
@@ -196,6 +197,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             conn.close()
         tries = []
         for attempt in attempts:
+            current = run.state is RunState.RUNNING and attempt is attempts[-1]
             note = OUTPUT_NONE
             try:
                 saved = _saved_output(home, attempt.output)
@@ -203,16 +205,16 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
                 saved = None
                 note = OUTPUT_UNREADABLE
                 log.error("run %s: its output could not be read (%s)", run_id, type(error).__name__)
+            else:
+                if current and (saved is None or saved[0] == ""):
+                    saved, note = None, OUTPUT_NOT_YET
             ended = None if attempt.ended_at is None else show(attempt.ended_at, tz)
             tries.append(
                 {
                     "number": attempt.number,
                     "started": show(attempt.started_at, tz),
                     "ended": ended,
-                    "result": _try_words(
-                        attempt.result,
-                        current=run.state is RunState.RUNNING and attempt is attempts[-1],
-                    ),
+                    "result": _try_words(attempt.result, current=current),
                     "exit": today.try_exit_words(attempt),
                     "text": None if saved is None else saved[0],
                     "cut": saved is not None and saved[1],

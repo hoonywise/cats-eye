@@ -20,6 +20,18 @@ def a_run_with_output(home, data: bytes | None):
     return run.id
 
 
+def running_now(home, run_id):
+    """The run is running, on its one try."""
+    conn = db.connect(home)
+    conn.execute("UPDATE runs SET state = 'running', ended_at = NULL WHERE id = ?", (run_id,))
+    conn.execute(
+        "UPDATE tries SET result = NULL, ended_at = NULL, exit_code = NULL WHERE run_id = ?",
+        (run_id,),
+    )
+    conn.commit()
+    conn.close()
+
+
 def page(home, run_id):
     return client_for(home).get(f"/runs/{run_id}").get_data(as_text=True)
 
@@ -102,15 +114,24 @@ def test_a_not_yet_try_shows_its_exit_code(home):
 
 def test_a_try_still_running_shows_no_exit_code(home):
     run_id = a_run_with_output(home, b"working\n")
-    conn = db.connect(home)
-    conn.execute("UPDATE runs SET state = 'running', ended_at = NULL WHERE id = ?", (run_id,))
-    conn.execute(
-        "UPDATE tries SET result = NULL, ended_at = NULL, exit_code = NULL WHERE run_id = ?",
-        (run_id,),
-    )
-    conn.commit()
-    conn.close()
+    running_now(home, run_id)
     assert a_try_line(page(home, run_id)).endswith(" AM: running")
+
+
+@pytest.mark.parametrize("data", [b"", None], ids=["empty file", "no file yet"])
+def test_a_running_try_with_no_output_yet_says_nothing_printed_yet(home, data):
+    run_id = a_run_with_output(home, data)
+    running_now(home, run_id)
+    body = page(home, run_id)
+    assert "Nothing printed yet." in body
+    assert "This try printed nothing" not in body and "No output is kept" not in body
+
+
+def test_a_running_try_that_printed_shows_it(home):
+    run_id = a_run_with_output(home, b"halfway\n")
+    running_now(home, run_id)
+    body = page(home, run_id)
+    assert "halfway" in body and "Nothing printed yet." not in body
 
 
 def test_an_output_path_outside_the_output_folder_is_not_read(home):
