@@ -5,6 +5,9 @@
 // `draw` draws all of it. `update` draws again only the rows whose part of a new document
 // differs from what was drawn, and `tick` moves the now line and every mark that says "now" to
 // the page's own now, so a row is not made again while it only moves.
+//
+// The marks of a piece that can be dragged to a new time (its `drag`) say so by their look; any
+// drawn mark gives its piece back (`pieceOf`), so a press on it can be dragged or told why not.
 
 import { make } from "./dom.js";
 
@@ -49,9 +52,27 @@ export function position(range, ms) {
   return Math.min(100, Math.max(0, ((ms - start) / span) * 100));
 }
 
+// How long `pixels` of a track `width` pixels wide last in the range, in ms: `position` the other
+// way round, for a distance.
+export function lengthOf(range, pixels, width) {
+  return width > 0 ? (pixels / width) * (Date.parse(range.end) - Date.parse(range.start)) : 0;
+}
+
 // What was drawn on each root: the range and day it was drawn for (`frame`), the hours, the rows
 // by job and in order, and the foot.
 const drawnOn = new WeakMap();
+// Each drawn mark, with the piece of the document it belongs to.
+const pieceOfMark = new WeakMap();
+
+// The piece a drawn mark belongs to, or null for any other element.
+export function pieceOf(element) {
+  return pieceOfMark.get(element) ?? null;
+}
+
+// The range of the hours drawn on `root`, or null before anything is drawn.
+export function rangeOn(root) {
+  return drawnOn.get(root)?.range ?? null;
+}
 
 function rangeIn(doc, rangeId) {
   return doc.ranges.find((found) => found.id === rangeId) ?? doc.ranges[0];
@@ -98,8 +119,9 @@ export function update(root, doc, rangeId, nowMs) {
   const made = [];
   const rows = doc.rows.map((row) => {
     const same = kept.get(row.key);
-    if (same !== undefined && JSON.stringify(same.doc) === JSON.stringify(row)) return same;
-    const fresh = jobRow(row, range, nowMs, now);
+    const text = JSON.stringify(row); // each row of a document is turned into text once
+    if (same !== undefined && same.text === text) return same;
+    const fresh = jobRow(row, range, nowMs, now, text);
     made.push(fresh);
     return fresh;
   });
@@ -122,18 +144,28 @@ export function tick(root, nowMs) {
   if (shown !== undefined) follow(root, shown, nowMs, shown.rows);
 }
 
+// Move only the now line and the now label to `nowMs`: the rows stay as they are.
+export function moveNowLine(root, nowMs) {
+  const shown = drawnOn.get(root);
+  if (shown !== undefined && shown.isToday) placeNow(shown, position(shown.range, nowMs));
+}
+
+function placeNow(shown, now) {
+  for (const row of shown.rows) row.nowLine.style.left = percent(now);
+  if (shown.foot.said !== null) placeFootLabel(shown.foot.said, now);
+}
+
 function follow(root, shown, nowMs, rows) {
   if (!shown.isToday) return;
   const now = position(shown.range, nowMs);
-  for (const row of rows) row.nowLine.style.left = percent(now);
-  if (shown.foot.said !== null) placeFootLabel(shown.foot.said, now);
+  placeNow(shown, now);
   const moved = [];
   for (const row of rows.filter((found) => found.moves)) {
     if (moveMarks(row, shown.range, nowMs)) {
       moved.push(row);
     } else {
       // A mark came into the hours shown or left them: the row is made again.
-      const fresh = jobRow(row.doc, shown.range, nowMs, now);
+      const fresh = jobRow(row.doc, shown.range, nowMs, now, row.text);
       shown.rows[shown.rows.indexOf(row)] = fresh;
       const focused = document.activeElement;
       root.replaceChild(fresh.drawn, row.drawn);
@@ -191,8 +223,9 @@ function hours(range) {
 // and where the label begins: `gap` pixels after the place `at` (0 to 100) where its last mark
 // ends, or nowhere yet (`at` null) for a piece with no marks. `placeLabels` places the labels once
 // the row is laid out. `doc` is the row's part of the document as it was drawn, and `moves`
-// says something in it is placed at "now".
-function jobRow(row, range, nowMs, now) {
+// says something in it is placed at "now". `text` is the row's part as text, which a new document's
+// is compared with.
+function jobRow(row, range, nowMs, now, text = JSON.stringify(row)) {
   const name = make("div", "ce-name");
   const called = make("button", "ce-job", row.name); // opens the job's pane, from the keyboard too
   called.type = "button";
@@ -227,7 +260,7 @@ function jobRow(row, range, nowMs, now) {
       piece.label_at === "now" ||
       piece.marks.some((mark) => mark.start === "now" || mark.end === "now"),
   );
-  return { key: row.key, doc: row, drawn, track, nowLine, pieces, moves };
+  return { key: row.key, doc: row, text, drawn, track, nowLine, pieces, moves };
 }
 
 // The marks of a piece that are drawn, each with the mark after it in the piece: those inside the
@@ -249,6 +282,8 @@ function drawnMarks(piece, range, nowMs) {
   return shownMarks(piece, range, nowMs).map(({ mark, next }) => {
     const shape = shapeOf(mark, next);
     shape.title = piece.tip;
+    pieceOfMark.set(shape, piece);
+    if (piece.drag !== undefined) shape.classList.add("ce-drag");
     placeMark(shape, mark, range, nowMs);
     return { mark, shape };
   });

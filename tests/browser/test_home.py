@@ -11,6 +11,7 @@ import pytest
 from cats_eye import db, store
 from cats_eye.clock import to_text
 from cats_eye.dashboard import END_ASKED
+from tests.browser.conftest import HEIGHT, WIDTH
 from tests.builders import World, after, at, every, job, local
 from tests.cli_helpers import saved
 from tests.dash_helpers import asked_to_end, dash_beat, save_setting, served_from
@@ -514,7 +515,7 @@ def test_the_labels_are_laid_out_again_when_the_window_changes(served, page):
     doc = page.request.get(url + "/api/day").json()
     (row,) = [row for row in doc["rows"] if row["key"] == "download"]
     assert download.locator(".ce-dia").nth(2).get_attribute("title") == row["pieces"][2]["tip"]
-    page.set_viewport_size({"width": 1280, "height": 900})
+    page.set_viewport_size({"width": WIDTH, "height": HEIGHT})
     expect(last).to_be_visible()
     assert not last.evaluate(CUT)
     assert last.inner_text() == "○ planned, ends about 6:01 PM"

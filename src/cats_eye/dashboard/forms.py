@@ -1,5 +1,7 @@
 """A job as the job form shows it: the entry a jobs file holds for it, a key made from a name,
 the defaults the form's fields start at, and where each setting the pane shows is on the form.
+Also the requests a drag on the timeline becomes: a move of today's run, or the job saved with
+the dragged time changed from now on.
 
 Nothing here decides whether a job can be saved: the rules read the entry as a jobs file reads
 it, and their refusal names every mistake.
@@ -8,12 +10,15 @@ it, and their refusal names every mistake.
 import os
 import re
 from collections.abc import Collection, Mapping
+from datetime import datetime, time, tzinfo
 from typing import Any
 
-from cats_eye import durations, rules
-from cats_eye.model import Check, Job
+from cats_eye import durations, rules, times
+from cats_eye.model import Check, Job, Request, State
 
 FOLDER_MISSING = "The folder does not exist on this PC: {folder}"
+ONLY_TODAY = "it can only be moved within today"
+TWICE_TODAY = "that time comes twice today, and a drag can only choose the first"
 
 # The id of the form's part that holds each setting, by the label of its line in the pane.
 PART_OF_RULE = {
@@ -40,6 +45,11 @@ EMAIL_EVENTS = (
 )
 
 _NOT_IN_A_KEY = re.compile(r"[^a-z0-9]+")
+
+
+class Refused(Exception):
+    """A drag that cannot become a request. Its text is the reason, in the rules' words where
+    they have one."""
 
 
 def entry_of(job: Job) -> dict[str, Any]:
@@ -90,3 +100,77 @@ def defaults() -> dict[str, Any]:
         "check_up_to": durations.text(check.up_to_s),
         "check_then": check.then,
     }
+
+
+def move_request(
+    job: Job, from_at: datetime, to_at: datetime, now: datetime, tz: tzinfo
+) -> Request:
+    """The move a drag of today's run from `from_at` (its slot) to `to_at` is sent as: both as
+    local clock times, as the command line's `move` takes them. Refused when either moment is not
+    on now's local day: `move` takes clock times for today, so a moment of another day would move
+    the wrong run; and refused when `to_at` is the second of a repeated hour, which `move` would
+    read as the first. `to_at` is taken to the minute (`_minute`). Whether the run can be moved
+    there is for the rules' `move`."""
+    to_at = _minute(to_at)
+    day = times.local_day(now, tz)
+    if times.local_day(from_at, tz) != day or times.local_day(to_at, tz) != day:
+        raise Refused(ONLY_TODAY)
+    clock = rules.clock_time(_clock(to_at, tz))
+    assert clock is not None  # _clock writes HH:MM
+    if times.local_to_utc(day, clock, tz) != to_at:
+        raise Refused(TWICE_TODAY)  # `move` reads the clock time as the first of the two
+    return Request("move", job.key, {"from": _clock(from_at, tz), "to": _clock(to_at, tz)})
+
+
+def retime_request(
+    state: State,
+    job_key: str,
+    from_at: datetime,
+    to_at: datetime,
+    now: datetime,
+    tz: tzinfo,
+    to_time: time | None = None,
+) -> Request:
+    """The job saved with its time `from_at` changed to `to_at` from now on: its entry
+    (`rules.entry_of`, so it is left on or off as it is) with that one time replaced where it is
+    and the days kept. The time replaced is the one whose run is at `from_at` (`rules.time_at`):
+    a 02:30 dragged from its 3:00 run on the spring-forward day is 02:30. The new time is
+    `to_time` when it was typed (`to_at` is then its moment today: a 02:30 typed on the
+    spring-forward day is saved as 02:30, though it runs at 3:00 that day), else `to_at`'s clock
+    time. `to_at` is taken to the minute (`_minute`). Refused with `rules.retime_refusal`'s reason,
+    judged for `to_at`. Its `was` is the entry it was made from, as the job form sends it: a
+    change to the job before the rules apply it refuses it."""
+    to_at = _minute(to_at)
+    refusal = rules.retime_refusal(state, job_key, from_at, to_at, now, tz)
+    if refusal is not None:
+        raise Refused(refusal)
+    job = state.jobs[job_key]
+    found = rules.time_at(job, from_at, tz)
+    assert found is not None  # retime_refusal refuses a from_at that is none of its times
+    entry = rules.entry_of(job)
+    dragged = found.strftime("%H:%M")
+    new = _clock(to_at, tz) if to_time is None else to_time.strftime("%H:%M")
+    start = entry["start"]
+    entry["start"] = {**start, "at": [new if at == dragged else at for at in start["at"]]}
+    return Request("save_job", job_key, {"job": entry, "new": False, "was": rules.entry_of(job)})
+
+
+def today_at(text: str, now: datetime, tz: tzinfo) -> datetime:
+    """The moment of the clock time `text` (HH:MM) on now's local day, as `move` reads its times:
+    the pane's Move dialog asks for "from now on" with clock times. Refused, in `move`'s words,
+    for a text that is not HH:MM."""
+    found = rules.clock_time(text)
+    if found is None:
+        raise Refused(rules.NOT_A_TIME.format(text=text))
+    return times.local_to_utc(times.local_day(now, tz), found, tz)
+
+
+def _minute(moment: datetime) -> datetime:
+    """The moment with no seconds: the page sends whole minutes, as a jobs file and `move` hold
+    times, so a moment with seconds is taken as the minute it is in."""
+    return moment.replace(second=0, microsecond=0)
+
+
+def _clock(moment: datetime, tz: tzinfo) -> str:
+    """The moment's local clock time as HH:MM, as a jobs file and `move` write it."""
+    return moment.astimezone(tz).strftime("%H:%M")

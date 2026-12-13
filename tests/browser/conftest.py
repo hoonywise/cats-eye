@@ -86,3 +86,11 @@ def page(browser: "Browser", page_errors: list[str]) -> Iterator["Page"]:
     finally:
         context.close()
     assert page_errors == [], "the page logged or raised errors"
+
+
+@pytest.fixture
+def let_go(page: "Page") -> Iterator[None]:
+    """For a test that holds or rewrites answers on their way: a route still at it when the test
+    ends is let go before the page closes. Asked for after `page`, so it ends first."""
+    yield
+    page.unroute_all(behavior="ignoreErrors")

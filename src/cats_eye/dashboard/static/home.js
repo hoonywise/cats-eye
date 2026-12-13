@@ -9,11 +9,17 @@
 // brought it, and once a second moves the now line and every mark that says "now" to it. When
 // the answers come from a later start of the dashboard (a new `boot`), which may be a new
 // version, the page reloads itself.
+//
+// While a run is dragged to a new time and while its question is open (drag.js), only the
+// timeline is held (`pause`): the page asks for its documents as ever and draws all the rest, and
+// the timeline shows the day as the dashboard says the drag would leave it (`drawPreview`) until
+// `resume` draws the latest document on it again. Once the drag's change is done, the preview,
+// which shows it, stays until the day asked for after it comes (`resumeWithNext`).
 import { get } from "./api.js";
 import { reloadWhenFree, SENT } from "./dialog.js";
 import { askPane, choose, chosenJob, sync } from "./pane.js";
 import { make, part as drawPart } from "./dom.js";
-import { draw, tick, update as redraw } from "./timeline.js";
+import { draw, moveNowLine, tick, update as redraw } from "./timeline.js";
 
 const EVERY_MS = 3000;
 const TICK_MS = 1000;
@@ -30,6 +36,10 @@ const pageBoot = bootMeta === null ? "" : bootMeta.content;
 let clock = null; // { now: the document's now, at: it in ms, since: performance.now() it came }
 let rangeChoice = savedRange();
 let dayFieldFilled = false;
+let paused = false; // a drag or its question is under way: the timeline is held (`pause`)
+let places = null; // while paused, each row's place in the timeline when the drag began
+let resumeAfter = null; // a drag's change is done: the day asked for after this ask ends the pause
+let asksMade = 0; // the asks for the day so far, each numbered in turn
 
 function byId(id) {
   return document.getElementById(id);
@@ -62,7 +72,7 @@ function chooseRange(id) {
   }
   if (shown !== null) {
     drawRanges(shown);
-    drawTimeline(shown);
+    if (!paused) drawTimeline(shown); // the preview stays; `resume` draws the choice
   }
 }
 
@@ -235,6 +245,7 @@ function part(name, value, drawer) {
 // The day's document is drawn first; the pane's document, which is asked for at the same time,
 // is drawn after it, and whatever happens to it never stops the day or the next ask.
 async function update() {
+  const number = ++asksMade;
   const paneAsked = askPane().catch(() => {}); // asked for with each ask, while the pane is open
   let doc;
   try {
@@ -245,11 +256,14 @@ async function update() {
     await paneAsked;
     return;
   }
-  drawDay(doc, performance.now());
+  const ends = resumeAfter !== null && number > resumeAfter;
+  if (ends) unhold(); // the day after the drag's change: drawn on the timeline, all of it
+  drawDay(doc, performance.now(), ends);
   await paneAsked;
 }
 
-function drawDay(doc, came) {
+// `whole`: all of the timeline is drawn again, even from a document drawn already.
+function drawDay(doc, came, whole = false) {
   if (doc.boot !== pageBoot) {
     reloadWhenFree(); // the dashboard has started again since it served this page
     return;
@@ -258,7 +272,7 @@ function drawDay(doc, came) {
     clock = { now: doc.now, at: Date.parse(doc.now), since: came };
   }
   const text = JSON.stringify(doc);
-  if (text === shownText) return;
+  if (text === shownText && !whole) return;
   shownText = text;
   shown = doc;
   part("header", [doc.eye, doc.eye_words, doc.summary, doc.title], () => drawHeader(doc));
@@ -269,10 +283,17 @@ function drawDay(doc, came) {
     if (done === false) shownText = ""; // drawn again with the next answer, as it is
     return done;
   });
-  part("ranges", doc.ranges.map((range) => [range.id, range.label]), () => drawRanges(doc));
-  updateTimeline(doc);
+  if (!paused) drawTimelinePart(doc, whole); // held: `resume` draws the latest
   // A list left as it is never loses a click on one of its links.
   part("jobs", doc.jobs, () => drawJobs(doc.jobs));
+}
+
+// The range buttons and the timeline. `whole`: all of the timeline is drawn again, as its rows
+// may be a preview's.
+function drawTimelinePart(doc, whole) {
+  part("ranges", doc.ranges.map((range) => [range.id, range.label]), () => drawRanges(doc));
+  if (whole) drawTimeline(doc);
+  else updateTimeline(doc);
 }
 
 // One ask at a time, every EVERY_MS (`everyMs`); `refresh` asks at once, or as soon as the ask
@@ -305,10 +326,77 @@ export function refresh() {
   keepUpdating();
 }
 
+function holdRanges(held) {
+  for (const button of byId("ranges").children) button.disabled = held;
+}
+
+// The timeline is held until `resume`: the documents are still asked for and drawn, all but the
+// timeline; a new width does not draw the day over the preview, and the once-a-second tick only
+// moves the now line. The range buttons wait too (a click on a disabled button does nothing), so
+// the one pressed always matches what is drawn. The rows keep the places they have now.
+export function pause() {
+  resumeAfter = null; // a drag begun before the day after the last one came
+  if (paused) return;
+  paused = true;
+  places = new Map((shown?.rows ?? []).map((row, index) => [row.key, index]));
+  holdRanges(true);
+}
+
+// The preview ends: the latest document is drawn on the timeline again, all of it (the rows the
+// timeline keeps are the preview's), and the documents are asked for at once.
+export function resume() {
+  unhold();
+  if (shown !== null) drawTimelinePart(shown, true);
+  keepUpdating();
+}
+
+// The drag's change is done: the preview, which shows it, stays on the timeline until the day
+// asked for from now on comes, and that day is drawn in its place, so the run does not go back to
+// where it was meanwhile. A request sent asks for the day at once (`SENT`).
+export function resumeWithNext() {
+  resumeAfter = asksMade;
+}
+
+function unhold() {
+  paused = false;
+  places = null;
+  resumeAfter = null;
+  holdRanges(false);
+}
+
+// `day` with its rows in the places they had when the drag began (the document orders them by
+// their first entry, so a run dragged past another job's would move its row under the pointer); a
+// row that was not there goes after the others, in the day's order. Only `range` is offered.
+function inPlaces(day, range) {
+  const placeOf = (row) => places.get(row.key) ?? places.size;
+  const rows = day.rows.map((row, index) => ({ row, index }));
+  rows.sort((a, b) => placeOf(a.row) - placeOf(b.row) || a.index - b.index);
+  return { ...day, rows: rows.map((found) => found.row), ranges: [range] };
+}
+
+// Draws `day`, a day as a change would leave it, in place of the day, in `range`: the hours that
+// were shown when the drag began, so the run dragged stays under the pointer. The rows keep their
+// places (`inPlaces`).
+export function drawPreview(day, range) {
+  draw(byId("timeline"), inPlaces(day, range), range.id, pageNow());
+  markChosen();
+}
+
+// Draws the latest day as it is, in `range`, in place of a preview: a time the drag is refused for
+// shows no day. The rows keep their places, and the timeline stays held.
+export function drawActual(range) {
+  draw(byId("timeline"), inPlaces(shown, range), range.id, pageNow());
+  markChosen();
+}
+
 // Once a second. A row whose mark that says "now" came into the hours shown, or left them, is
 // made again, so the chosen row is marked again.
 function moveNow() {
   if (shown === null) return;
+  if (paused) {
+    moveNowLine(byId("timeline"), pageNow());
+    return;
+  }
   tick(byId("timeline"), pageNow());
   markChosen();
 }
@@ -320,7 +408,7 @@ byId("ranges").addEventListener("click", (event) => {
 // A new width lays the labels out again, from the document already here.
 let resizing = false;
 window.addEventListener("resize", () => {
-  if (resizing || shown === null) return;
+  if (resizing || shown === null || paused) return;
   resizing = true;
   window.requestAnimationFrame(() => {
     resizing = false;

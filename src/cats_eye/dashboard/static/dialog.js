@@ -3,6 +3,11 @@
 // only when "Do it" is pressed (POST /api/requests), and then says what was done. Its words are in
 // the page (base.html); its lines come from the dashboard.
 //
+// A move of today's run can also be made from now on: its dialog asks "Just today" or "From now
+// on" in place of "Do it", and "From now on" says what that request would do in the same dialog
+// before "Do it" sends it. Refused, or with no answer, it says why above "Just today" and
+// "Cancel".
+//
 // A request refused with 403 carries a token an earlier start of the dashboard gave the page:
 // when the day's document says the dashboard has started again since, the dialog says so and the
 // page reloads when the dialog closes. A page's requests that do not go through the dialog (the
@@ -25,6 +30,8 @@ const PARTS = [
   "ask-failed",
   "ask-unsure",
   "ask-outcome",
+  "ask-today",
+  "ask-always",
   "ask-do",
   "ask-cancel",
   "ask-close",
@@ -75,20 +82,35 @@ export async function failureWords(error) {
   return byId("ask-restarted").textContent;
 }
 
+// Whether a failed request got no answer at all, not even a refusal: when it was the request that
+// makes the change, the change may still be made.
+function noAnswer(error) {
+  return !error.answered && error.status === 0;
+}
+
+// The same for the request that makes the change itself, as lines: with no answer to it
+// (`noAnswer`), the dialog's sentence that the change may still be made comes first.
+export async function sentFailureWords(error) {
+  const words = await failureWords(error);
+  if (!noAnswer(error)) return [words];
+  return [byId("ask-unsure").textContent, words];
+}
+
 // Says why a request failed: the dashboard has restarted, the change may have been made, or the
-// failure's own sentence. Nothing, when the dialog was closed meanwhile. `sent`: the failed ask
-// was the request itself; with no answer to it, not even a refusal, the change may be made.
-async function sayFailed(error, isClosed, sent = false) {
+// failure's own sentence, which `buttons` follow (Close unless given). Nothing, when the dialog
+// was closed meanwhile. `sent`: the failed ask was the request itself; with no answer to it
+// (`noAnswer`), the change may be made.
+async function sayFailed(error, isClosed, { sent = false, buttons = ["ask-close"] } = {}) {
   const restarted = await restartedBy(error);
   if (isClosed()) return;
   if (restarted) {
     reloadOnClose = true;
     showOnly("ask-restarted", "ask-close");
-  } else if (sent && !error.answered && error.status === 0) {
+  } else if (sent && noAnswer(error)) {
     showOnly("ask-unsure", "ask-close");
   } else {
     byId("ask-failed").textContent = error.message;
-    showOnly("ask-failed", "ask-close");
+    showOnly("ask-failed", ...buttons);
   }
 }
 
@@ -103,7 +125,11 @@ export function reloadWhenFree() {
 // as the answer to it says. However the dialog is closed while the request is on its way (Escape
 // cannot be held off for good), the answer opens it again with the outcome. Closed before "Do it",
 // it resolves to false.
-export function ask(title, body) {
+//
+// With `always`, the same change from now on: the dialog offers "Just today", which sends `body`,
+// and "From now on", which says what `always` would do and then sends it on "Do it". When that is
+// refused or gets no answer, "Just today" is offered again, with "Cancel".
+export function ask(title, body, { always = null } = {}) {
   const dialog = byId("ask");
   if (inUse) return Promise.resolve(false);
   inUse = true;
@@ -117,6 +143,7 @@ export function ask(title, body) {
     let closed = false; // the ask has ended
     let sending = false;
     let done = false;
+    let toSend = body; // what "Do it" sends
     const listening = new AbortController();
     const { signal } = listening;
     const close = () => dialog.close();
@@ -136,44 +163,59 @@ export function ask(title, body) {
       },
       { signal },
     );
-    byId("ask-do").addEventListener(
+    const send = async (sent) => {
+      sending = true;
+      showOnly("ask-lines");
+      try {
+        const answer = await post("/api/requests", sent);
+        done = answer.outcome === "done";
+        listed("ask-outcome", answer.lines);
+        showOnly("ask-outcome", "ask-close");
+      } catch (error) {
+        await sayFailed(error, () => false, { sent: true });
+      } finally {
+        sending = false;
+        if (!dialog.open) dialog.showModal(); // closed while it was on its way
+        // "Do it" hid itself with the focus on it: the focus goes to Close, once it is shown.
+        if (!byId("ask-close").hidden) byId("ask-close").focus();
+        document.dispatchEvent(new CustomEvent(SENT));
+      }
+    };
+    byId("ask-do").addEventListener("click", () => send(toSend), { signal });
+    byId("ask-today").addEventListener("click", () => send(body), { signal });
+
+    // What `asked` would do, with `buttons` and Cancel; refused, or with no answer, why, with
+    // `otherwise`.
+    const preview = (asked, buttons, otherwise) =>
+      post("/api/preview", asked).then(
+        (answer) => {
+          if (closed) return;
+          if (answer.refusal !== null) {
+            byId("ask-reason").textContent = answer.refusal;
+            showOnly("ask-refusal", ...otherwise);
+          } else {
+            const warning = typeof answer.warning === "string" ? answer.warning : null;
+            listed("ask-lines", answer.lines);
+            byId("ask-warning").textContent = warning ?? "";
+            showOnly("ask-lines", ...buttons, "ask-cancel", ...(warning === null ? [] : ["ask-warning"]));
+          }
+        },
+        (error) => sayFailed(error, () => closed, { buttons: otherwise }),
+      );
+    byId("ask-always").addEventListener(
       "click",
-      async () => {
-        sending = true;
+      () => {
+        toSend = always;
+        listed("ask-lines", []);
         showOnly("ask-lines");
-        try {
-          const answer = await post("/api/requests", body);
-          done = answer.outcome === "done";
-          listed("ask-outcome", answer.lines);
-          showOnly("ask-outcome", "ask-close");
-        } catch (error) {
-          await sayFailed(error, () => false, true);
-        } finally {
-          sending = false;
-          if (!dialog.open) dialog.showModal(); // closed while it was on its way
-          // "Do it" hid itself with the focus on it: the focus goes to Close, once it is shown.
-          if (!byId("ask-close").hidden) byId("ask-close").focus();
-          document.dispatchEvent(new CustomEvent(SENT));
-        }
+        // "From now on" hid itself with the focus on it: the focus goes to Cancel, or Close.
+        preview(always, ["ask-do"], ["ask-today", "ask-cancel"]).then(() => {
+          if (!closed) (byId("ask-cancel").hidden ? byId("ask-close") : byId("ask-cancel")).focus();
+        });
       },
       { signal },
     );
 
-    post("/api/preview", body).then(
-      (answer) => {
-        if (closed) return;
-        if (answer.refusal !== null) {
-          byId("ask-reason").textContent = answer.refusal;
-          showOnly("ask-refusal", "ask-close");
-        } else {
-          const warning = typeof answer.warning === "string" ? answer.warning : null;
-          listed("ask-lines", answer.lines);
-          byId("ask-warning").textContent = warning ?? "";
-          const shown = ["ask-lines", "ask-do", "ask-cancel"];
-          showOnly(...shown, ...(warning === null ? [] : ["ask-warning"]));
-        }
-      },
-      (error) => sayFailed(error, () => closed),
-    );
+    preview(body, always === null ? ["ask-do"] : ["ask-today", "ask-always"], ["ask-close"]);
   });
 }

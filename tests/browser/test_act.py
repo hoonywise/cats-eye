@@ -34,14 +34,6 @@ PLACE = "line => parseFloat(line.style.left)"  # the now line's place, from 0 to
 LENGTH = "bar => parseFloat(bar.style.width)"  # a bar's length, from 0 to 100
 
 
-@pytest.fixture
-def let_go(page):
-    """For a test that rewrites answers on their way: a route still at it when the test ends is
-    let go before the page closes. Asked for after `page`, so it ends first."""
-    yield
-    page.unroute_all(behavior="ignoreErrors")
-
-
 def is_day(response: "Response") -> bool:
     return urlparse(response.url).path == "/api/day"
 
@@ -496,7 +488,7 @@ def test_move_takes_the_run_chosen_and_a_time_in_5_minute_steps(served, page):
         "args": {"to": "19:00", "from": "18:00"},
     }
     expect(dialog.locator("li")).to_have_text(["Today's 6:00 PM run of Download moves to 7:00 PM."])
-    dialog.get_by_role("button", name="Do it").click()
+    dialog.get_by_role("button", name="Just today").click()
     expect(dialog.locator(".ce-outcome")).to_have_text(
         "Today's 6:00 PM run of Download moves to 7:00 PM."
     )

@@ -119,6 +119,9 @@ def _unknown(request: Request) -> ValueError:
     return ValueError(f"no sentence for a {request.kind} request")
 
 
+NOTHING_CHANGED = "Nothing was changed."  # what a request that changed nothing says once done
+
+
 def done(request: Request, name: str, before: State, after: State, tz: tzinfo) -> list[str]:
     """What to say once the request is done."""
     key = request.job_key or ""

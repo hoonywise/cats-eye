@@ -2,7 +2,7 @@ import itertools
 import sqlite3
 import time as timer
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime, tzinfo
 
 import pytest
 
@@ -10,7 +10,7 @@ from cats_eye import db, forecast, rules, store, today
 from cats_eye.clock import to_text
 from cats_eye.dashboard import day
 from cats_eye.model import Check, Request, Run, RunState, State
-from tests.builders import LA, TUE, WED, World, at, every, job, local
+from tests.builders import LA, TUE, WED, World, after, at, every, job, local
 from tests.cli_helpers import ended_elsewhere, morning_in_the_database, save_try, saved
 from tests.dash_helpers import client_for
 from tests.test_forecast import USUAL, morning
@@ -770,3 +770,164 @@ def test_the_day_route_refuses_a_day_that_is_not_kept(home):
         assert (refused.status_code, refused.get_json()) == (400, {"error": why})
     assert day.NOT_KEPT == "That day is no longer kept."
     assert client.get("/api/day?day=2026-09-10").status_code == 200
+
+
+# ---------------------------------------------------------------- what can be dragged (Task 20)
+
+ALREADY_RUNNING = "Already running. You can stop it, but not move it."
+ALREADY_DUE = "Already due. You can stop it, but not move it."
+ALREADY_DONE = "Already done. A finished run cannot be moved."
+
+
+def drags_of(doc):
+    """Each row's pieces, as their (drag, no_drag)."""
+    return {
+        row["key"]: [(p.get("drag"), p.get("no_drag")) for p in row["pieces"]]
+        for row in doc["rows"]
+    }
+
+
+def a_drag_world():
+    return World(
+        job("a", start=at("08:00")),
+        job("b", start=at("10:00")),
+        job("c", start=after("b")),
+        job("d", start=every("6h")),
+        start=local(7),
+    )
+
+
+DRAG_USUAL: dict[str, int | None] = {"a": 3600, "b": 600, "c": 60, "d": 60}
+
+
+def test_what_can_be_dragged_and_why_not(home):
+    w = a_drag_world()
+    w.to(local(8, 10))  # a is running; d's first run in this world is at noon
+    doc = day.document(saved(home, w, DRAG_USUAL), local(8, 10), LA)
+    drag = drags_of(doc)
+    assert drag["a"] == [(None, "Already running. You can stop it, but not move it.")]
+    assert drag["b"] == [({"from_at": t(10), "at": t(10), "min_at": t(8, 10), "step_s": 300}, None)]
+    assert drag["c"] == [(None, "It starts after B, so it follows that job. Drag B instead.")]
+    assert drag["d"][0][1].startswith("It repeats, so it has no set time to drag.")
+
+
+def test_a_piece_has_either_drag_or_no_drag(home):
+    w = a_drag_world()
+    w.to(local(8, 10))
+    doc = day.document(saved(home, w, DRAG_USUAL), local(8, 10), LA)
+    pieces = [p for row in doc["rows"] for p in row["pieces"]]
+    assert pieces and all(("drag" in p) != ("no_drag" in p) for p in pieces)
+    repeats = (
+        'It repeats, so it has no set time to drag. Use "Move today\'s run", or change its rule.'
+    )
+    assert drags_of(doc)["d"] == [(None, repeats), (None, repeats)]
+
+
+def test_min_at_is_the_next_five_minutes(home):
+    w = a_drag_world()
+    w.to(local(8, 12, 30))
+    doc = day.document(saved(home, w, DRAG_USUAL), local(8, 12, 30), LA)
+    assert drags_of(doc)["b"] == [
+        ({"from_at": t(10), "at": t(10), "min_at": t(8, 15), "step_s": 300}, None)
+    ]
+
+
+def test_an_ended_and_a_waiting_piece_say_why(home):
+    drag = drags_of(morning_document(home))
+    assert drag["build"] == [(None, ALREADY_DONE)]
+    assert drag["refresh"] == [(None, ALREADY_RUNNING)]
+    assert drag["publish"] == [(None, ALREADY_DUE)]
+    # Download's look at 6:00 has ended; its two runs still to come repeat.
+    assert drag["download"][0] == (None, ALREADY_DONE)
+    repeats = [(d, n.startswith("It repeats, so")) for d, n in drag["download"][1:]]
+    assert repeats == [(None, True), (None, True)]
+    assert drag["load"] == [
+        (None, "It starts after Download, so it follows that job. Drag Download instead.")
+    ]
+
+
+def test_every_piece_of_an_earlier_day_has_ended(home):
+    w = a_drag_world()
+    ends = {"a": local(8, 1), "b": local(10, 1), "c": local(10, 2), "d": local(12, 1)}
+    for key, moment in [*ends.items(), ("d", local(18, 1))]:  # c starts when b ends
+        w.to(moment)
+        w.finish(key)
+    w.to(local(23, 59))
+    conn = saved(home, w, DRAG_USUAL)
+    doc = day.document(conn, local(9, day=WED), LA, TUE)
+    pieces = [p for row in doc["rows"] for p in row["pieces"]]
+    assert pieces and {p.get("no_drag") for p in pieces} == {ALREADY_DONE}
+
+
+def test_the_earliest_new_time_is_worked_out_only_for_today(home, monkeypatch):
+    """An earlier day has nothing to drag: its document does not work out the earliest time."""
+    w = a_drag_world()
+    w.to(local(23, 59))
+    conn = saved(home, w, DRAG_USUAL)
+    asked: list[datetime] = []
+    worked_out = rules.earliest_new_time
+
+    def earliest(now: datetime, tz: tzinfo) -> datetime:
+        asked.append(now)
+        return worked_out(now, tz)
+
+    monkeypatch.setattr(rules, "earliest_new_time", earliest)
+    day.document(conn, local(9, day=WED), LA, TUE)
+    assert asked == []
+    day.document(conn, local(9, day=WED), LA)
+    assert asked == [local(9, day=WED)]
+
+
+def test_a_day_as_it_would_be(home):
+    w = a_drag_world()
+    w.to(local(8, 10))
+    conn = saved(home, w, DRAG_USUAL)
+    before = store.load_state(conn, local(8, 10))
+    after_move, refused = rules.request(
+        before, Request("move", "b", {"from": "10:00", "to": "11:00"}), local(8, 10), LA, live=True
+    )
+    assert refused is None
+    doc = day.document(conn, local(8, 10), LA, state=after_move)
+    marks = marks_of(doc)
+    assert marks["b"] == [[("planned", t(11), t(11, 10))]]
+    assert marks["c"] == [[("planned", t(11, 10), t(11, 11))]]
+    assert store.load_state(conn, local(8, 10)) == before  # nothing was written
+    assert marks_of(day.document(conn, local(8, 10), LA))["b"] == [[("planned", t(10), t(10, 10))]]
+
+
+def test_a_run_moved_today_drags_from_its_slot(home):
+    """Its slot is its original time: that is what move and from now on take. It is dragged
+    from where it is drawn, its new time (`at`)."""
+    w = a_drag_world()
+    w.to(local(8, 10))
+    assert w.request("move", "b", to="11:00") is None
+    doc = day.document(saved(home, w, DRAG_USUAL), local(8, 10), LA)
+    assert drags_of(doc)["b"] == [
+        ({"from_at": t(10), "at": t(11), "min_at": t(8, 10), "step_s": 300}, None)
+    ]
+    assert marks_of(doc)["b"] == [[("planned", t(11), t(11, 10))]]
+
+
+def test_each_time_of_a_job_is_dragged_from_where_its_run_is_drawn(home):
+    """A job with two times, one of them moved today: each piece keeps its own slot, and only
+    the moved one starts somewhere else."""
+    w = World(job("b", start=at("10:00", "14:00")), start=local(7))
+    w.to(local(8, 10))
+    assert w.request("move", "b", **{"from": "14:00", "to": "12:00"}) is None
+    doc = day.document(saved(home, w, {"b": 600}), local(8, 10), LA)
+    drags = sorted((drag["from_at"], drag["at"]) for drag, _ in drags_of(doc)["b"])
+    assert drags == [(t(10), t(10)), (t(14), t(12))]
+
+
+def test_a_time_that_passed_with_no_scheduler_ticking_cannot_be_moved(home):
+    """No tick has made b's 10:00 run yet: the plan makes it, but no run is left to move."""
+    w = a_drag_world()
+    w.to(local(9))
+    conn = saved(home, w, DRAG_USUAL)
+    doc = day.document(conn, local(10, 5), LA)
+    (piece,) = pieces_of(doc, "b")
+    assert piece["run"] is None
+    assert (piece.get("drag"), piece.get("no_drag")) == (
+        None,
+        "Its time has passed, so it cannot be moved.",
+    )

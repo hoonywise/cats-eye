@@ -5,11 +5,15 @@ import os
 import re
 from contextlib import closing
 from dataclasses import replace
+from datetime import UTC, date, datetime, time, timedelta
+
+import pytest
 
 from cats_eye import db, jobsfile, paths, store
 from cats_eye.dashboard import app, forms, pane
+from cats_eye.model import Request
 from cats_eye.proc import Lock
-from tests.builders import LA, local
+from tests.builders import LA, WED, World, after, at, every, job, local
 from tests.cli_helpers import morning_in_the_database
 from tests.dash_helpers import client_for, post
 from tests.test_jobsfile import EXAMPLE
@@ -429,3 +433,164 @@ def test_a_job_with_no_key_is_refused_plainly(home):
 def test_the_home_page_offers_to_add_a_job(home):
     body = client_for(home).get("/").get_data(as_text=True)
     assert re.search(r'<a [^>]*href="/jobs/new"[^>]*>\+ Add job</a>', body)
+
+
+# ---------------------------------------------------------------- a drag (Task 20)
+
+
+def test_from_now_on_replaces_only_the_time_that_was_dragged():
+    twice = job("a", start=at("09:00", "15:00", days="mon tue"))
+    w = World(twice, start=local(7))
+    asked = forms.retime_request(w.state, "a", local(9), local(10, 15), local(8), LA)
+    assert (asked.kind, asked.job_key, asked.args["new"]) == ("save_job", "a", False)
+    assert asked.args["job"]["start"] == {"at": ["10:15", "15:00"], "days": ["mon", "tue"]}
+
+
+def test_a_drag_becomes_a_move_in_local_clock_times():
+    asked = forms.move_request(job("a", start=at("09:00")), local(9), local(10, 15), local(8), LA)
+    assert asked == Request("move", "a", {"from": "09:00", "to": "10:15"})
+
+
+def test_a_drag_to_a_moment_with_seconds_is_a_drag_to_its_minute():
+    """The page sends whole minutes; a moment with seconds is taken as its minute, not refused as
+    the second of a repeated hour (in UTC no hour comes twice)."""
+    day = date(2026, 12, 12)
+    eight, nine = (datetime.combine(day, time(h), tzinfo=UTC) for h in (8, 9))
+    a = job("a", start=at("08:00"))
+    asked = forms.move_request(a, eight, nine + timedelta(seconds=30), eight, UTC)
+    assert asked == Request("move", "a", {"from": "08:00", "to": "09:00"})
+    w = World(a, start=eight - timedelta(hours=1), tz=UTC)
+    with_seconds = nine + timedelta(seconds=30, microseconds=5)
+    retimed = forms.retime_request(w.state, "a", eight, with_seconds, eight, UTC)
+    assert retimed.args["job"]["start"] == {"at": ["09:00"]}
+
+
+def test_a_clock_time_of_the_move_dialog_is_todays_moment():
+    assert forms.today_at("10:15", local(8), LA) == local(10, 15)
+    for text in ("25:00", "10:3", "noon", ""):
+        with pytest.raises(forms.Refused) as refused:
+            forms.today_at(text, local(8), LA)
+        assert str(refused.value) == f'"{text}" is not a time; use HH:MM'
+
+
+def test_from_now_on_keeps_the_times_in_their_order_and_leaves_on_or_off_alone():
+    """The time is replaced where it is, and the entry says nothing of on or off: a job that is
+    off stays off once saved. Its `was` is the entry it was made from."""
+    w = World(job("a", start=at("09:00", "15:00"), on=False), start=local(7))
+    asked = forms.retime_request(w.state, "a", local(9), local(16), local(8), LA)
+    assert asked.args["job"]["start"] == {"at": ["16:00", "15:00"]}
+    assert "on" not in asked.args["job"]
+    assert asked.args["job"] == {
+        **forms.entry_of(w.state.jobs["a"]),
+        "start": {"at": ["16:00", "15:00"]},
+    }
+    assert asked.args["was"] == forms.entry_of(w.state.jobs["a"])
+
+
+def test_from_now_on_is_refused_when_the_job_changed_meanwhile():
+    """The request is made from the job as it was when the drag was sent; by the time the rules
+    apply it, its folder was changed (another tab, a jobs file): it is refused in the form's
+    words, and the change stays."""
+    w = World(job("a", start=at("09:00")), start=local(7))
+    w.to(local(8))
+    asked = forms.retime_request(w.state, "a", local(9), local(10), local(8), LA)
+    w.state = replace(w.state, jobs={"a": replace(w.state.jobs["a"], folder="elsewhere")})
+    refused = w.request(asked.kind, asked.job_key, **asked.args)
+    assert refused == "A was changed since this form was opened. Open it again to see the change"
+    assert w.state.jobs["a"].folder == "elsewhere" and w.state.jobs["a"].start == at("09:00")
+
+
+def test_from_now_on_from_a_slot_in_the_spring_forward_gap_replaces_its_own_time():
+    """On a made-up spring-forward day in LA 02:30 does not exist, so its run is at 3:00. Dragged
+    from that slot, it is 02:30 that is replaced."""
+    spring = date(2027, 3, 14)
+    w = World(job("a", start=at("02:30", "15:00")), start=local(0, day=spring))
+    asked = forms.retime_request(
+        w.state, "a", local(3, day=spring), local(4, day=spring), local(1, day=spring), LA
+    )
+    assert asked.args["job"]["start"] == {"at": ["04:00", "15:00"]}
+
+
+def test_from_now_on_from_a_slot_two_times_share_replaces_the_one_its_clock_shows():
+    """02:30 and 03:00 both run at 3:00 on the spring-forward day: the run dragged from there is
+    03:00's, and 02:30 is kept."""
+    spring = date(2027, 3, 14)
+    w = World(job("a", start=at("02:30", "03:00")), start=local(0, day=spring))
+    asked = forms.retime_request(
+        w.state, "a", local(3, day=spring), local(4, day=spring), local(1, day=spring), LA
+    )
+    assert asked.args["job"]["start"] == {"at": ["02:30", "04:00"]}
+
+
+@pytest.mark.parametrize(
+    "key, from_at, to_at, refusal",
+    [
+        ("d", local(12), local(13), "it repeats, so it has no set time to change"),
+        ("b", local(9), local(10), "it starts after another job, so it has no time of its own"),
+        ("a", local(9, 30), local(10), "it has no run at that time"),
+        ("a", local(9), local(7), "that time has already passed"),
+        ("a", local(9), local(15), "it already has a run at that time"),
+        ("nope", local(9), local(10), 'there is no job called "nope"'),
+        ("h", local(9), local(10), "it only runs by hand"),
+    ],
+)
+def test_retime_refusals(key, from_at, to_at, refusal):
+    w = World(
+        job("a", start=at("09:00", "15:00")),
+        job("b", start=after("a")),
+        job("d", start=every("6h")),
+        job("h"),
+        start=local(7),
+    )
+    with pytest.raises(forms.Refused) as refused:
+        forms.retime_request(w.state, key, from_at, to_at, local(8), LA)
+    assert str(refused.value) == refusal
+
+
+@pytest.mark.parametrize(
+    "from_at, to_at",
+    [
+        (local(9, day=WED), local(10, day=WED)),
+        (local(9), local(10, day=WED)),
+        (local(23, 55) - timedelta(days=1), local(9)),
+    ],
+)
+def test_a_move_is_only_within_today(from_at, to_at):
+    """`move` takes clock times for today: a moment of another day would move the wrong run."""
+    with pytest.raises(forms.Refused) as refused:
+        forms.move_request(job("a", start=at("09:00")), from_at, to_at, local(8), LA)
+    assert str(refused.value) == "it can only be moved within today"
+
+
+def test_a_drag_from_a_slot_in_the_spring_forward_gap_moves_that_run():
+    """On a made-up spring-forward day in LA 02:30 does not exist, so its run is at 3:00. Dragged
+    from there to 4:00 for today, it is sent as a move from 03:00, which `move` takes as that
+    run."""
+    spring = date(2027, 3, 14)
+    a = job("a", start=at("02:30"))
+    asked = forms.move_request(
+        a, local(3, day=spring), local(4, day=spring), local(1, day=spring), LA
+    )
+    assert asked == Request("move", "a", {"from": "03:00", "to": "04:00"})
+    w = World(a, start=local(0, day=spring))
+    w.to(local(1, day=spring))
+    assert w.request(asked.kind, asked.job_key, **asked.args) is None
+    moved = [(c.kind, c.slot, c.new_due_at) for c in w.state.changes]
+    assert moved == [("move", local(3, day=spring), local(4, day=spring))]
+
+
+FALL = date(2026, 11, 1)  # the clocks go back at 2:00 PDT: 1:00 to 1:59 comes twice
+
+
+def test_a_drag_into_the_second_of_a_repeated_hour_is_refused():
+    """1:15 AM PST (09:15Z) is the second 1:15; `move` reads "01:15" as the first (08:15Z), an
+    hour earlier than where it was dropped."""
+    a = job("a", start=at("01:00"))
+    now = local(0, 50, day=FALL)
+    second = datetime(2026, 11, 1, 9, 15, tzinfo=UTC)
+    with pytest.raises(forms.Refused) as refused:
+        forms.move_request(a, local(1, day=FALL), second, now, LA)
+    assert str(refused.value) == "that time comes twice today, and a drag can only choose the first"
+    first = datetime(2026, 11, 1, 8, 15, tzinfo=UTC)
+    asked = forms.move_request(a, local(1, day=FALL), first, now, LA)
+    assert asked == Request("move", "a", {"from": "01:00", "to": "01:15"})

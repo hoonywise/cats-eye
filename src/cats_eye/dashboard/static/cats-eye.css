@@ -196,6 +196,10 @@ select {
   cursor: pointer;
 }
 
+.ce-chip:disabled {
+  cursor: default;
+}
+
 .ce-chip[aria-pressed="true"] {
   background: var(--ink);
   color: var(--surface);
@@ -353,6 +357,7 @@ main {
   margin-left: -1px;
   background: var(--ink);
   z-index: 2;
+  pointer-events: none; /* a press goes to the mark under it */
 }
 
 /* Marks, by their look. Each piece's label gives its symbol and words: never colour alone. */
@@ -486,6 +491,97 @@ main {
 /* A label the end of the track would cut, moved before its piece: it ends at its left. */
 .ce-lab.before {
   transform: translate(-100%, -50%);
+}
+
+/* A run that can be dragged to a new time: a solid outline and a grab cursor. */
+.ce-drag {
+  cursor: grab;
+  touch-action: none;
+  z-index: 3;
+}
+
+.ce-bar.ce-drag {
+  height: 20px;
+  margin-top: -10px;
+  min-width: 12px;
+  border-style: solid;
+  border-color: var(--ink);
+}
+
+.ce-bar.ce-drag:hover {
+  background: color-mix(in srgb, var(--ink) 18%, var(--surface));
+}
+
+body.dragging,
+body.dragging * {
+  cursor: grabbing !important;
+  user-select: none;
+}
+
+/* While a drag is previewed, the timeline is the day as it would be: a dashed frame says so. */
+.ce-app.previewing .ce-timeline {
+  outline: 2px dashed var(--ink2);
+  outline-offset: 4px;
+  border-radius: 4px;
+}
+
+/* The bubble over a dragged or pressed run, and the question asked when it is let go. */
+.ce-bubble,
+.ce-pop {
+  position: fixed;
+  z-index: 20;
+  background: var(--ink);
+  color: var(--surface);
+  border-radius: 8px;
+  font-size: 12.5px;
+  box-shadow: 0 6px 20px rgb(0 0 0 / 25%);
+}
+
+/* As wide as its words on one line, so where it is placed never makes it wrap; a reason too long
+   for that wraps inside the window. */
+.ce-bubble {
+  padding: 5px 10px;
+  pointer-events: none;
+  width: max-content;
+  max-width: min(340px, calc(100vw - 16px));
+  transform: translate(-50%, -100%);
+}
+
+.ce-pop {
+  padding: 12px 14px;
+  max-width: 340px;
+}
+
+.ce-pop p {
+  margin: 0 0 10px;
+}
+
+.ce-pop .ce-lines li {
+  margin-bottom: 4px;
+}
+
+.ce-pop-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.ce-pop button {
+  font-size: 12.5px;
+  border-radius: 6px;
+  padding: 5px 11px;
+  border: 1px solid color-mix(in srgb, var(--surface) 55%, transparent);
+  background: transparent;
+  color: var(--surface);
+  cursor: pointer;
+}
+
+.ce-pop button.pri {
+  background: var(--surface);
+  color: var(--ink);
+  border-color: var(--surface);
+  font-weight: 600;
 }
 
 /* The job list. */

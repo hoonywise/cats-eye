@@ -53,6 +53,10 @@ TURNED_OFF = "the job was turned off"
 REMOVED = "the job was removed"
 NOT_LIVE = "the scheduler is not running"  # a request only a running scheduler can carry out
 _NO_RUN_LEFT = "it has no run left today"
+_TIME_PASSED = "that time has already passed"
+_TIME_TAKEN = "it already has a run at that time"
+NOT_A_TIME = '"{text}" is not a time; use HH:MM'  # a clock time `move` cannot read
+NEW_TIME_STEP_MIN = 5  # a run dragged on the page's timeline goes to a whole 5 minutes
 
 # Spec 6.9: a job skipped because of the run before it says, after that job's name, how it ended.
 _HOW_IT_ENDED = {
@@ -720,18 +724,18 @@ def _move(
         return state, refusal
     job = state.jobs[req.job_key or ""]
     to_text = req.args.get("to", "")
-    to = _clock_time(to_text)
+    to = clock_time(to_text)
     if to is None:
-        return state, f'"{to_text}" is not a time; use HH:MM'
+        return state, NOT_A_TIME.format(text=to_text)
     from_text = req.args.get("from")
-    from_ = None if from_text is None else _clock_time(from_text)
+    from_ = None if from_text is None else clock_time(from_text)
     if from_text is not None and from_ is None:
-        return state, f'"{from_text}" is not a time; use HH:MM'
+        return state, NOT_A_TIME.format(text=from_text)
 
     today = times.local_day(now, tz)
     new_due = times.local_to_utc(today, to, tz)
     if new_due < now:
-        return state, "that time has already passed"
+        return state, _TIME_PASSED
     end = _end_of_day(now, tz)
     to_come = runs_to_come_today(state, job.key, now, tz)
     if from_ is not None:
@@ -744,7 +748,7 @@ def _move(
         return state, _NO_RUN_LEFT
     # Two runs at one moment would make the catch-up rule call one of them missed.
     if any(due == new_due for other, due in to_come.items() if other != slot):
-        return state, "it already has a run at that time"
+        return state, _TIME_TAKEN
 
     earlier = {c.id for c in _unused(state.changes, job.key, "move") if c.slot == slot}
     if earlier:
@@ -767,6 +771,64 @@ def move_refusal(state: State, job_key: str, now: datetime, tz: tzinfo) -> str |
     if refusal is None and not runs_to_come_today(state, job_key, now, tz):
         return _NO_RUN_LEFT
     return refusal
+
+
+def earliest_new_time(now: datetime, tz: tzinfo) -> datetime:
+    """The earliest time a run dragged on the page's timeline may be given: the first moment at
+    or after `now` whose local clock time is a whole 5 minutes, with no seconds."""
+    moment = now.replace(second=0, microsecond=0)
+    if moment < now:
+        moment += timedelta(minutes=1)
+    while moment.astimezone(tz).minute % NEW_TIME_STEP_MIN:
+        moment += timedelta(minutes=1)
+    return moment
+
+
+def retime_refusal(
+    state: State, job_key: str, from_at: datetime, to_at: datetime, now: datetime, tz: tzinfo
+) -> str | None:
+    """Why the job's time `from_at` cannot become `to_at` from now on, as a change to its rule;
+    None when it can. `from_at` is one of its times when it is the moment of one of them on its
+    own local day (`time_at`), so a time in the spring-forward gap is found at the minute it runs.
+    The job's days do not count: the rule changes whatever day it is. The reasons are looked at in
+    this order: a job with no time of its own (as `move` says it), one that repeats, a `from_at`
+    that is not one of its times, a `to_at` already past, and a `to_at` it has already: one of its
+    times, or the moment another of today's runs still to come starts (a run moved there today),
+    as `move` refuses it."""
+    refusal = _has_no_time(state, Request("save_job", job_key))
+    if refusal is not None:
+        return refusal
+    job = state.jobs[job_key]
+    rule = job.start
+    if not isinstance(rule, At):
+        return "it repeats, so it has no set time to change"
+    if time_at(job, from_at, tz) is None:
+        return "it has no run at that time"
+    if to_at < now:
+        return _TIME_PASSED
+    # Taken when one of its times runs at that moment, and when its clock time is one of them:
+    # the rule holds clock times, and in the hour that comes twice a clock time has two moments.
+    if time_at(job, to_at, tz) is not None or _local_clock(to_at, tz) in rule.times:
+        return _TIME_TAKEN
+    # Two runs at one moment would make the catch-up rule call one of them missed.
+    to_come = runs_to_come_today(state, job_key, now, tz)
+    if any(due == to_at for slot, due in to_come.items() if slot != from_at):
+        return _TIME_TAKEN
+    return None
+
+
+def time_at(job: Job, moment: datetime, tz: tzinfo) -> time | None:
+    """The job's set time whose run on `moment`'s local day is at `moment`; None when there is
+    none, or the job has no set times. On an ordinary day that is the time with the moment's clock
+    time; a time in the spring-forward gap runs at the next minute that exists. When two times run
+    at the moment that way (02:30 and 03:00 both at 3:00), it is the one its clock shows."""
+    rule = job.start
+    if not isinstance(rule, At):
+        return None
+    day = times.local_day(moment, tz)
+    running = [t for t in rule.times if times.local_to_utc(day, t, tz) == moment]
+    shown = _local_clock(moment, tz)
+    return shown if shown in running else next(iter(running), None)
 
 
 def _has_no_time(state: State, req: Request) -> str | None:
@@ -944,8 +1006,10 @@ def _take_jobs(state: State, jobs: Mapping[str, Job], says_on: Set[str], now: da
     there whose entry does not say stays as it was, so a reload does not turn back on a job the
     owner or a watcher's success turned off. A job's times count from now when it is new, its
     start rule changed or it goes from off to on. Unused changes made for a rule that is gone are
-    dropped. The waiting runs of a removed job end as phase 1 ends them; those of a job that goes
-    from on to off are skipped as `off` skips them. Running runs go on to their end.
+    dropped; a save from the page (`_save_job`) keeps those for a slot the job's new rule still
+    has, its time and its day. The waiting runs of a removed job end as phase 1 ends them; those
+    of a job that goes from on to off are skipped as `off` skips them. Running runs go on to their
+    end.
     """
     taken: dict[str, Job] = {}
     for key, new in jobs.items():
@@ -971,9 +1035,10 @@ def _save_job(
     """One job, new or changed on the page. Its entry is read as a jobs file reads it, in a file
     of the jobs in their order with this one in its place (at the end when it is new) that
     declares every shared thing they name: the file's mistakes are the refusal. The job then
-    comes in as it would from that file (`_take_jobs`), changed on the page. The page lets the
-    person type a new job's key, so a missing one is said plainly; one with other characters is
-    the file's mistake.
+    comes in as it would from that file (`_take_jobs`), changed on the page, but with today's
+    changes for the times it still has kept (`_for_times_kept`). The page lets the person type a
+    new job's key, so a missing one is said plainly; one with other characters is the file's
+    mistake.
 
     The page's form also sends `was`, the entry it was filled from (as `entry_of` gives it): a
     change to the job since then (a jobs file loaded, another tab) refuses it, so the form does
@@ -1009,8 +1074,40 @@ def _save_job(
         return state, Refusal(error.problems)
     jobs = dict(state.jobs)
     jobs[key] = replace(loaded.jobs[key], changed_on_page=True)
-    state = _take_jobs(state, jobs, {key} if "on" in entry else set(), now)
-    return replace(state, removed_on_page=state.removed_on_page - {key}), None
+    kept = {c.id for c in _for_times_kept(state, jobs[key], now, tz)}
+    taken = _take_jobs(state, jobs, {key} if "on" in entry else set(), now)
+    kept |= {c.id for c in taken.changes}
+    changes = tuple(c for c in state.changes if c.id in kept)  # in the order they were made
+    return replace(taken, changes=changes, removed_on_page=taken.removed_on_page - {key}), None
+
+
+def _for_times_kept(state: State, job: Job, now: datetime, tz: tzinfo) -> list[Change]:
+    """The job's unused changes for a slot it still has, its time and its day (`_is_slot_of`): a
+    page save keeps them, though a new start rule drops its changes (`_take_jobs`), so changing
+    one of its times does not undo today's move or skip of another, and taking a day out drops
+    that day's changes as before. A move to the moment one of the job's times today starts a run
+    under it (a slot still to come with no run) is not kept: two runs at one moment would make the
+    catch-up rule call one of them missed."""
+    end = _end_of_day(now, tz)
+    taken = _taken_slots(state.runs, job.key)
+    starts = {slot for slot in times.slots(job, now, end, tz) if slot not in taken}
+    return [
+        c
+        for c in state.changes
+        if c.job_key == job.key
+        and not c.used
+        and c.slot is not None
+        and _is_slot_of(job, c.slot, tz)
+        and (c.kind != "move" or c.new_due_at not in starts - {c.slot})
+    ]
+
+
+def _is_slot_of(job: Job, moment: datetime, tz: tzinfo) -> bool:
+    """Whether `moment` is a slot of the job's set times: one of its times runs then (`time_at`),
+    on a day of its rule."""
+    if time_at(job, moment, tz) is None:
+        return False
+    return moment in times.slots(job, moment - timedelta(minutes=1), moment, tz)
 
 
 def entry_of(job: Job) -> dict[str, Any]:
@@ -1237,7 +1334,15 @@ def _end_of_day(now: datetime, tz: tzinfo) -> datetime:
     return times.day_bounds(times.local_day(now, tz), tz)[1]
 
 
-def _clock_time(value: object) -> time | None:
+def _local_clock(moment: datetime, tz: tzinfo) -> time:
+    """The moment's local clock time, to the minute."""
+    local = moment.astimezone(tz)
+    return time(local.hour, local.minute)
+
+
+def clock_time(value: object) -> time | None:
+    """The clock time a request gives as HH:MM (`move`'s "from" and "to"); None for anything
+    else, which `move` refuses with NOT_A_TIME."""
     if not isinstance(value, str):
         return None
     match = _HHMM.fullmatch(value)

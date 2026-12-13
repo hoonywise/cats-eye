@@ -2,8 +2,9 @@
 
 It is made from what `today.shown` gives, the same entries and the same plan the command `today`
 prints. Nothing here works out a rule or any part of the plan: each entry becomes a piece, with
-its words already made and the marks to draw. Every moment is text as `clock.to_text` writes it;
-a mark's start or end may also be the word "now", which the page replaces with its own moving now.
+its words already made, the marks to draw, and whether it can be dragged to a new time (the rules
+say which runs can be moved). Every moment is text as `clock.to_text` writes it; a mark's start or
+end may also be the word "now", which the page replaces with its own moving now.
 """
 
 import bisect
@@ -13,9 +14,9 @@ from collections.abc import Iterable, Mapping
 from datetime import date, datetime, timedelta, tzinfo
 from typing import Any
 
-from cats_eye import durations, forecast, store, times, today
+from cats_eye import durations, forecast, rules, store, times, today
 from cats_eye.clock import show_day, show_time, to_text
-from cats_eye.model import ACTIVE, WORDS, Job, Run, RunState, State, Try
+from cats_eye.model import ACTIVE, WORDS, After, At, Every, Job, Run, RunState, State, Try
 
 SYMBOLS = {
     "succeeded": "✓",
@@ -39,6 +40,13 @@ NOT_KEPT = "That day is no longer kept."
 
 NOW = "now"
 NO_RUN = "–"
+# Why a piece cannot be dragged to a new time (`_drag`).
+ALREADY_DONE = "Already done. A finished run cannot be moved."
+ALREADY_RUNNING = "Already running. You can stop it, but not move it."
+ALREADY_DUE = "Already due. You can stop it, but not move it."
+FOLLOWS = "It starts after {name}, so it follows that job. Drag {name} instead."
+REPEATS = 'It repeats, so it has no set time to drag. Use "Move today\'s run", or change its rule.'
+TIME_PASSED = "Its time has passed, so it cannot be moved."
 _EYE_WORDS = {
     "bad": "needs attention",
     "busy": "running or waiting",
@@ -122,13 +130,15 @@ def _document(
         by_job.setdefault(entry.job_key, []).append(entry)
     rows: list[dict[str, Any]] = []
     moments = [now] if is_today else []
+    earliest = to_text(rules.earliest_new_time(now, tz)) if is_today else None  # none to drag
     for key in sorted(by_job, key=lambda key: _earliest(by_job[key][0], now)):
         job = jobs.get(key) or store.get_job(conn, key)  # a removed job keeps its row
+        movable = _movable(state, key, now, tz)
         pieces = []
         for entry in by_job[key]:
             marks = _marks(conn, entry, job, now)
             moments += [_at(m, now) for _, s, e in marks for m in (s, e) if m is not None]
-            pieces.append(_piece(entry, marks))
+            pieces.append(_piece(entry, marks) | _drag(entry, job, names, movable, earliest))
         rows.append(_row(key, by_job[key][0].job, job, key in jobs, names, shared, pieces))
     rows += [
         _row(job.key, job.name, job, True, names, shared, [])
@@ -227,6 +237,55 @@ def _piece(entry: today.Entry, marks: list[Mark]) -> dict[str, Any]:
         "marks": [{"look": look, "start": _text(s), "end": _text(e)} for look, s, e in marks],
         "label_at": _text(label_at),
     }
+
+
+def _movable(
+    state: State | None, key: str, now: datetime, tz: tzinfo
+) -> Mapping[datetime, datetime]:
+    """The slots of the job's runs that can be moved, each with the moment its run would start,
+    as the rules say: those still to come today (`rules.runs_to_come_today`), worked out once and
+    only for a job that starts at set times, which is the one `rules.move_refusal` lets move when
+    it has a run left. Empty for any other job, and on a day other than today, which has no
+    state."""
+    if state is None:
+        return {}
+    job = state.jobs.get(key)
+    if job is None or not isinstance(job.start, At):
+        return {}
+    return rules.runs_to_come_today(state, key, now, tz)
+
+
+def _drag(
+    entry: today.Entry,
+    job: Job | None,
+    names: Mapping[str, str],
+    movable: Mapping[datetime, datetime],
+    earliest: str | None,
+) -> dict[str, Any]:
+    """`drag` when the piece can be dragged to a new time: the slot a move or a new time from now
+    on takes it from (for a run moved today, its first time, not its new one), the moment its run
+    would now start (`at`: its new time, for a run moved today), the earliest time it may go to
+    (None only on a day other than today, which has nothing `movable`), and the step its new time
+    goes in (`rules.NEW_TIME_STEP_MIN`, in seconds). Else `no_drag`, the sentence that says why
+    not. A run that has ended, is running or waits cannot be moved; a run still to come can be
+    when the job starts at set times and its slot is one the rules can move (`movable`)."""
+    run, item = entry.run, entry.item
+    if run is not None:
+        if run.state not in ACTIVE:
+            return {"no_drag": ALREADY_DONE}
+        return {"no_drag": ALREADY_RUNNING if run.state is RunState.RUNNING else ALREADY_DUE}
+    rule = None if job is None else job.start
+    if isinstance(rule, After):
+        return {"no_drag": FOLLOWS.format(name=names.get(rule.job, rule.job))}
+    if isinstance(rule, Every):
+        return {"no_drag": REPEATS}
+    if item is not None and item.slot is not None and item.slot in movable:
+        at = to_text(movable[item.slot])
+        step_s = rules.NEW_TIME_STEP_MIN * 60
+        return {
+            "drag": {"from_at": to_text(item.slot), "at": at, "min_at": earliest, "step_s": step_s}
+        }
+    return {"no_drag": TIME_PASSED}
 
 
 # ---------------------------------------------------------------- marks

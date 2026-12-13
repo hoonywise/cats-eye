@@ -10,7 +10,7 @@ The rules hold for every answer, the files under /static/ and the errors include
 
 import hmac
 import sqlite3
-from datetime import date, tzinfo
+from datetime import date, datetime, timedelta, tzinfo
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -32,9 +32,9 @@ from cats_eye import (
     today,
     whatif,
 )
-from cats_eye.clock import Clock, show
+from cats_eye.clock import Clock, from_text, show, show_time
 from cats_eye.dashboard import HOST, address, day, forms, pane
-from cats_eye.model import WORDS, Job, Request, RunState
+from cats_eye.model import WORDS, Job, Request, RunState, State
 
 TOKEN_HEADER = "X-Cats-Eye-Token"
 FAILED = "Something went wrong. The dashboard log has details."
@@ -49,23 +49,48 @@ OUTPUT_NONE = "No output is kept for this try."
 OUTPUT_UNREADABLE = "The output of this try could not be read."
 OUTPUT_NOT_YET = "Nothing printed yet."  # the try running now: its file is empty or not made yet
 # The page's six controls (Run again is Run now with the jobs after it), the job form's Save and
-# Remove, and the settings page's shared things.
+# Remove, the settings page's shared things, and a drag on the timeline: a move of today's run,
+# or a new time from now on (`retime`, sent as the job saved with that time; the Move dialog
+# offers it too).
 PAGE_KINDS = frozenset(
-    {"run_now", "skip", "move", "stop", "on", "off", "save_job", "remove_job", "set_shared"}
+    {
+        "run_now",
+        "skip",
+        "move",
+        "stop",
+        "on",
+        "off",
+        "save_job",
+        "remove_job",
+        "set_shared",
+        "retime",
+    }
 )
 PAGE_WAIT_S = 5.0  # how long a control waits for a running scheduler to answer
 NOT_A_REQUEST = 'The request must be an object with "kind", "job" and "args".'
-# The arguments each control may send, with the type of each.
+# The arguments each control may send, with the type of each. A `datetime` is text that
+# `clock.from_text` reads: a drag sends moments, the Move dialog clock times.
 _PAGE_ARGS: dict[str, dict[str, type]] = {
     "run_now": {"with_followers": bool},
-    "move": {"to": str, "from": str},
+    "move": {"to": str, "from": str, "from_at": datetime, "to_at": datetime},
     "save_job": {"job": dict, "new": bool, "was": dict},
     "remove_job": {},
     "set_shared": {"things": dict},
+    "retime": {"from_at": datetime, "to_at": datetime, "from": str, "to": str},
 }
 # How each type of argument is said in the sentence that refuses another type.
-_KEPT_AS = {bool: "true or false", dict: "an object", str: "a time written as HH:MM"}
+_KEPT_AS = {
+    bool: "true or false",
+    dict: "an object",
+    str: "a time written as HH:MM",
+    datetime: "a moment written as YYYY-MM-DDTHH:MM:SSZ",
+}
 _PAGE_BODY = frozenset({"kind", "job", "args"})
+_DRAGGED = frozenset({"from_at", "to_at"})  # the arguments of a drag, both always given
+_BY_CLOCK = frozenset({"from", "to"})
+# How far from now a moment may be, either way: the page never sends one further.
+_MOMENT_REACH = timedelta(days=400)
+QUESTION = "Move {name} from {old} to {new}?"  # asked when a dragged run is let go
 NOT_MAIL_SETTINGS = (
     'The mail settings must be an object with "server", "port", "user", "from", "to" and '
     '"password".'
@@ -96,9 +121,12 @@ def _same(given: str, token: str) -> bool:
     return hmac.compare_digest(given.encode(), token.encode())
 
 
-def _page_request(body: object) -> Request | str:
+def _page_request(body: object, now: datetime) -> Request | str:
     """The request one of the page's controls sends, or why the body is not one (a sentence).
-    Only its shape is checked: what its values mean, a time included, is for the rules."""
+    Only its shape is checked: what its values mean, a time included, is for the rules. A moment
+    must be text a moment can be read from. A move or a retime gives clock times or moments,
+    never a mix; a drag (a `move` by moments) gives both its moments, and a retime both of
+    whichever it gives. A moment more than 400 days from `now` is not a moment (`_reads_as`)."""
     if not isinstance(body, dict) or not body.keys() <= _PAGE_BODY:
         return NOT_A_REQUEST
     kind, job, args = body.get("kind"), body.get("job"), body.get("args", {})
@@ -112,9 +140,92 @@ def _page_request(body: object) -> Request | str:
     for name, value in args.items():
         if name not in allowed:
             return f'{kind} takes no argument "{name}".'
-        if not isinstance(value, allowed[name]):
+        if not _reads_as(allowed[name], value, now):
             return f"{name} must be {_KEPT_AS[allowed[name]]}."
+    dragged, by_clock = args.keys() & _DRAGGED, args.keys() & _BY_CLOCK
+    if dragged and by_clock:
+        return f'A {kind} takes "from" and "to", or "from_at" and "to_at", never a mix.'
+    if kind == "retime" and by_clock and by_clock != _BY_CLOCK:
+        return 'retime needs both "from" and "to".'
+    if (dragged or (kind == "retime" and not by_clock)) and dragged != _DRAGGED:
+        return f'{kind} needs both "from_at" and "to_at".'
     return Request(kind, job, dict(args))
+
+
+def _reads_as(kept_as: type, value: object, now: datetime) -> bool:
+    """Whether an argument's value is of its type; a moment is text `clock.from_text` reads, no
+    more than 400 days from `now` either way. The page never sends one further, and that keeps
+    out every moment near year 1 or 9999, whose day the rules could not work out in local time."""
+    if kept_as is not datetime:
+        return isinstance(value, kept_as)
+    if not isinstance(value, str):
+        return False
+    try:
+        moment = from_text(value)
+    except ValueError:
+        return False
+    return abs(moment - now) <= _MOMENT_REACH
+
+
+def _is_drag(asked: Request) -> bool:
+    """A drag on the timeline: a move or a new time from now on, given by moments. Its preview
+    carries the day as it would be."""
+    return "from_at" in asked.args
+
+
+def _made_here(asked: Request) -> bool:
+    """A request the rules do not take as it is: a drag, or a new time from now on however it is
+    given. It is sent as the request `_turned` makes of it."""
+    return asked.kind == "retime" or _is_drag(asked)
+
+
+def _moments(asked: Request) -> tuple[datetime, datetime]:
+    """A drag's two moments: the slot of the run dragged, and where it was dropped."""
+    return from_text(asked.args["from_at"]), from_text(asked.args["to_at"])
+
+
+def _turned(asked: Request, state: State, now: datetime, tz: tzinfo) -> Request:
+    """The request a drag or a new time from now on is sent as: a move by moments becomes the
+    move the command line sends (`forms.move_request`), a retime the job saved with its new time
+    (`forms.retime_request`). A retime's clock times are today's moments (`forms.today_at`,
+    "to" first, as `move` reads them), and its "to" is saved as it was typed. A move of no job
+    has no clock times to give: it is sent with none, and the rules refuse it for its job, in
+    their words. Raises `forms.Refused`."""
+    key = asked.job_key or ""
+    if asked.kind == "retime":
+        if _is_drag(asked):
+            from_at, to_at = _moments(asked)
+            return forms.retime_request(state, key, from_at, to_at, now, tz)
+        to_at = forms.today_at(asked.args["to"], now, tz)
+        from_at = forms.today_at(asked.args["from"], now, tz)
+        typed = rules.clock_time(asked.args["to"])  # today_at has read it
+        return forms.retime_request(state, key, from_at, to_at, now, tz, typed)
+    from_at, to_at = _moments(asked)
+    job = state.jobs.get(key)
+    if job is None:
+        return Request("move", key)
+    return forms.move_request(job, from_at, to_at, now, tz)
+
+
+def _refused(refusal: str) -> dict[str, Any]:
+    """A preview's answer for a refusal: it, the mistakes it names, and no lines."""
+    return {"refusal": refusal, "mistakes": rules.mistakes_of(refusal), "lines": []}
+
+
+def _dropped(
+    asked: Request, state: State, doc: dict[str, Any] | None, now: datetime, tz: tzinfo
+) -> dict[str, Any]:
+    """What a preview of a drag adds: the day as it would be, the time it was dropped at in
+    words, and the question asked when it is let go there (QUESTION, from where its run is drawn
+    in `state`). No day and no question for a refusal."""
+    from_at, to_at = _moments(asked)
+    new = show_time(to_at, tz)
+    question = None
+    job = state.jobs.get(asked.job_key or "")
+    if doc is not None and job is not None:
+        at = rules.runs_to_come_today(state, job.key, now, tz).get(from_at, from_at)
+        question = QUESTION.format(name=job.name, old=show_time(at, tz), new=new)
+    return {"day": doc, "to_label": new, "question": question}
 
 
 def _mail_form(body: object) -> tuple[mail.Settings, str] | str:
@@ -428,40 +539,85 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
     def preview() -> ResponseReturnValue:
         """What a control would do if it were sent now (`whatif.preview`): the rules' refusal with
         the mistakes it names, one a line (`rules.mistakes_of`), or the lines. Nothing is written.
-        A job to save also has a `warning` (`forms.folder_warning`), null when there is none."""
-        asked = _page_request(request.get_json(silent=True))
+        A job to save also has a `warning` (`forms.folder_warning`), null when there is none.
+
+        A drag (by moments) also has `to_label`, the time it was dropped at in words, `day`, the
+        day document made from the state the rules would give, and `question`, asked when it is
+        let go (both null for a refusal). A drag or a retime the page cannot turn into a request
+        (`forms.Refused`) is answered as a refusal.
+
+        Everything is read at one moment (`store.one_reading`): the request a drag becomes is
+        made from the state the rules then judge it against."""
+        now = clock.now()
+        asked = _page_request(request.get_json(silent=True), now)
         if isinstance(asked, str):
             return {"error": asked}, 400
-        now = clock.now()
         conn = db.connect(home)
         try:
-            found = whatif.preview(conn, asked, now, tz, live=ask.scheduler_is_live(conn, now))
+            with store.one_reading(conn):
+                sent = asked
+                state = store.load_state(conn, now) if _made_here(asked) else None
+                if state is not None:
+                    try:
+                        sent = _turned(asked, state, now, tz)
+                    except forms.Refused as refused:
+                        answer = _refused(str(refused))
+                        if _is_drag(asked):
+                            answer.update(_dropped(asked, state, None, now, tz))
+                        return answer
+                found = whatif.preview(conn, sent, now, tz, live=ask.scheduler_is_live(conn, now))
+                answer: dict[str, Any] = {
+                    "refusal": found.refusal,
+                    "mistakes": rules.mistakes_of(found.refusal),
+                    "lines": list(found.lines),
+                }
+                if asked.kind == "save_job":
+                    answer["warning"] = forms.folder_warning(asked.args.get("job", {}))
+                if state is not None and _is_drag(asked):
+                    after = found.after
+                    doc = (
+                        None
+                        if after is None
+                        else day.document(conn, now, tz, state=after, boot=boot)
+                    )
+                    answer.update(_dropped(asked, state, doc, now, tz))
         finally:
             conn.close()
-        answer: dict[str, Any] = {
-            "refusal": found.refusal,
-            "mistakes": rules.mistakes_of(found.refusal),
-            "lines": list(found.lines),
-        }
-        if asked.kind == "save_job":
-            answer["warning"] = forms.folder_warning(asked.args.get("job", {}))
         return answer
 
     @app.post("/api/requests")
     def send_request() -> ResponseReturnValue:
         """A control, sent as the command line sends it (`ask.send`): the outcome, and the lines of
-        `said.done` when it is done, else the sentence of `said.not_done`."""
-        asked = _page_request(request.get_json(silent=True))
+        `said.done` when it is done, else the sentence of `said.not_done`. A drag or a retime is
+        sent as the request it becomes (`_turned`); one the page cannot turn into a request
+        (`forms.Refused`) is refused, and nothing is sent."""
+        now = clock.now()
+        asked = _page_request(request.get_json(silent=True), now)
         if isinstance(asked, str):
             return {"error": asked}, 400
         conn = db.connect(home)
         try:
-            before = store.load_state(conn, clock.now())
+            before = store.load_state(conn, now)
+            # Shared things that are already so are sent all the same, and said to change nothing.
+            things = asked.args.get("things")  # the rules refuse a request with none
+            already_so = asked.kind == "set_shared" and things == store.shared(conn)
+            if _made_here(asked):
+                try:
+                    asked = _turned(asked, before, now, tz)
+                except forms.Refused as refused:  # nothing is sent
+                    return {
+                        "outcome": "refused",
+                        "lines": [said.not_done(asked, "refused", str(refused))[0]],
+                    }
             outcome, reason = ask.send(conn, home, asked, clock, tz, wait_s=PAGE_WAIT_S)
             if outcome == "done":
                 after = store.load_state(conn, clock.now())
                 name = _name(conn, asked.job_key or "")
-                lines = said.done(asked, name, before, after, tz)
+                lines = (
+                    [said.NOTHING_CHANGED]
+                    if already_so
+                    else said.done(asked, name, before, after, tz)
+                )
             else:
                 lines = [said.not_done(asked, outcome, reason)[0]]
         finally:

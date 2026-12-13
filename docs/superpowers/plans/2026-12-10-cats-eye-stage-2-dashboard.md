@@ -132,6 +132,73 @@ Found by the review of pull request B (#7) and left for later (minor):
 - Tests: the 0.5 s window in the refresh test (fixed in pull request C: a long poll pace in that test, so only the ask made at once can satisfy it); the log rotation test proves nothing on macOS; the Tab loop is copied in two browser tests.
 - Reads: `plan_of` reads the state twice per preview; the pane makes one tries query per recent run (fixed in pull request C); `timeline.js` keeps each row's data twice (fixed in pull request C).
 
+## As built: pull request C
+
+This part was written when pull request C was merged (pull request #8). Where it differs from Tasks 16 to 18 below, it is what the code does.
+
+The rules (`rules.py`), after Task 16 and the review's fixes
+- `_take_jobs(state, jobs, says_on, now)` is the one way the jobs change: `load_jobs`, `save_job` and `remove_job` all use it.
+- `save_job`: refused with `the job needs a key` for an empty key. Its `args` may hold `was`, the entry the form was filled from (`rules.entry_of`); when the job's entry differs from it, refused with `<name> was changed since this form was opened. Open it again to see the change`. The command line never sends `was`.
+- `rules.Refusal(str)`: a refusal that names several mistakes; its text is them joined with `; `, and `mistakes` keeps each whole (a mistake can itself hold `; `). `rules.mistakes_of(refusal)` gives the list, one a line. `save_job` refuses with one.
+- `rules.entry_of(job)`: the job's entry as a jobs file holds it, without `on`. `forms.entry_of` calls it.
+- The undo refusal of `load_jobs` reads `these jobs were last changed on the page, and this file would undo that: <names>. To keep a copy of the jobs as they are now, run jobs save first; to load this file anyway, add --replace`.
+- Known and left as built: a load replaces the shared table, so a name or an unused thing set on the settings page goes without a word (a used thing must be in the file). Guarding it means the shared things joining `State`.
+
+The store, the scheduler and the command line
+- Database version 3 adds `jobs.changed_on_page`. `store.job_keys(conn)` gives every key the database has held, removed jobs included. `store.tries_of(conn, run_ids)` reads the tries of several runs at once.
+- `ask.NOW_OR_NEVER` holds `run_now`, `shutdown`, `save_job`, `remove_job`, `set_shared` and `load_jobs`: when no scheduler answers in time the request is cancelled and the answer is `Not done: the scheduler did not answer.`
+- `jobs load` asks `rules.request` on the current state before it sends, so a file the rules refuse is refused with their reason and nothing is sent.
+- `today.last_words` picks the run that ended last. The mail sentences shared by `mail set` and the page are in `mail.py`; `doctor.LABELS` holds the checks' level words.
+
+What a request would do (`whatif.py`)
+- A `set_shared` preview compares the table with `store.shared(conn)`: `whatif.NOTHING` for an equal table, else its own sentence and one line per difference (`said.shared_changes`: `<key> will be added.`, `<key> will be added, named <name>.`, `<key> will be renamed <name>.`, `<key> will lose its name.`, `<key> will be removed.`).
+- `save_job` can give its job's runs new slots, so that job's runs are matched in order across slots (`A moves from about 10:00 AM to about 11:00 AM.`). A moved time that the plan after will skip is said.
+
+The routes (`dashboard/app.py`, `dashboard/forms.py`), after Tasks 17 and 18
+- A new job's form document is `GET /api/new-job` (`?name=` gives the key made from it), not `/api/jobs/new/entry`, which is the entry of a job whose key is `new`. The suggested key avoids every key in `store.job_keys`.
+- `POST /api/preview` answers `{"refusal", "mistakes", "lines"}`, and for `save_job` also `"warning"`.
+- `GET /api/settings` gives `"user": ""` when the stored user equals the sender, so a later change of "Send from" also changes who signs in.
+- `forms.PART_OF_RULE`, `forms.edit_link(key, label)`, `forms.EMAIL_EVENTS`, `forms.defaults()`. `forms.folder_warning` uses `os.path.isdir`: a folder that cannot be looked at is warned about, never an error.
+- Ruling (said in the pull request for the owner): the page may run `doctor`'s checks. The anti-goal "the dashboard never starts or stops a process" is about cats-eye's parts and the jobs; the checks are short read-only commands that end within the request.
+
+The page (`static/*.js`, templates)
+- `api.js`: `post(path, body, { within })`; the test send and the checks wait up to 2 minutes. `dialog.restartedBy(error)` is the one test for "the dashboard has restarted", used by the dialog, the form and settings. `<html data-every-ms>` lets a test set how often the home page asks.
+- The form sends the values box as it was loaded unless it was edited, ticks and typed shared things without repeats, and the tries and "counted from" as text fields. A refusal shows `mistakes`, one a line.
+
+Found by the review of pull request C (#8) and left for later (minor):
+- After "Do it" on an unchanged shared table the outcome says `The shared things are saved.`, though the preview said `Nothing would change.` (fixed in pull request D: it says `Nothing was changed.`).
+- With no shared things in the table, the form reads `It uses these shared things, one job at a time:  and a new one called` (fixed in pull request D: `It uses a shared thing, one job at a time, called`).
+- The password is put in the password store before the settings are saved, as `mail set` does.
+- A failed refresh after a successful mail save; `jobs load` asks the rules twice; `send_test` reads the settings twice; the edit page reads every job; the jobs list's "last" looks at ten runs by due time (an every-minute job running for more than ten minutes).
+- A removed job's pane shows its controls switched off (the owner's taste, left as built).
+
+## As built: pull request D
+
+This part was written before pull request D (#9) was merged. Where it differs from Tasks 20 and 21 below, it is what the code does.
+
+The rules (`rules.py`)
+- `rules.NEW_TIME_STEP_MIN` (5); `rules.earliest_new_time(now, tz)`: the first moment at or after `now` whose local clock is a whole step.
+- `rules.retime_refusal(state, job_key, from_at, to_at, now, tz)`: why a set time cannot change from now on, in this order: `_has_no_time`'s words; `it repeats, so it has no set time to change`; `it has no run at that time`; `that time has already passed`; `it already has a run at that time` (one of its times, by clock or by moment, or the start of another of today's runs to come).
+- `rules.time_at(job, moment, tz)`: the job's time whose run is at `moment`: among those, the one whose clock reads the moment first, then a time in the spring-forward gap (a 02:30 job runs at 3:00 that day).
+- `rules.clock_time`, `rules.NOT_A_TIME`: `move`'s reading of HH:MM, shared with the page's retime.
+- A save from the page (`save_job`) keeps the unused changes of the job for the times its new rule still has (`_for_times_kept`), but not a move onto one of the new rule's times today. `load_jobs` drops them all, as in stage 1.
+
+What a drag becomes (`dashboard/forms.py`, `dashboard/app.py`)
+- `forms.Refused`; `forms.move_request(job, from_at, to_at, now, tz)`: a `move` in clock times, refused with `forms.ONLY_TODAY` for a moment not on today and `forms.TWICE_TODAY` for the second copy of a repeated hour; seconds are dropped. `forms.retime_request(state, job_key, from_at, to_at, now, tz, to_time=None)`: a `save_job` with that one time replaced and `was` set; `to_time` (the time typed in the pane) is saved as typed. `forms.today_at(text, now, tz)`.
+- The page kind `retime` takes `from_at`/`to_at` (a drag) or `from`/`to` (the pane's Move dialog); `move` takes either too, never a mix. A moment more than 400 days from now is not a moment. The preview of a move or retime given as moments also answers `day` (the day as it would be, read in the same reading as the preview), `to_label` and `question` (`Move B from 10:00 AM to 11:50 AM?`).
+
+The day document (`dashboard/day.py`)
+- Each piece has `drag` (`from_at` its slot, `at` where it would now start, `min_at`, `step_s`) or `no_drag` (the sentence). Whether a run can move is the rules' answer (`runs_to_come_today`, `move_refusal`); `day.py` only chooses the sentence. A piece with no run whose time passed says `Its time has passed, so it cannot be moved.`
+
+The page (`static/drag.js`, `home.js`, `dialog.js`)
+- `home.js`: `pause()` holds only the timeline and the range buttons; the rest of the page keeps updating. `resume()` draws the latest day; `resumeWithNext()` keeps a done drag's preview until the next day comes; `drawPreview(day, range)` keeps the rows in their places; `drawActual(range)` draws the real day under a refused or failed preview.
+- `drag.js`: one preview ask on its way at a time, the latest moment asked when it returns; the moment follows the pointer that pressed (others are ignored; Escape stops the drag), never moves against it, and is the run's own `at` when the pointer is back within half a step. A drop waits for an ask on its way. `#pop` asks the question; after a refused "From now on", "Just today" is offered again (in the pane's dialog too).
+
+Found by the review of pull request D (#9) and left for later (minor):
+- After "Do it" on shared things already so, `Nothing was changed.` is judged before the send.
+- Each preview answer draws the whole timeline (rows compare once).
+- A save from the page also drops a move onto a new time whose own run was moved away today.
+
 ## Global Constraints
 
 - Nothing from any organization in the repository: test data, screenshots and examples use made-up jobs. Use the names the tests already use (Build, Refresh, Publish, Download, Load, Report, shared thing `bi-token`).

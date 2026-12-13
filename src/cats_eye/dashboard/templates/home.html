@@ -1,5 +1,6 @@
 {% extends "base.html" %}
-{% block scripts %}<script type="module" src="{{ url_for('static', filename='home.js') }}"></script>{% endblock %}
+{% block scripts %}<script type="module" src="{{ url_for('static', filename='home.js') }}"></script>
+<script type="module" src="{{ url_for('static', filename='drag.js') }}"></script>{% endblock %}
 {% block eye %}<span class="ce-eye" id="eye" role="img"></span>{% endblock %}
 {% block top %}
 <span class="ce-eye-words" id="eye-words"></span>
@@ -15,6 +16,7 @@
 </span>
 {% endblock %}
 {% block main %}
+<div class="ce-app">
 <noscript><p class="ce-noscript">This page needs JavaScript to show the day. Turn JavaScript on for it, then reload the page.</p></noscript>
 <ul class="ce-notices" id="notices" data-not-answering="The dashboard is not answering. It may be restarting. This page will catch up by itself." hidden></ul>
 <section class="ce-sec" aria-labelledby="day-title">
@@ -98,4 +100,20 @@
 </div>
 </div>
 </section>
+</div>
+<div class="ce-bubble" id="bubble" role="status" hidden><span id="bubble-text"></span><span id="bubble-refusal" hidden>Not possible: <span id="bubble-reason"></span>.</span></div>
+<div class="ce-pop" id="pop" role="dialog" aria-labelledby="pop-question" hidden>
+<p id="pop-question"></p>
+<ul class="ce-lines" id="pop-lines"></ul>
+<p id="pop-refusal" hidden>Not possible: <span id="pop-reason"></span>.</p>
+<p id="pop-failed" hidden></p>
+<ul class="ce-lines" id="pop-outcome" hidden></ul>
+<div class="ce-pop-buttons">
+<button type="button" class="pri" id="pop-today">Just today</button>
+<button type="button" id="pop-always">From now on</button>
+<button type="button" class="pri" id="pop-do" hidden>Do it</button>
+<button type="button" id="pop-cancel">Cancel</button>
+<button type="button" id="pop-close" hidden>Close</button>
+</div>
+</div>
 {% endblock %}
