@@ -739,6 +739,15 @@ def test_a_retime_the_rules_refuse_is_not_sent(home):
         ({"from_at": "2026-12-08T18:00:00Z"}, 'move needs both "from_at" and "to_at".'),
         ({"from_at": "10:00", "to_at": "2026-12-08T19:00:00Z"}, f"from_at must be {MOMENT}."),
         ({"from_at": "2026-12-08T18:00:00Z", "to_at": 1900}, f"to_at must be {MOMENT}."),
+        # Text a moment is read from, but the PC cannot show it in its own time.
+        (
+            {"from_at": "0001-01-01T00:00:00Z", "to_at": "2026-12-08T19:00:00Z"},
+            f"from_at must be {MOMENT}.",
+        ),
+        (
+            {"from_at": "2026-12-08T18:00:00Z", "to_at": "0001-01-01T00:00:00Z"},
+            f"to_at must be {MOMENT}.",
+        ),
     ],
 )
 def test_a_move_by_moments_is_checked_for_its_shape(home, args, error):
