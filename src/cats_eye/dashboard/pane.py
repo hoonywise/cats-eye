@@ -70,6 +70,7 @@ def _document(
         "moves": _moves(rules.runs_to_come_today(state, key, now, tz), tz),
         "controls": _controls(state, key, now, tz, live, on, recent),
         "rules": _rules(job, names, store.shared(conn), length_words, editable=not removed),
+        "edit": None if removed else forms.form_link(key),
         "usual": usual_words,
         "runs": _runs(conn, recent, tz),
     }

@@ -82,9 +82,14 @@ def folder_warning(entry: Mapping[str, Any]) -> str | None:
     return None
 
 
+def form_link(key: str) -> str:
+    """Where the job's whole form is."""
+    return f"/jobs/{key}/edit"
+
+
 def edit_link(key: str, label: str) -> str:
     """Where the form holds the setting of the pane's line labelled `label`."""
-    return f"/jobs/{key}/edit#{PART_OF_RULE[label]}"
+    return f"{form_link(key)}#{PART_OF_RULE[label]}"
 
 
 def defaults() -> dict[str, Any]:

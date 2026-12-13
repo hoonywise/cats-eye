@@ -171,6 +171,31 @@ def test_changing_a_jobs_time(served, page):
     expect(rule_line(page, "When").locator(".ce-rule-text")).to_have_text("at 11:00 AM")
 
 
+def test_edit_job_opens_the_whole_form(served, page):
+    url, _, _ = served
+    page.goto(f"{url}/#job=report")
+    expect(page.locator("#pane-name")).to_have_text("Report")
+    page.locator("#pane-cols").get_by_role("link", name="Edit job").click()
+    expect(page).to_have_url(re.compile(r"/jobs/report/edit$"))
+    expect(page.locator("#f-name")).to_have_value("Report")
+    expect(page.locator("#f-command")).to_have_value("true")
+
+
+def test_a_removed_job_has_no_edit_job(served, page):
+    url, _, _ = served
+    page.goto(f"{url}/jobs/report/edit")
+    expect(page.locator("#f-name")).to_have_value("Report")
+    page.get_by_role("button", name="Remove this job").click()
+    saved_from_the_dialog(
+        page, "Report will be removed. Its past runs are kept.", "Report is removed."
+    )
+    page.goto(f"{url}/#job=report")
+    expect(page.locator("#pane-name")).to_have_text("Report")
+    expect(rule_line(page, "When")).to_be_visible()  # the pane is drawn
+    expect(rule_line(page, "When").get_by_role("link", name="Change")).to_have_count(0)
+    expect(page.locator("#pane-edit")).to_be_hidden()
+
+
 def test_a_form_opened_before_the_job_changed_cannot_save_over_the_change(served, page):
     """The form sends the entry it was filled from: Report changed meanwhile (another tab), so
     its Save is refused as any refusal is, and nothing is saved."""

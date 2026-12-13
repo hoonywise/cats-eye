@@ -113,6 +113,7 @@ function drawPane(doc) {
   part("moves", [doc.moves, doc.controls.move.off], () => drawMoves(doc.moves));
   part("today", doc.today, drawToday);
   part("rules", doc.rules, drawRules);
+  part("edit", doc.edit, drawEdit);
   part("runs", [doc.usual, doc.runs], () => drawRuns(doc.usual, doc.runs));
 }
 
@@ -172,6 +173,17 @@ function startTime() {
 function drawToday(lines) {
   byId("pane-today").replaceChildren(...lines.map((line) => make("li", "", line)));
   byId("pane-today-box").hidden = lines.length === 0;
+}
+
+// "Edit job" opens the job's whole form; a job that cannot be changed (removed) has none.
+function drawEdit(edit) {
+  const button = byId("pane-edit");
+  if (edit === null) {
+    button.removeAttribute("href");
+  } else {
+    button.href = edit;
+  }
+  button.hidden = edit === null;
 }
 
 // Each rule in a line; "Change" (the page's word) opens the form at the rule's part, when the
