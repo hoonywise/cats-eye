@@ -581,12 +581,13 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         asked = _page_request(request.get_json(silent=True), tz)
         if isinstance(asked, str):
             return {"error": asked}, 400
+        now = clock.now()
         conn = db.connect(home)
         try:
-            before = store.load_state(conn, clock.now())
+            before = store.load_state(conn, now)
             if _made_here(asked):
                 try:
-                    asked = _turned(asked, before, clock.now(), tz)
+                    asked = _turned(asked, before, now, tz)
                 except forms.Refused as refused:  # nothing is sent
                     return {
                         "outcome": "refused",
