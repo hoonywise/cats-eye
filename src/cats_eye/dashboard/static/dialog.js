@@ -81,6 +81,14 @@ export async function failureWords(error) {
   return byId("ask-restarted").textContent;
 }
 
+// The same for the request that makes the change itself, as lines: with no answer to it, not even
+// a refusal, the change may still be made, and the dialog's sentence for that comes first.
+export async function sentFailureWords(error) {
+  const words = await failureWords(error);
+  if (error.answered || error.status !== 0) return [words];
+  return [byId("ask-unsure").textContent, words];
+}
+
 // Says why a request failed: the dashboard has restarted, the change may have been made, or the
 // failure's own sentence. Nothing, when the dialog was closed meanwhile. `sent`: the failed ask
 // was the request itself; with no answer to it, not even a refusal, the change may be made.

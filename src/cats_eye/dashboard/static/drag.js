@@ -11,7 +11,7 @@
 // While a run is dragged and while its question is open, the home page asks for no document
 // (`pause`); putting everything back draws the latest one again (`resume`).
 import { post } from "./api.js";
-import { failureWords, SENT } from "./dialog.js";
+import { failureWords, sentFailureWords, SENT } from "./dialog.js";
 import { make } from "./dom.js";
 import { drawActual, drawPreview, pause, resume } from "./home.js";
 import { lengthOf, pieceOf, rangeOn } from "./timeline.js";
@@ -321,7 +321,7 @@ async function send(body) {
     }
     said = answer.lines;
   } catch (error) {
-    said = [await failureWords(error)];
+    said = await sentFailureWords(error);
   }
   listed("pop-outcome", said);
   showOnly("pop-outcome", "pop-close");

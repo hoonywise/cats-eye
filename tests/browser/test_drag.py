@@ -15,7 +15,7 @@ import pytest
 from cats_eye import db, store
 from cats_eye.clock import FakeClock
 from cats_eye.model import Job
-from tests.browser.test_act import paced, requests_made
+from tests.browser.test_act import UNSURE, paced, requests_made
 from tests.builders import World, after, at, every, job, local
 from tests.cli_helpers import saved
 from tests.dash_helpers import served_from
@@ -283,6 +283,29 @@ def test_a_send_refused_meanwhile_is_said_and_closed(served_for_drag, page):
     pop.get_by_role("button", name="Close").click()
     expect(pop).to_be_hidden()
     assert changes(home) == []
+
+
+def test_a_drag_sent_with_no_answer_says_the_change_may_still_be_made(
+    served_for_drag, page, let_go
+):
+    url, _, _ = served_for_drag
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    page.evaluate("document.documentElement.dataset.answerWithinMs = '600'")
+    held: list[Route] = []
+    page.route("**/api/requests", lambda route: held.append(route))  # never answered
+    drag(page, B_BAR, 97)
+    page.wait_for_selector(".ce-app.previewing")
+    drop(page)
+    page.locator("#pop").get_by_role("button", name="Just today").click()
+    expect(page.locator("#pop-outcome li")).to_have_text(
+        [UNSURE, "The dashboard is not answering."], timeout=6000
+    )
+    assert held
+    assert [b.inner_text() for b in page.locator("#pop").get_by_role("button").all()] == ["Close"]
+    expect(page.locator(".ce-app")).not_to_have_class(re.compile(r"\bpreviewing\b"))
+    page.locator("#pop").get_by_role("button", name="Close").click()
+    expect(page.locator("#pop")).to_be_hidden()
 
 
 def test_escape_is_cancel_and_the_focus_starts_on_just_today(served_for_drag, page):
