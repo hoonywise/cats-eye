@@ -585,6 +585,8 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         conn = db.connect(home)
         try:
             before = store.load_state(conn, now)
+            # Shared things that are already so are sent all the same, and said to change nothing.
+            already_so = asked.kind == "set_shared" and asked.args["things"] == store.shared(conn)
             if _made_here(asked):
                 try:
                     asked = _turned(asked, before, now, tz)
@@ -597,7 +599,11 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             if outcome == "done":
                 after = store.load_state(conn, clock.now())
                 name = _name(conn, asked.job_key or "")
-                lines = said.done(asked, name, before, after, tz)
+                lines = (
+                    [said.NOTHING_CHANGED]
+                    if already_so
+                    else said.done(asked, name, before, after, tz)
+                )
             else:
                 lines = [said.not_done(asked, outcome, reason)[0]]
         finally:

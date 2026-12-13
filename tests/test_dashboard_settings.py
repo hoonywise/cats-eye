@@ -313,6 +313,20 @@ def test_a_shared_thing_is_renamed_through_the_rules(home, request):
     assert store.shared(conn) == {"bi-token": "BI token", "spare": "Spare seat"}
 
 
+def test_saving_shared_things_that_are_already_so_says_nothing_was_changed(home, request):
+    conn = morning_in_the_database(home)
+    request.addfinalizer(conn.close)
+    store.replace_shared(conn, {"bi-token": "BI token", "spare": None})
+    client = client_for(home)
+    body = set_shared({"spare": None, "bi-token": "BI token"})
+    assert post(client, "/api/preview", body).get_json()["lines"] == ["Nothing would change."]
+    assert post(client, "/api/requests", body).get_json() == {
+        "outcome": "done",
+        "lines": ["Nothing was changed."],
+    }
+    assert store.shared(conn) == {"bi-token": "BI token", "spare": None}
+
+
 def test_the_shared_things_are_sent_as_an_object(home):
     morning_in_the_database(home).close()
     answer = post(client_for(home), "/api/preview", set_shared(["bi-token"]))
