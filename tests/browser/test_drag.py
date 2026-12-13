@@ -165,6 +165,47 @@ def test_a_drag_snaps_previews_and_asks(served_for_drag, page):
         assert [c.kind for c in store.load_state(conn, local(8, 10)).changes] == ["move"]
 
 
+def test_a_done_drag_keeps_the_run_where_it_was_dropped(served_for_drag, page, let_go):
+    """The day asked for once the move is done is held back: meanwhile B stays where it was
+    dropped, no longer as a preview, and the day that comes is drawn with B there too."""
+    url, _, home = served_for_drag
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    before = page.locator(B_BAR).bounding_box()["x"]
+    drag(page, B_BAR, 97)
+    page.wait_for_selector(".ce-app.previewing")
+    drop(page)
+    dropped = page.locator(B_BAR).bounding_box()["x"]
+    assert dropped > before + 50
+    held: list[Route] = []
+    holding = [True]
+
+    def hold(route: "Route") -> None:
+        if holding[0]:
+            held.append(route)
+        else:
+            route.continue_()
+
+    page.route("**/api/day", hold)
+    page.locator("#pop").get_by_role("button", name="Just today").click()
+    page.wait_for_selector(".ce-app:not(.previewing)")
+    expect(page.locator("#pop")).to_be_hidden()
+    for _ in range(200):
+        if held:
+            break
+        page.wait_for_timeout(25)
+    assert held  # the day was asked for at once
+    page.wait_for_timeout(200)
+    assert abs(page.locator(B_BAR).bounding_box()["x"] - dropped) < 1
+    expect(page.locator("#ranges button").first).to_be_disabled()  # still held
+    holding[0] = False
+    for route in held:
+        route.continue_()
+    expect(page.locator("#ranges button").first).to_be_enabled()  # the day came and was drawn
+    assert abs(page.locator(B_BAR).bounding_box()["x"] - dropped) < 1
+    assert changes(home) == ["move"]
+
+
 def test_cancel_puts_it_back(served_for_drag, page):
     url, _, home = served_for_drag
     page.goto(url)

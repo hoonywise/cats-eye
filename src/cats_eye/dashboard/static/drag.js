@@ -15,7 +15,7 @@
 import { post } from "./api.js";
 import { failureWords, sentFailureWords, SENT } from "./dialog.js";
 import { make } from "./dom.js";
-import { drawActual, drawPreview, pause, resume } from "./home.js";
+import { drawActual, drawPreview, pause, resume, resumeWithNext } from "./home.js";
 import { lengthOf, pieceOf, rangeOn } from "./timeline.js";
 
 const STARTS_AFTER_PX = 4; // a press becomes a drag once the pointer has moved this far across
@@ -307,8 +307,9 @@ function closeQuestion() {
   pop.hidden = true;
 }
 
-// Sends `body`. Done, the question closes and the day is drawn as it now is; otherwise the
-// question says why with only Close, and the timeline is put back.
+// Sends `body`. Done, the question closes, and the preview, which shows the change, stays until the
+// day is drawn as it now is; otherwise the question says why with only Close, and the timeline is
+// put back.
 async function send(body) {
   const question = asked;
   if (question === null || question.busy) return;
@@ -319,7 +320,8 @@ async function send(body) {
     const answer = await post("/api/requests", body);
     if (answer.outcome === "done") {
       closeQuestion();
-      endPreview();
+      app.classList.remove("previewing");
+      resumeWithNext();
       document.dispatchEvent(new CustomEvent(SENT));
       return;
     }
