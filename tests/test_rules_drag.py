@@ -68,6 +68,17 @@ def test_a_time_it_already_has_is_refused(to):
     assert rules.retime_refusal(w.state, "a", local(9), to, local(8), w.tz) == ALREADY
 
 
+def test_a_time_another_of_todays_runs_is_moved_to_is_refused():
+    """Today's 15:00 run was moved to 9:30: 09:00 cannot become 09:30 from now on, as it could
+    not be moved there for today, or two runs would start at one moment."""
+    w = a_world()
+    w.to(local(8))
+    assert w.request("move", "a", **{"from": "15:00", "to": "09:30"}) is None
+    assert rules.retime_refusal(w.state, "a", local(9), local(9, 30), local(8), w.tz) == ALREADY
+    # The run being given a new time does not count against itself.
+    assert rules.retime_refusal(w.state, "a", local(15), local(9, 30), local(8), w.tz) is None
+
+
 def test_a_time_that_can_change():
     w = a_world()
     assert rules.retime_refusal(w.state, "a", local(9), local(10, 15), local(8), w.tz) is None

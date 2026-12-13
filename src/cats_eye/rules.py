@@ -792,7 +792,9 @@ def retime_refusal(
     own local day (`time_at`), so a time in the spring-forward gap is found at the minute it runs.
     The job's days do not count: the rule changes whatever day it is. The reasons are looked at in
     this order: a job with no time of its own (as `move` says it), one that repeats, a `from_at`
-    that is not one of its times, a `to_at` already past, and a `to_at` it has already."""
+    that is not one of its times, a `to_at` already past, and a `to_at` it has already: one of its
+    times, or the moment another of today's runs still to come starts (a run moved there today),
+    as `move` refuses it."""
     refusal = _has_no_time(state, Request("save_job", job_key))
     if refusal is not None:
         return refusal
@@ -807,6 +809,10 @@ def retime_refusal(
     # Taken when one of its times runs at that moment, and when its clock time is one of them:
     # the rule holds clock times, and in the hour that comes twice a clock time has two moments.
     if time_at(job, to_at, tz) is not None or _local_clock(to_at, tz) in rule.times:
+        return _TIME_TAKEN
+    # Two runs at one moment would make the catch-up rule call one of them missed.
+    to_come = runs_to_come_today(state, job_key, now, tz)
+    if any(due == to_at for slot, due in to_come.items() if slot != from_at):
         return _TIME_TAKEN
     return None
 
@@ -1067,24 +1073,30 @@ def _save_job(
         return state, Refusal(error.problems)
     jobs = dict(state.jobs)
     jobs[key] = replace(loaded.jobs[key], changed_on_page=True)
-    kept = {c.id for c in _for_times_kept(state.changes, jobs[key], tz)}
+    kept = {c.id for c in _for_times_kept(state, jobs[key], now, tz)}
     taken = _take_jobs(state, jobs, {key} if "on" in entry else set(), now)
     kept |= {c.id for c in taken.changes}
     changes = tuple(c for c in state.changes if c.id in kept)  # in the order they were made
     return replace(taken, changes=changes, removed_on_page=taken.removed_on_page - {key}), None
 
 
-def _for_times_kept(changes: Iterable[Change], job: Job, tz: tzinfo) -> list[Change]:
+def _for_times_kept(state: State, job: Job, now: datetime, tz: tzinfo) -> list[Change]:
     """The job's unused changes for a slot whose time it still has (`time_at`): a page save keeps
     them, though a new start rule drops its changes (`_take_jobs`), so changing one of its times
-    does not undo today's move or skip of another."""
+    does not undo today's move or skip of another. A move to the moment one of the job's times
+    today starts a run under it (a slot still to come with no run) is not kept: two runs at one
+    moment would make the catch-up rule call one of them missed."""
+    end = _end_of_day(now, tz)
+    taken = _taken_slots(state.runs, job.key)
+    starts = {slot for slot in times.slots(job, now, end, tz) if slot not in taken}
     return [
         c
-        for c in changes
+        for c in state.changes
         if c.job_key == job.key
         and not c.used
         and c.slot is not None
         and time_at(job, c.slot, tz) is not None
+        and (c.kind != "move" or c.new_due_at not in starts - {c.slot})
     ]
 
 

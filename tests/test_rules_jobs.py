@@ -72,6 +72,23 @@ def test_a_page_save_keeps_todays_changes_for_the_times_the_job_still_has(kind):
         assert runs[1:] == [(local(15), local(15), "skipped")]
 
 
+def test_a_page_save_drops_a_move_onto_one_of_its_new_times():
+    """Today's 15:00 run was moved to 9:30; then the form saves A with 09:30 in place of 09:00.
+    The move is dropped, as it was before such changes were kept: else the 09:30 run and the
+    moved 15:00 run would both start at 9:30, and one of them would be called missed."""
+    w = World(job("a", start=at("09:00", "15:00")), start=local(7))
+    w.to(local(8))
+    assert w.request("move", "a", **{"from": "15:00", "to": "09:30"}) is None
+    w.to(local(8, 10))
+    later = {"name": "A", "command": "true", "folder": ".", "start": {"at": ["09:30", "15:00"]}}
+    assert w.request("save_job", "a", job=later, new=False) is None
+    assert w.state.changes == ()
+    to_come = rules.runs_to_come_today(w.state, "a", local(8, 10), w.tz)
+    assert to_come == {local(9, 30): local(9, 30), local(15): local(15)}
+    w.to(local(9, 30))
+    assert [(r.due_at, r.state.value) for r in w.runs("a")] == [(local(9, 30), "running")]
+
+
 def test_a_job_that_is_off_stays_off_when_its_entry_does_not_say():
     w = World(job("a", start=at("08:00"), on=False), start=local(7))
     entry = {"name": "A", "command": "true", "folder": ".", "start": {"at": ["08:00"]}}
