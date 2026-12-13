@@ -136,6 +136,16 @@ def retime_request(
     return Request("save_job", job_key, {"job": entry, "new": False})
 
 
+def today_at(text: str, now: datetime, tz: tzinfo) -> datetime:
+    """The moment of the clock time `text` (HH:MM) on now's local day, as `move` reads its times:
+    the pane's Move dialog asks for "from now on" with clock times. Refused, in `move`'s words,
+    for a text that is not HH:MM."""
+    found = rules.clock_time(text)
+    if found is None:
+        raise Refused(rules.NOT_A_TIME.format(text=text))
+    return times.local_to_utc(times.local_day(now, tz), found, tz)
+
+
 def _clock(moment: datetime, tz: tzinfo) -> str:
     """The moment's local clock time as HH:MM, as a jobs file and `move` write it."""
     return moment.astimezone(tz).strftime("%H:%M")

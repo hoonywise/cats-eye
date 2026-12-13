@@ -9,11 +9,15 @@
 // brought it, and once a second moves the now line and every mark that says "now" to it. When
 // the answers come from a later start of the dashboard (a new `boot`), which may be a new
 // version, the page reloads itself.
+//
+// While a run is dragged to a new time and while its question is open (drag.js), the page is
+// paused: it asks for no document, and the timeline shows the day as the dashboard says the drag
+// would leave it (`drawPreview`) until `resume` draws the latest document again.
 import { get } from "./api.js";
 import { reloadWhenFree, SENT } from "./dialog.js";
 import { askPane, choose, chosenJob, sync } from "./pane.js";
 import { make, part as drawPart } from "./dom.js";
-import { draw, tick, update as redraw } from "./timeline.js";
+import { draw, moveNowLine, tick, update as redraw } from "./timeline.js";
 
 const EVERY_MS = 3000;
 const TICK_MS = 1000;
@@ -30,6 +34,7 @@ const pageBoot = bootMeta === null ? "" : bootMeta.content;
 let clock = null; // { now: the document's now, at: it in ms, since: performance.now() it came }
 let rangeChoice = savedRange();
 let dayFieldFilled = false;
+let paused = false; // a drag or its question is under way: see `pause`
 
 function byId(id) {
   return document.getElementById(id);
@@ -62,7 +67,7 @@ function chooseRange(id) {
   }
   if (shown !== null) {
     drawRanges(shown);
-    drawTimeline(shown);
+    if (!paused) drawTimeline(shown); // the preview stays; `resume` draws the choice
   }
 }
 
@@ -240,12 +245,15 @@ async function update() {
   try {
     doc = await get(source);
   } catch (error) {
-    shownText = "";
-    drawUnanswered(error);
+    if (!paused) {
+      shownText = "";
+      drawUnanswered(error);
+    }
     await paneAsked;
     return;
   }
-  drawDay(doc, performance.now());
+  // An answer that comes while the page is paused is not drawn: `resume` asks again.
+  if (!paused) drawDay(doc, performance.now());
   await paneAsked;
 }
 
@@ -284,6 +292,7 @@ let again = false;
 async function keepUpdating() {
   window.clearTimeout(timer);
   timer = null;
+  if (paused) return; // `resume` asks
   if (asking) {
     again = true;
     return;
@@ -296,7 +305,7 @@ async function keepUpdating() {
     asking = false;
     const wait = again ? 0 : Math.max(0, everyMs() - (performance.now() - began));
     again = false;
-    timer = window.setTimeout(keepUpdating, wait);
+    if (!paused) timer = window.setTimeout(keepUpdating, wait);
   }
 }
 
@@ -305,10 +314,37 @@ export function refresh() {
   keepUpdating();
 }
 
+// No document is asked for or drawn until `resume`: a new width does not draw the day over the
+// preview, and the once-a-second tick only moves the now line.
+export function pause() {
+  paused = true;
+  window.clearTimeout(timer);
+  timer = null;
+}
+
+// The preview ends: the latest document is drawn again, all of it (the rows the timeline keeps
+// are the preview's), and the documents are asked for at once.
+export function resume() {
+  paused = false;
+  if (shown !== null) drawTimeline(shown);
+  keepUpdating();
+}
+
+// Draws `day`, a day as a change would leave it, in place of the day, in `range`: the hours that
+// were shown when the drag began, so the run dragged stays under the pointer.
+export function drawPreview(day, range) {
+  draw(byId("timeline"), { ...day, ranges: [range] }, range.id, pageNow());
+  markChosen();
+}
+
 // Once a second. A row whose mark that says "now" came into the hours shown, or left them, is
 // made again, so the chosen row is marked again.
 function moveNow() {
   if (shown === null) return;
+  if (paused) {
+    moveNowLine(byId("timeline"), pageNow());
+    return;
+  }
   tick(byId("timeline"), pageNow());
   markChosen();
 }
@@ -320,7 +356,7 @@ byId("ranges").addEventListener("click", (event) => {
 // A new width lays the labels out again, from the document already here.
 let resizing = false;
 window.addEventListener("resize", () => {
-  if (resizing || shown === null) return;
+  if (resizing || shown === null || paused) return;
   resizing = true;
   window.requestAnimationFrame(() => {
     resizing = false;

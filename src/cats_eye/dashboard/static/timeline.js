@@ -5,6 +5,9 @@
 // `draw` draws all of it. `update` draws again only the rows whose part of a new document
 // differs from what was drawn, and `tick` moves the now line and every mark that says "now" to
 // the page's own now, so a row is not made again while it only moves.
+//
+// The marks of a piece that can be dragged to a new time (its `drag`) say so by their look; any
+// drawn mark gives its piece back (`pieceOf`), so a press on it can be dragged or told why not.
 
 import { make } from "./dom.js";
 
@@ -49,9 +52,27 @@ export function position(range, ms) {
   return Math.min(100, Math.max(0, ((ms - start) / span) * 100));
 }
 
+// How long `pixels` of a track `width` pixels wide last in the range, in ms: `position` the other
+// way round, for a distance.
+export function lengthOf(range, pixels, width) {
+  return width > 0 ? (pixels / width) * (Date.parse(range.end) - Date.parse(range.start)) : 0;
+}
+
 // What was drawn on each root: the range and day it was drawn for (`frame`), the hours, the rows
 // by job and in order, and the foot.
 const drawnOn = new WeakMap();
+// Each drawn mark, with the piece of the document it belongs to.
+const pieceOfMark = new WeakMap();
+
+// The piece a drawn mark belongs to, or null for any other element.
+export function pieceOf(element) {
+  return pieceOfMark.get(element) ?? null;
+}
+
+// The range of the hours drawn on `root`, or null before anything is drawn.
+export function rangeOn(root) {
+  return drawnOn.get(root)?.range ?? null;
+}
 
 function rangeIn(doc, rangeId) {
   return doc.ranges.find((found) => found.id === rangeId) ?? doc.ranges[0];
@@ -120,6 +141,17 @@ export function update(root, doc, rangeId, nowMs) {
 export function tick(root, nowMs) {
   const shown = drawnOn.get(root);
   if (shown !== undefined) follow(root, shown, nowMs, shown.rows);
+}
+
+// Move only the now line and the now label to `nowMs`: the rows stay as they are.
+export function moveNowLine(root, nowMs) {
+  const shown = drawnOn.get(root);
+  if (shown !== undefined && shown.isToday) placeNow(shown, position(shown.range, nowMs));
+}
+
+function placeNow(shown, now) {
+  for (const row of shown.rows) row.nowLine.style.left = percent(now);
+  if (shown.foot.said !== null) placeFootLabel(shown.foot.said, now);
 }
 
 function follow(root, shown, nowMs, rows) {
@@ -249,6 +281,8 @@ function drawnMarks(piece, range, nowMs) {
   return shownMarks(piece, range, nowMs).map(({ mark, next }) => {
     const shape = shapeOf(mark, next);
     shape.title = piece.tip;
+    pieceOfMark.set(shape, piece);
+    if (piece.drag !== undefined) shape.classList.add("ce-drag");
     placeMark(shape, mark, range, nowMs);
     return { mark, shape };
   });

@@ -1,0 +1,464 @@
+"""Dragging a run to a new time on the timeline, in a real browser: the piece follows the pointer
+in 5-minute steps, the day is drawn as the dashboard says it would be, and letting go asks "just
+today, or from now on". The job pane's Move dialog offers the same choice."""
+
+import re
+from collections.abc import Iterator
+from contextlib import closing
+from datetime import time
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
+
+import pytest
+
+from cats_eye import db, store
+from cats_eye.clock import FakeClock
+from cats_eye.model import Job
+from tests.browser.test_act import paced, requests_made
+from tests.builders import World, after, at, every, job, local
+from tests.cli_helpers import saved
+from tests.dash_helpers import served_from
+
+expect: Any = pytest.importorskip("playwright.sync_api").expect
+
+if TYPE_CHECKING:
+    from playwright.sync_api import Page, Request, Route
+
+B_BAR = ".ce-row[data-job=b] .ce-bar.ce-plan"
+C_BAR = ".ce-row[data-job=c] .ce-bar.ce-plan"
+# The page has taken the drop: it asks its question, or it has put everything back.
+SETTLED = """() => !document.getElementById("pop").hidden
+    || !document.querySelector(".ce-app").classList.contains("previewing")"""
+
+
+@pytest.fixture
+def let_go(page):
+    """For a test that holds answers on their way: a route still at it when the test ends is let
+    go before the page closes. Asked for after `page`, so it ends first."""
+    yield
+    page.unroute_all(behavior="ignoreErrors")
+
+
+def served_world(home: Path, world: World, usual: dict[str, int | None]):
+    world.to(local(8, 10))
+    saved(home, world, usual).close()
+    return served_from(home, local(8, 10))
+
+
+@pytest.fixture
+def served_for_drag(home: Path) -> Iterator[tuple[str, FakeClock, Path]]:
+    """The world of the day document's first drag test, at 8:10: a (at 8:00) is running, b is at
+    10:00, c starts after b, d repeats every 6 hours."""
+    world = World(
+        job("a", start=at("08:00")),
+        job("b", start=at("10:00")),
+        job("c", start=after("b")),
+        job("d", start=every("6h")),
+        start=local(7),
+    )
+    with served_world(home, world, {"a": 3600, "b": 600, "c": 60, "d": 60}) as served:
+        yield served
+
+
+@pytest.fixture
+def served_two_times(home: Path) -> Iterator[tuple[str, FakeClock, Path]]:
+    """At 8:10, b runs at 10:00 and at 11:00."""
+    world = World(job("b", start=at("10:00", "11:00")), start=local(7))
+    with served_world(home, world, {"b": 600}) as served:
+        yield served
+
+
+def drag(page: "Page", selector: str, dx: float) -> None:
+    """Presses the middle of the element, moves the mouse `dx` pixels across in ten steps, and
+    stops there without letting go. It returns once the page's last ask on the way has its answer,
+    so what the test measures is not drawn again under it."""
+    box = page.locator(selector).bounding_box()
+    assert box is not None
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    asks: list[Request] = []
+
+    def asked(sent: "Request") -> None:
+        if urlparse(sent.url).path == "/api/preview":
+            asks.append(sent)
+
+    page.on("request", asked)
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x + dx, y, steps=10)
+    page.remove_listener("request", asked)
+    if asks:
+        answer = asks[-1].response()
+        if answer is not None:
+            answer.finished()
+        page.evaluate("() => new Promise((done) => requestAnimationFrame(() => done()))")
+
+
+def drop(page: "Page") -> None:
+    """Lets go, and waits until the page has taken it."""
+    page.mouse.up()
+    page.wait_for_function(SETTLED)
+
+
+def changes(home: Path) -> list[str]:
+    with closing(db.connect(home)) as conn:
+        return [c.kind for c in store.load_state(conn, local(8, 10)).changes]
+
+
+def stored(home: Path, key: str) -> Job:
+    with closing(db.connect(home)) as conn:
+        return store.load_state(conn, local(8, 10)).jobs[key]
+
+
+def clock_time(label: str) -> time:
+    """The clock time a label such as "11:10 AM" names."""
+    found = re.fullmatch(r"(\d+):(\d\d) (AM|PM)", label)
+    assert found is not None, label
+    hour = int(found[1]) % 12 + (12 if found[3] == "PM" else 0)
+    return time(hour, int(found[2]))
+
+
+def dropped_at(question: str) -> time:
+    """The time a question such as "Move B from 10:00 AM to 11:10 AM?" moves the run to."""
+    found = re.search(r" to (\d+:\d\d [AP]M)\?$", question)
+    assert found is not None, question
+    return clock_time(found[1])
+
+
+def hour_width(page: "Page") -> float:
+    """How many pixels an hour takes on the timeline, every hour of the range being labelled."""
+    return page.evaluate(
+        """() => document.querySelector(".ce-row[data-job] .ce-track").clientWidth
+            / (document.querySelectorAll(".ce-hours span").length - 1)"""
+    )
+
+
+def is_day(request: "Request") -> bool:
+    return urlparse(request.url).path == "/api/day"
+
+
+# ---------------------------------------------------------------- dragging on the timeline
+
+
+def test_a_drag_snaps_previews_and_asks(served_for_drag, page):
+    url, _, home = served_for_drag
+    page.goto(url)
+    bar = ".ce-row[data-job=b] .ce-bar.ce-plan"
+    page.wait_for_selector(bar)
+    before = page.locator(".ce-row[data-job=c] .ce-bar.ce-plan").bounding_box()["x"]
+    drag(page, bar, 97)  # an odd distance, so the time must snap
+    page.wait_for_selector(".ce-app.previewing")
+    said = page.locator("#bubble").inner_text()
+    assert re.match(r"1[01]:[0-5][05] AM", said)  # a 5-minute time
+    assert page.locator(".ce-row[data-job=c] .ce-bar.ce-plan").bounding_box()["x"] > before
+    drop(page)
+    question = page.locator("#pop")
+    assert question.inner_text().startswith("Move B from 10:00 AM to ")
+    assert [b.inner_text() for b in question.get_by_role("button").all()] == [
+        "Just today",
+        "From now on",
+        "Cancel",
+    ]
+    question.get_by_role("button", name="Just today").click()
+    page.wait_for_selector(".ce-app:not(.previewing)")
+    with closing(db.connect(home)) as conn:
+        assert [c.kind for c in store.load_state(conn, local(8, 10)).changes] == ["move"]
+
+
+def test_cancel_puts_it_back(served_for_drag, page):
+    url, _, home = served_for_drag
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    before = page.locator(B_BAR).bounding_box()["x"]
+    drag(page, B_BAR, 97)
+    page.wait_for_selector(".ce-app.previewing")
+    assert page.locator(B_BAR).bounding_box()["x"] > before + 50
+    drop(page)
+    page.locator("#pop").get_by_role("button", name="Cancel").click()
+    page.wait_for_selector(".ce-app:not(.previewing)")
+    expect(page.locator("#pop")).to_be_hidden()
+    expect(page.locator("#bubble")).to_be_hidden()
+    assert abs(page.locator(B_BAR).bounding_box()["x"] - before) < 1
+    assert changes(home) == [] and requests_made(home) == 0
+
+
+def test_from_now_on_changes_the_rule(served_for_drag, page):
+    url, _, home = served_for_drag
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    drag(page, B_BAR, 97)
+    page.wait_for_selector(".ce-app.previewing")
+    drop(page)
+    pop = page.locator("#pop")
+    new_time = dropped_at(page.locator("#pop-question").inner_text())
+    pop.get_by_role("button", name="From now on").click()
+    expect(pop.get_by_role("button", name="Do it")).to_be_visible()
+    expect(pop.locator("#pop-lines li").first).to_have_text("B will be saved.")
+    assert [b.inner_text() for b in pop.get_by_role("button").all()] == ["Do it", "Cancel"]
+    expect(page.locator(".ce-app")).to_have_class(re.compile(r"\bpreviewing\b"))
+    pop.get_by_role("button", name="Do it").click()
+    page.wait_for_selector(".ce-app:not(.previewing)")
+    expect(pop).to_be_hidden()
+    assert new_time != time(10) and stored(home, "b").start == at(f"{new_time:%H:%M}")
+    assert changes(home) == []  # not a move: the rule changed
+
+
+def test_a_run_that_cannot_move_says_why(served_for_drag, page):
+    url, _, home = served_for_drag
+    page.goto(url)
+    bubble = page.locator("#bubble")
+    running = "Already running. You can stop it, but not move it."
+    for bar, why in (
+        (".ce-row[data-job=a] .ce-bar.ce-run", running),
+        (C_BAR, "It starts after B, so it follows that job. Drag B instead."),
+    ):
+        box = page.locator(bar).bounding_box()
+        assert box is not None
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.mouse.down()
+        expect(bubble).to_have_text(why, use_inner_text=True)
+        bubble_box = bubble.bounding_box()
+        assert bubble_box is not None and bubble_box["y"] + bubble_box["height"] <= box["y"]
+        page.mouse.move(box["x"] + 200, box["y"], steps=5)  # nothing to drag
+        page.mouse.up()
+        expect(page.locator(".ce-app")).not_to_have_class(re.compile(r"\bpreviewing\b"))
+    expect(bubble).to_be_hidden(timeout=5000)  # after about 3 seconds
+    assert requests_made(home) == 0
+
+
+def test_a_run_cannot_be_dragged_into_the_past(served_for_drag, page):
+    url, _, _ = served_for_drag
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    drag(page, B_BAR, -700)
+    # The earliest the document allows: now, at 8:10. Earlier steps may be drawn on the way.
+    expect(page.locator("#bubble")).to_have_text(re.compile(r"^8:10 AM · "), use_inner_text=True)
+    expect(page.locator(".ce-app")).to_have_class(re.compile(r"\bpreviewing\b"))
+    expect(page.locator("#bubble-refusal")).to_be_hidden()
+    page.wait_for_timeout(300)  # no later answer says otherwise
+    assert page.locator("#bubble").inner_text().startswith("8:10 AM · ")
+    drop(page)
+    expect(page.locator("#pop-question")).to_have_text("Move B from 10:00 AM to 8:10 AM?")
+
+
+def test_a_time_the_rules_refuse_is_said_while_dragging(served_two_times, page):
+    """The 10:00 run dragged onto 11:00, a time b already has: the bubble gives the rules'
+    reason, and letting go there puts everything back."""
+    url, _, home = served_two_times
+    page.goto(url)
+    first = f"{B_BAR} >> nth=0"
+    page.wait_for_selector(first)
+    before = page.locator(first).bounding_box()["x"]
+    drag(page, first, hour_width(page))
+    expect(page.locator("#bubble")).to_have_text(
+        "Not possible: it already has a run at that time.", use_inner_text=True
+    )
+    drop(page)
+    expect(page.locator("#pop")).to_be_hidden()
+    expect(page.locator("#bubble")).to_be_hidden()
+    expect(page.locator(".ce-app")).not_to_have_class(re.compile(r"\bpreviewing\b"))
+    assert abs(page.locator(first).bounding_box()["x"] - before) < 1
+    assert requests_made(home) == 0
+
+
+def test_a_send_refused_meanwhile_is_said_and_closed(served_for_drag, page):
+    """The question was asked at 8:10; by the time "Just today" is pressed, the time chosen has
+    passed. The rules' reason is said with only Close, and the timeline is put back."""
+    url, clock, home = served_for_drag
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    drag(page, B_BAR, 97)
+    page.wait_for_selector(".ce-app.previewing")
+    drop(page)
+    clock.advance(hours=4)
+    pop = page.locator("#pop")
+    pop.get_by_role("button", name="Just today").click()
+    expect(pop.locator("#pop-outcome")).to_have_text("Not done: that time has already passed.")
+    assert [b.inner_text() for b in pop.get_by_role("button").all()] == ["Close"]
+    expect(page.locator(".ce-app")).not_to_have_class(re.compile(r"\bpreviewing\b"))
+    expect(page.locator("#pop-close")).to_be_focused()
+    pop.get_by_role("button", name="Close").click()
+    expect(pop).to_be_hidden()
+    assert changes(home) == []
+
+
+def test_escape_is_cancel_and_the_focus_starts_on_just_today(served_for_drag, page):
+    url, _, home = served_for_drag
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    drag(page, B_BAR, 97)
+    page.wait_for_selector(".ce-app.previewing")
+    drop(page)
+    expect(page.locator("#pop-today")).to_be_focused()
+    pop = page.locator("#pop").bounding_box()
+    assert pop is not None and pop["x"] >= 0 and pop["x"] + pop["width"] <= 1280
+    page.keyboard.press("Escape")
+    expect(page.locator("#pop")).to_be_hidden()
+    page.wait_for_selector(".ce-app:not(.previewing)")
+    assert requests_made(home) == 0
+
+
+def test_just_today_from_the_keyboard(served_for_drag, page):
+    """The focus is on Just today once the drag is let go: Enter sends the move."""
+    url, _, home = served_for_drag
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    drag(page, B_BAR, 97)
+    page.wait_for_selector(".ce-app.previewing")
+    drop(page)
+    expect(page.locator("#pop-today")).to_be_focused()
+    page.keyboard.press("Enter")
+    page.wait_for_selector(".ce-app:not(.previewing)")
+    expect(page.locator("#pop")).to_be_hidden()
+    assert changes(home) == ["move"]
+
+
+def test_a_press_that_does_not_move_opens_the_pane_and_a_drag_does_not(served_for_drag, page):
+    url, _, _ = served_for_drag
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    drag(page, B_BAR, 97)
+    page.wait_for_selector(".ce-app.previewing")
+    drop(page)
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".ce-app:not(.previewing)")
+    expect(page.locator("#pane")).to_be_hidden()
+    box = page.locator(B_BAR).bounding_box()
+    assert box is not None
+    page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    expect(page.locator("#pane-name")).to_have_text("B")
+    expect(page.locator(".ce-app")).not_to_have_class(re.compile(r"\bpreviewing\b"))
+
+
+def test_the_day_is_not_asked_for_while_dragging_or_asking(served_for_drag, page, let_go):
+    url, _, _ = served_for_drag
+    paced(page, url, 200)
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    asked: list[str] = []
+    page.on("request", lambda sent: asked.append("day") if is_day(sent) else None)
+    drag(page, B_BAR, 97)
+    page.wait_for_selector(".ce-app.previewing")
+    page.wait_for_timeout(300)  # an ask already on its way when the drag began has come back
+    asked.clear()
+    page.wait_for_timeout(1000)
+    assert asked == []  # while dragging
+    drop(page)
+    page.wait_for_timeout(1000)
+    assert asked == []  # while the question is open
+    with page.expect_request(is_day, timeout=1000):
+        page.locator("#pop").get_by_role("button", name="Cancel").click()
+
+
+def test_only_the_answer_to_the_latest_ask_is_drawn(served_for_drag, page, let_go):
+    """The first ask's answer is held back until a later one has been drawn: it comes too late
+    to be drawn."""
+    url, _, _ = served_for_drag
+    held: list[Route] = []
+    asks: list[str] = []
+    answers: list[str] = []
+
+    def answer(route: "Route") -> None:
+        if not held:
+            held.append(route)
+        else:
+            route.continue_()
+
+    def previewed(path: str) -> bool:
+        return urlparse(path).path == "/api/preview"
+
+    page.route("**/api/preview", answer)
+    page.on("request", lambda sent: asks.append("ask") if previewed(sent.url) else None)
+    page.on("response", lambda got: answers.append("ok") if previewed(got.url) else None)
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    drag(page, B_BAR, 97)
+    for _ in range(200):  # every ask but the first has its answer
+        if len(asks) > 1 and len(answers) == len(asks) - 1:
+            break
+        page.wait_for_timeout(25)
+    assert held and len(answers) == len(asks) - 1
+    page.wait_for_selector(".ce-app.previewing")
+    said = page.locator("#bubble").inner_text()
+    with page.expect_response("**/api/preview"):
+        held[0].continue_()
+    page.wait_for_timeout(200)
+    assert page.locator("#bubble").inner_text() == said
+    drop(page)
+    asked = page.locator("#pop-question").inner_text()
+    assert dropped_at(asked) == clock_time(said.split(" · ")[0])
+
+
+# ---------------------------------------------------------------- the button that does the same
+
+
+def move_dialog(page: "Page", url: str, to: str):
+    page.goto(url)
+    page.click(".ce-row[data-job=b] .ce-name")
+    expect(page.locator("#pane-name")).to_have_text("B")
+    page.locator("#pane-move-to").fill(to)
+    page.click("button[data-control=move]")
+    page.wait_for_selector("dialog[open] li")
+    return page.locator("dialog[open]")
+
+
+def test_the_move_button_offers_the_same_choice(served_for_drag, page):
+    url, _, home = served_for_drag
+    dialog = move_dialog(page, url, "11:00")
+    expect(dialog.locator("#ask-lines li").first).to_have_text(
+        "Today's 10:00 AM run of B moves to 11:00 AM."
+    )
+    assert [b.inner_text() for b in dialog.get_by_role("button").all()] == [
+        "Just today",
+        "From now on",
+        "Cancel",
+    ]
+    dialog.get_by_role("button", name="Just today").click()
+    expect(dialog.locator(".ce-outcome")).to_have_text(
+        "Today's 10:00 AM run of B moves to 11:00 AM."
+    )
+    dialog.get_by_role("button", name="Close").click()
+    assert changes(home) == ["move"]
+
+
+def test_the_move_dialog_from_now_on_changes_the_times(served_for_drag, page):
+    url, _, home = served_for_drag
+    with page.expect_request("**/api/preview") as moved:
+        dialog = move_dialog(page, url, "11:15")
+    with page.expect_request("**/api/preview") as retimed:
+        dialog.get_by_role("button", name="From now on").click()
+    assert retimed.value.post_data_json == {
+        "kind": "retime",
+        "job": "b",
+        "args": moved.value.post_data_json["args"],
+    }
+    expect(dialog.locator("#ask-lines li")).to_have_text(
+        [
+            "B will be saved.",
+            "B moves from about 10:00 AM to about 11:15 AM.",
+            "C moves from about 10:10 AM to about 11:25 AM.",
+        ]
+    )
+    assert [b.inner_text() for b in dialog.get_by_role("button").all()] == ["Do it", "Cancel"]
+    dialog.get_by_role("button", name="Do it").click()
+    expect(dialog.locator(".ce-outcome")).to_have_text("B is saved.")
+    dialog.get_by_role("button", name="Close").click()
+    assert stored(home, "b").start == at("11:15")
+    assert changes(home) == []
+
+
+def test_the_move_dialog_from_now_on_says_why_a_job_that_repeats_cannot(served_for_drag, page):
+    url, _, home = served_for_drag
+    page.goto(url)
+    page.click(".ce-row[data-job=d] .ce-name")
+    expect(page.locator("#pane-name")).to_have_text("D")
+    page.locator("#pane-move-to").fill("13:00")
+    page.click("button[data-control=move]")
+    dialog = page.locator("dialog[open]")
+    dialog.get_by_role("button", name="From now on").click()
+    expect(dialog.locator(".ce-refusal")).to_have_text(
+        "Not possible: it repeats, so it has no set time to change."
+    )
+    assert [b.inner_text() for b in dialog.get_by_role("button").all()] == ["Close"]
+    dialog.get_by_role("button", name="Close").click()
+    assert requests_made(home) == 0

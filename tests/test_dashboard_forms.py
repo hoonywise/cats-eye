@@ -451,6 +451,14 @@ def test_a_drag_becomes_a_move_in_local_clock_times():
     assert asked == Request("move", "a", {"from": "09:00", "to": "10:15"})
 
 
+def test_a_clock_time_of_the_move_dialog_is_todays_moment():
+    assert forms.today_at("10:15", local(8), LA) == local(10, 15)
+    for text in ("25:00", "10:3", "noon", ""):
+        with pytest.raises(forms.Refused) as refused:
+            forms.today_at(text, local(8), LA)
+        assert str(refused.value) == f'"{text}" is not a time; use HH:MM'
+
+
 def test_from_now_on_keeps_the_times_in_their_order_and_leaves_on_or_off_alone():
     """The time is replaced where it is, and the entry says nothing of on or off (and sends no
     `was`): a job that is off stays off once saved."""

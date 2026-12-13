@@ -816,7 +816,7 @@ def test_what_can_be_dragged_and_why_not(home):
         for row in doc["rows"]
     }
     assert drag["a"] == [(None, "Already running. You can stop it, but not move it.")]
-    assert drag["b"] == [({"from_at": t(10), "min_at": t(8, 10)}, None)]
+    assert drag["b"] == [({"from_at": t(10), "at": t(10), "min_at": t(8, 10)}, None)]
     assert drag["c"] == [(None, "It starts after B, so it follows that job. Drag B instead.")]
     assert drag["d"][0][1].startswith("It repeats, so it has no set time to drag.")
 
@@ -837,7 +837,7 @@ def test_min_at_is_the_next_five_minutes(home):
     w = a_drag_world()
     w.to(local(8, 12, 30))
     doc = day.document(saved(home, w, DRAG_USUAL), local(8, 12, 30), LA)
-    assert drags_of(doc)["b"] == [({"from_at": t(10), "min_at": t(8, 15)}, None)]
+    assert drags_of(doc)["b"] == [({"from_at": t(10), "at": t(10), "min_at": t(8, 15)}, None)]
 
 
 def test_an_ended_and_a_waiting_piece_say_why(home):
@@ -885,13 +885,25 @@ def test_a_day_as_it_would_be(home):
 
 
 def test_a_run_moved_today_drags_from_its_slot(home):
-    """Its slot is its original time: that is what move and from now on take."""
+    """Its slot is its original time: that is what move and from now on take. It is dragged
+    from where it is drawn, its new time (`at`)."""
     w = a_drag_world()
     w.to(local(8, 10))
     assert w.request("move", "b", to="11:00") is None
     doc = day.document(saved(home, w, DRAG_USUAL), local(8, 10), LA)
-    assert drags_of(doc)["b"] == [({"from_at": t(10), "min_at": t(8, 10)}, None)]
+    assert drags_of(doc)["b"] == [({"from_at": t(10), "at": t(11), "min_at": t(8, 10)}, None)]
     assert marks_of(doc)["b"] == [[("planned", t(11), t(11, 10))]]
+
+
+def test_each_time_of_a_job_is_dragged_from_where_its_run_is_drawn(home):
+    """A job with two times, one of them moved today: each piece keeps its own slot, and only
+    the moved one starts somewhere else."""
+    w = World(job("b", start=at("10:00", "14:00")), start=local(7))
+    w.to(local(8, 10))
+    assert w.request("move", "b", **{"from": "14:00", "to": "12:00"}) is None
+    doc = day.document(saved(home, w, {"b": 600}), local(8, 10), LA)
+    drags = sorted((drag["from_at"], drag["at"]) for drag, _ in drags_of(doc)["b"])
+    assert drags == [(t(10), t(10)), (t(14), t(12))]
 
 
 def test_a_time_that_passed_with_no_scheduler_ticking_cannot_be_moved(home):

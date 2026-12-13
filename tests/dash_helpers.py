@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -150,16 +151,17 @@ def a_dashboard(home: Path, clk: FakeClock | None = None, **kwargs: Any) -> Iter
 
 
 @contextmanager
-def served_from(home: Path) -> Iterator[tuple[str, FakeClock, Path]]:
+def served_from(home: Path, now: datetime = START) -> Iterator[tuple[str, FakeClock, Path]]:
     """(url, clock, home): a real dashboard on a free port, in the zone LA, showing the database
-    already in `home`, with the scheduler's heartbeat fresh. The pretend clock stays at 9:30 unless
-    a test moves it. Afterwards the dashboard has ended and left no thread behind."""
+    already in `home`, with the scheduler's heartbeat fresh. The pretend clock stays at `now` (9:30
+    unless given) unless a test moves it. Afterwards the dashboard has ended and left no thread
+    behind."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(process, "local_zone", lambda: LA)
         with closing(db.connect(home)) as conn:
-            store.beat(conn, "scheduler", 1, local(9, 29, 30))
+            store.beat(conn, "scheduler", 1, now - timedelta(seconds=30))
         before = set(threading.enumerate())
-        clock = FakeClock(START)
+        clock = FakeClock(now)
         port = free_port()
         with a_dashboard(home, clock, still=True, port=port) as dash:
             dash.wait_until_beating()

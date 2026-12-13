@@ -10,7 +10,7 @@ end may also be the word "now", which the page replaces with its own moving now.
 import bisect
 import sqlite3
 from collections import Counter
-from collections.abc import Iterable, Mapping, Set
+from collections.abc import Iterable, Mapping
 from datetime import date, datetime, timedelta, tzinfo
 from typing import Any
 
@@ -239,27 +239,31 @@ def _piece(entry: today.Entry, marks: list[Mark]) -> dict[str, Any]:
     }
 
 
-def _movable(state: State | None, key: str, now: datetime, tz: tzinfo) -> Set[datetime]:
-    """The slots of the job's runs that can be moved, as the rules say: those still to come today
-    (`rules.runs_to_come_today`) when a run of the job can be moved at all (`rules.move_refusal`).
-    Empty on a day other than today, which has no state."""
+def _movable(
+    state: State | None, key: str, now: datetime, tz: tzinfo
+) -> Mapping[datetime, datetime]:
+    """The slots of the job's runs that can be moved, each with the moment its run would start,
+    as the rules say: those still to come today (`rules.runs_to_come_today`) when a run of the job
+    can be moved at all (`rules.move_refusal`). Empty on a day other than today, which has no
+    state."""
     if state is None or rules.move_refusal(state, key, now, tz) is not None:
-        return frozenset()
-    return rules.runs_to_come_today(state, key, now, tz).keys()
+        return {}
+    return rules.runs_to_come_today(state, key, now, tz)
 
 
 def _drag(
     entry: today.Entry,
     job: Job | None,
     names: Mapping[str, str],
-    movable: Set[datetime],
+    movable: Mapping[datetime, datetime],
     earliest: str,
 ) -> dict[str, Any]:
     """`drag` when the piece can be dragged to a new time: the slot a move or a new time from now
-    on takes it from (for a run moved today, its first time, not its new one) and the earliest
-    time it may go to. Else `no_drag`, the sentence that says why not. A run that has ended, is
-    running or waits cannot be moved; a run still to come can be when the job starts at set times
-    and its slot is one the rules can move (`movable`)."""
+    on takes it from (for a run moved today, its first time, not its new one), the moment its run
+    would now start (`at`: its new time, for a run moved today), and the earliest time it may go
+    to. Else `no_drag`, the sentence that says why not. A run that has ended, is running or waits
+    cannot be moved; a run still to come can be when the job starts at set times and its slot is
+    one the rules can move (`movable`)."""
     run, item = entry.run, entry.item
     if run is not None:
         if run.state not in ACTIVE:
@@ -271,7 +275,8 @@ def _drag(
     if isinstance(rule, Every):
         return {"no_drag": REPEATS}
     if item is not None and item.slot is not None and item.slot in movable:
-        return {"drag": {"from_at": to_text(item.slot), "min_at": earliest}}
+        at = to_text(movable[item.slot])
+        return {"drag": {"from_at": to_text(item.slot), "at": at, "min_at": earliest}}
     return {"no_drag": TIME_PASSED}
 
 

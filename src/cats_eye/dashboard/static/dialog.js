@@ -3,6 +3,10 @@
 // only when "Do it" is pressed (POST /api/requests), and then says what was done. Its words are in
 // the page (base.html); its lines come from the dashboard.
 //
+// A move of today's run can also be made from now on: its dialog asks "Just today" or "From now
+// on" in place of "Do it", and "From now on" says what that request would do in the same dialog
+// before "Do it" sends it.
+//
 // A request refused with 403 carries a token an earlier start of the dashboard gave the page:
 // when the day's document says the dashboard has started again since, the dialog says so and the
 // page reloads when the dialog closes. A page's requests that do not go through the dialog (the
@@ -25,6 +29,8 @@ const PARTS = [
   "ask-failed",
   "ask-unsure",
   "ask-outcome",
+  "ask-today",
+  "ask-always",
   "ask-do",
   "ask-cancel",
   "ask-close",
@@ -103,7 +109,10 @@ export function reloadWhenFree() {
 // as the answer to it says. However the dialog is closed while the request is on its way (Escape
 // cannot be held off for good), the answer opens it again with the outcome. Closed before "Do it",
 // it resolves to false.
-export function ask(title, body) {
+//
+// With `always`, the same change from now on: the dialog offers "Just today", which sends `body`,
+// and "From now on", which says what `always` would do and then sends it on "Do it".
+export function ask(title, body, { always = null } = {}) {
   const dialog = byId("ask");
   if (inUse) return Promise.resolve(false);
   inUse = true;
@@ -117,6 +126,7 @@ export function ask(title, body) {
     let closed = false; // the ask has ended
     let sending = false;
     let done = false;
+    let toSend = body; // what "Do it" or "Just today" sends
     const listening = new AbortController();
     const { signal } = listening;
     const close = () => dialog.close();
@@ -136,44 +146,59 @@ export function ask(title, body) {
       },
       { signal },
     );
-    byId("ask-do").addEventListener(
+    const send = async () => {
+      sending = true;
+      showOnly("ask-lines");
+      try {
+        const answer = await post("/api/requests", toSend);
+        done = answer.outcome === "done";
+        listed("ask-outcome", answer.lines);
+        showOnly("ask-outcome", "ask-close");
+      } catch (error) {
+        await sayFailed(error, () => false, true);
+      } finally {
+        sending = false;
+        if (!dialog.open) dialog.showModal(); // closed while it was on its way
+        // "Do it" hid itself with the focus on it: the focus goes to Close, once it is shown.
+        if (!byId("ask-close").hidden) byId("ask-close").focus();
+        document.dispatchEvent(new CustomEvent(SENT));
+      }
+    };
+    byId("ask-do").addEventListener("click", send, { signal });
+    byId("ask-today").addEventListener("click", send, { signal });
+
+    // What `asked` would do; `choice`: "Just today" and "From now on" in place of "Do it".
+    const preview = (asked, choice) =>
+      post("/api/preview", asked).then(
+        (answer) => {
+          if (closed) return;
+          if (answer.refusal !== null) {
+            byId("ask-reason").textContent = answer.refusal;
+            showOnly("ask-refusal", "ask-close");
+          } else {
+            const warning = typeof answer.warning === "string" ? answer.warning : null;
+            listed("ask-lines", answer.lines);
+            byId("ask-warning").textContent = warning ?? "";
+            const buttons = choice ? ["ask-today", "ask-always"] : ["ask-do"];
+            showOnly("ask-lines", ...buttons, "ask-cancel", ...(warning === null ? [] : ["ask-warning"]));
+          }
+        },
+        (error) => sayFailed(error, () => closed),
+      );
+    byId("ask-always").addEventListener(
       "click",
-      async () => {
-        sending = true;
+      () => {
+        toSend = always;
+        listed("ask-lines", []);
         showOnly("ask-lines");
-        try {
-          const answer = await post("/api/requests", body);
-          done = answer.outcome === "done";
-          listed("ask-outcome", answer.lines);
-          showOnly("ask-outcome", "ask-close");
-        } catch (error) {
-          await sayFailed(error, () => false, true);
-        } finally {
-          sending = false;
-          if (!dialog.open) dialog.showModal(); // closed while it was on its way
-          // "Do it" hid itself with the focus on it: the focus goes to Close, once it is shown.
-          if (!byId("ask-close").hidden) byId("ask-close").focus();
-          document.dispatchEvent(new CustomEvent(SENT));
-        }
+        // "From now on" hid itself with the focus on it: the focus goes to Cancel, or Close.
+        preview(always, false).then(() => {
+          if (!closed) (byId("ask-cancel").hidden ? byId("ask-close") : byId("ask-cancel")).focus();
+        });
       },
       { signal },
     );
 
-    post("/api/preview", body).then(
-      (answer) => {
-        if (closed) return;
-        if (answer.refusal !== null) {
-          byId("ask-reason").textContent = answer.refusal;
-          showOnly("ask-refusal", "ask-close");
-        } else {
-          const warning = typeof answer.warning === "string" ? answer.warning : null;
-          listed("ask-lines", answer.lines);
-          byId("ask-warning").textContent = warning ?? "";
-          const shown = ["ask-lines", "ask-do", "ask-cancel"];
-          showOnly(...shown, ...(warning === null ? [] : ["ask-warning"]));
-        }
-      },
-      (error) => sayFailed(error, () => closed),
-    );
+    preview(body, always !== null);
   });
 }

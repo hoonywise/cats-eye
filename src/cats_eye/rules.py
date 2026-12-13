@@ -55,6 +55,7 @@ NOT_LIVE = "the scheduler is not running"  # a request only a running scheduler 
 _NO_RUN_LEFT = "it has no run left today"
 _TIME_PASSED = "that time has already passed"
 _TIME_TAKEN = "it already has a run at that time"
+NOT_A_TIME = '"{text}" is not a time; use HH:MM'  # a clock time `move` cannot read
 _NEW_TIME_STEP_MIN = 5  # a run dragged on the page's timeline goes to a whole 5 minutes
 
 # Spec 6.9: a job skipped because of the run before it says, after that job's name, how it ended.
@@ -723,13 +724,13 @@ def _move(
         return state, refusal
     job = state.jobs[req.job_key or ""]
     to_text = req.args.get("to", "")
-    to = _clock_time(to_text)
+    to = clock_time(to_text)
     if to is None:
-        return state, f'"{to_text}" is not a time; use HH:MM'
+        return state, NOT_A_TIME.format(text=to_text)
     from_text = req.args.get("from")
-    from_ = None if from_text is None else _clock_time(from_text)
+    from_ = None if from_text is None else clock_time(from_text)
     if from_text is not None and from_ is None:
-        return state, f'"{from_text}" is not a time; use HH:MM'
+        return state, NOT_A_TIME.format(text=from_text)
 
     today = times.local_day(now, tz)
     new_due = times.local_to_utc(today, to, tz)
@@ -1295,7 +1296,9 @@ def _local_clock(moment: datetime, tz: tzinfo) -> time:
     return time(local.hour, local.minute)
 
 
-def _clock_time(value: object) -> time | None:
+def clock_time(value: object) -> time | None:
+    """The clock time a request gives as HH:MM (`move`'s "from" and "to"); None for anything
+    else, which `move` refuses with NOT_A_TIME."""
     if not isinstance(value, str):
         return None
     match = _HHMM.fullmatch(value)

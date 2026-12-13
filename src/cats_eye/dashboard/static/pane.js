@@ -232,7 +232,10 @@ byId("pane").addEventListener("click", (event) => {
   const button = event.target.closest("button[data-control]");
   if (button === null || button.disabled || shown === null) return;
   const name = button.dataset.name ?? button.textContent.trim();
-  ask(`${name} · ${shown.name}`, { ...requestOf(button), job: shown.key });
+  const asked = { ...requestOf(button), job: shown.key };
+  // A move can also be made from now on, with the same times: the rules say when it cannot.
+  const always = asked.kind === "move" ? { ...asked, kind: "retime" } : null;
+  ask(`${name} · ${shown.name}`, asked, { always });
 });
 byId("pane-back").addEventListener("click", leave);
 byId("pane-move-from").addEventListener("change", () => {
