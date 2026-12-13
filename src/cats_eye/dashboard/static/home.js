@@ -314,10 +314,16 @@ export function refresh() {
   keepUpdating();
 }
 
+function holdRanges(held) {
+  for (const button of byId("ranges").children) button.disabled = held;
+}
+
 // No document is asked for or drawn until `resume`: a new width does not draw the day over the
-// preview, and the once-a-second tick only moves the now line.
+// preview, and the once-a-second tick only moves the now line. The range buttons wait too (a click on a disabled
+// button does nothing), so the one pressed always matches what is drawn.
 export function pause() {
   paused = true;
+  holdRanges(true);
   window.clearTimeout(timer);
   timer = null;
 }
@@ -326,6 +332,7 @@ export function pause() {
 // are the preview's), and the documents are asked for at once.
 export function resume() {
   paused = false;
+  holdRanges(false);
   if (shown !== null) drawTimeline(shown);
   keepUpdating();
 }

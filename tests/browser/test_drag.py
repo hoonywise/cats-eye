@@ -285,6 +285,32 @@ def test_a_send_refused_meanwhile_is_said_and_closed(served_for_drag, page):
     assert changes(home) == []
 
 
+def test_the_hours_shown_cannot_change_while_a_drag_is_previewed(served_for_drag, page):
+    url, _, _ = served_for_drag
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    chips = page.locator("#ranges button")
+    assert chips.count() >= 2
+    expect(chips.first).to_be_enabled()
+    drag(page, B_BAR, 97)
+    page.wait_for_selector(".ce-app.previewing")
+    drop(page)
+    expect(page.locator("#pop-question")).to_be_visible()
+    for chip in chips.all():
+        expect(chip).to_be_disabled()
+    pressed = page.locator('#ranges button[aria-pressed="true"]').get_attribute("data-range")
+    chips.last.click(force=True)  # does nothing
+    assert (
+        page.locator('#ranges button[aria-pressed="true"]').get_attribute("data-range") == pressed
+    )
+    page.locator("#pop").get_by_role("button", name="Cancel").click()
+    page.wait_for_selector(".ce-app:not(.previewing)")
+    for chip in chips.all():
+        expect(chip).to_be_enabled()
+    chips.last.click()
+    expect(chips.last).to_have_attribute("aria-pressed", "true")
+
+
 def test_a_drag_sent_with_no_answer_says_the_change_may_still_be_made(
     served_for_drag, page, let_go
 ):

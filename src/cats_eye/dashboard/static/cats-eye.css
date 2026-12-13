@@ -196,6 +196,10 @@ select {
   cursor: pointer;
 }
 
+.ce-chip:disabled {
+  cursor: default;
+}
+
 .ce-chip[aria-pressed="true"] {
   background: var(--ink);
   color: var(--surface);
