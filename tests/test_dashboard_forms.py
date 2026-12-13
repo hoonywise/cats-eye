@@ -460,16 +460,30 @@ def test_a_clock_time_of_the_move_dialog_is_todays_moment():
 
 
 def test_from_now_on_keeps_the_times_in_their_order_and_leaves_on_or_off_alone():
-    """The time is replaced where it is, and the entry says nothing of on or off (and sends no
-    `was`): a job that is off stays off once saved."""
+    """The time is replaced where it is, and the entry says nothing of on or off: a job that is
+    off stays off once saved. Its `was` is the entry it was made from."""
     w = World(job("a", start=at("09:00", "15:00"), on=False), start=local(7))
     asked = forms.retime_request(w.state, "a", local(9), local(16), local(8), LA)
     assert asked.args["job"]["start"] == {"at": ["16:00", "15:00"]}
-    assert "on" not in asked.args["job"] and "was" not in asked.args
+    assert "on" not in asked.args["job"]
     assert asked.args["job"] == {
         **forms.entry_of(w.state.jobs["a"]),
         "start": {"at": ["16:00", "15:00"]},
     }
+    assert asked.args["was"] == forms.entry_of(w.state.jobs["a"])
+
+
+def test_from_now_on_is_refused_when_the_job_changed_meanwhile():
+    """The request is made from the job as it was when the drag was sent; by the time the rules
+    apply it, its folder was changed (another tab, a jobs file): it is refused in the form's
+    words, and the change stays."""
+    w = World(job("a", start=at("09:00")), start=local(7))
+    w.to(local(8))
+    asked = forms.retime_request(w.state, "a", local(9), local(10), local(8), LA)
+    w.state = replace(w.state, jobs={"a": replace(w.state.jobs["a"], folder="elsewhere")})
+    refused = w.request(asked.kind, asked.job_key, **asked.args)
+    assert refused == "A was changed since this form was opened. Open it again to see the change"
+    assert w.state.jobs["a"].folder == "elsewhere" and w.state.jobs["a"].start == at("09:00")
 
 
 def test_from_now_on_from_a_slot_in_the_spring_forward_gap_replaces_its_own_time():
