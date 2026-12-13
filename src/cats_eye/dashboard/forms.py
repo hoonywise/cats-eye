@@ -1,5 +1,7 @@
 """A job as the job form shows it: the entry a jobs file holds for it, a key made from a name,
 the defaults the form's fields start at, and where each setting the pane shows is on the form.
+Also the requests a drag on the timeline becomes: a move of today's run, or the job saved with
+the dragged time changed from now on.
 
 Nothing here decides whether a job can be saved: the rules read the entry as a jobs file reads
 it, and their refusal names every mistake.
@@ -8,12 +10,14 @@ it, and their refusal names every mistake.
 import os
 import re
 from collections.abc import Collection, Mapping
+from datetime import datetime, tzinfo
 from typing import Any
 
-from cats_eye import durations, rules
-from cats_eye.model import Check, Job
+from cats_eye import durations, rules, times
+from cats_eye.model import Check, Job, Request, State
 
 FOLDER_MISSING = "The folder does not exist on this PC: {folder}"
+ONLY_TODAY = "it can only be moved within today"
 
 # The id of the form's part that holds each setting, by the label of its line in the pane.
 PART_OF_RULE = {
@@ -40,6 +44,11 @@ EMAIL_EVENTS = (
 )
 
 _NOT_IN_A_KEY = re.compile(r"[^a-z0-9]+")
+
+
+class Refused(Exception):
+    """A drag that cannot become a request. Its text is the reason, in the rules' words where
+    they have one."""
 
 
 def entry_of(job: Job) -> dict[str, Any]:
@@ -90,3 +99,38 @@ def defaults() -> dict[str, Any]:
         "check_up_to": durations.text(check.up_to_s),
         "check_then": check.then,
     }
+
+
+def move_request(
+    job: Job, from_at: datetime, to_at: datetime, now: datetime, tz: tzinfo
+) -> Request:
+    """The move a drag of today's run from `from_at` (its slot) to `to_at` is sent as: both as
+    local clock times, as the command line's `move` takes them. Refused when either moment is not
+    on now's local day: `move` takes clock times for today, so a moment of another day would move
+    the wrong run. Whether the run can be moved there is for the rules' `move`."""
+    day = times.local_day(now, tz)
+    if times.local_day(from_at, tz) != day or times.local_day(to_at, tz) != day:
+        raise Refused(ONLY_TODAY)
+    return Request("move", job.key, {"from": _clock(from_at, tz), "to": _clock(to_at, tz)})
+
+
+def retime_request(
+    state: State, job_key: str, from_at: datetime, to_at: datetime, now: datetime, tz: tzinfo
+) -> Request:
+    """The job saved with its time `from_at` changed to `to_at` from now on: its entry
+    (`rules.entry_of`, so it is left on or off as it is) with that one time replaced where it is
+    and the days kept. Refused with `rules.retime_refusal`'s reason. No `was` is sent: the entry
+    is made from the job as it is when it is sent."""
+    refusal = rules.retime_refusal(state, job_key, from_at, to_at, now, tz)
+    if refusal is not None:
+        raise Refused(refusal)
+    entry = rules.entry_of(state.jobs[job_key])
+    dragged, new = _clock(from_at, tz), _clock(to_at, tz)
+    start = entry["start"]
+    entry["start"] = {**start, "at": [new if at == dragged else at for at in start["at"]]}
+    return Request("save_job", job_key, {"job": entry, "new": False})
+
+
+def _clock(moment: datetime, tz: tzinfo) -> str:
+    """The moment's local clock time as HH:MM, as a jobs file and `move` write it."""
+    return moment.astimezone(tz).strftime("%H:%M")

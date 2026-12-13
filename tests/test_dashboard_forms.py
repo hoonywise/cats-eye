@@ -5,11 +5,15 @@ import os
 import re
 from contextlib import closing
 from dataclasses import replace
+from datetime import timedelta
+
+import pytest
 
 from cats_eye import db, jobsfile, paths, store
 from cats_eye.dashboard import app, forms, pane
+from cats_eye.model import Request
 from cats_eye.proc import Lock
-from tests.builders import LA, local
+from tests.builders import LA, WED, World, after, at, every, job, local
 from tests.cli_helpers import morning_in_the_database
 from tests.dash_helpers import client_for, post
 from tests.test_jobsfile import EXAMPLE
@@ -429,3 +433,72 @@ def test_a_job_with_no_key_is_refused_plainly(home):
 def test_the_home_page_offers_to_add_a_job(home):
     body = client_for(home).get("/").get_data(as_text=True)
     assert re.search(r'<a [^>]*href="/jobs/new"[^>]*>\+ Add job</a>', body)
+
+
+# ---------------------------------------------------------------- a drag (Task 20)
+
+
+def test_from_now_on_replaces_only_the_time_that_was_dragged():
+    twice = job("a", start=at("09:00", "15:00", days="mon tue"))
+    w = World(twice, start=local(7))
+    asked = forms.retime_request(w.state, "a", local(9), local(10, 15), local(8), LA)
+    assert (asked.kind, asked.job_key, asked.args["new"]) == ("save_job", "a", False)
+    assert asked.args["job"]["start"] == {"at": ["10:15", "15:00"], "days": ["mon", "tue"]}
+
+
+def test_a_drag_becomes_a_move_in_local_clock_times():
+    asked = forms.move_request(job("a", start=at("09:00")), local(9), local(10, 15), local(8), LA)
+    assert asked == Request("move", "a", {"from": "09:00", "to": "10:15"})
+
+
+def test_from_now_on_keeps_the_times_in_their_order_and_leaves_on_or_off_alone():
+    """The time is replaced where it is, and the entry says nothing of on or off (and sends no
+    `was`): a job that is off stays off once saved."""
+    w = World(job("a", start=at("09:00", "15:00"), on=False), start=local(7))
+    asked = forms.retime_request(w.state, "a", local(9), local(16), local(8), LA)
+    assert asked.args["job"]["start"] == {"at": ["16:00", "15:00"]}
+    assert "on" not in asked.args["job"] and "was" not in asked.args
+    assert asked.args["job"] == {
+        **forms.entry_of(w.state.jobs["a"]),
+        "start": {"at": ["16:00", "15:00"]},
+    }
+
+
+@pytest.mark.parametrize(
+    "key, from_at, to_at, refusal",
+    [
+        ("d", local(12), local(13), "it repeats, so it has no set time to change"),
+        ("b", local(9), local(10), "it starts after another job, so it has no time of its own"),
+        ("a", local(9, 30), local(10), "it has no run at that time"),
+        ("a", local(9), local(7), "that time has already passed"),
+        ("a", local(9), local(15), "it already has a run at that time"),
+        ("nope", local(9), local(10), 'there is no job called "nope"'),
+        ("h", local(9), local(10), "it only runs by hand"),
+    ],
+)
+def test_retime_refusals(key, from_at, to_at, refusal):
+    w = World(
+        job("a", start=at("09:00", "15:00")),
+        job("b", start=after("a")),
+        job("d", start=every("6h")),
+        job("h"),
+        start=local(7),
+    )
+    with pytest.raises(forms.Refused) as refused:
+        forms.retime_request(w.state, key, from_at, to_at, local(8), LA)
+    assert str(refused.value) == refusal
+
+
+@pytest.mark.parametrize(
+    "from_at, to_at",
+    [
+        (local(9, day=WED), local(10, day=WED)),
+        (local(9), local(10, day=WED)),
+        (local(23, 55) - timedelta(days=1), local(9)),
+    ],
+)
+def test_a_move_is_only_within_today(from_at, to_at):
+    """`move` takes clock times for today: a moment of another day would move the wrong run."""
+    with pytest.raises(forms.Refused) as refused:
+        forms.move_request(job("a", start=at("09:00")), from_at, to_at, local(8), LA)
+    assert str(refused.value) == "it can only be moved within today"

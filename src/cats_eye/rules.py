@@ -53,6 +53,9 @@ TURNED_OFF = "the job was turned off"
 REMOVED = "the job was removed"
 NOT_LIVE = "the scheduler is not running"  # a request only a running scheduler can carry out
 _NO_RUN_LEFT = "it has no run left today"
+_TIME_PASSED = "that time has already passed"
+_TIME_TAKEN = "it already has a run at that time"
+_NEW_TIME_STEP_MIN = 5  # a run dragged on the page's timeline goes to a whole 5 minutes
 
 # Spec 6.9: a job skipped because of the run before it says, after that job's name, how it ended.
 _HOW_IT_ENDED = {
@@ -731,7 +734,7 @@ def _move(
     today = times.local_day(now, tz)
     new_due = times.local_to_utc(today, to, tz)
     if new_due < now:
-        return state, "that time has already passed"
+        return state, _TIME_PASSED
     end = _end_of_day(now, tz)
     to_come = runs_to_come_today(state, job.key, now, tz)
     if from_ is not None:
@@ -744,7 +747,7 @@ def _move(
         return state, _NO_RUN_LEFT
     # Two runs at one moment would make the catch-up rule call one of them missed.
     if any(due == new_due for other, due in to_come.items() if other != slot):
-        return state, "it already has a run at that time"
+        return state, _TIME_TAKEN
 
     earlier = {c.id for c in _unused(state.changes, job.key, "move") if c.slot == slot}
     if earlier:
@@ -767,6 +770,40 @@ def move_refusal(state: State, job_key: str, now: datetime, tz: tzinfo) -> str |
     if refusal is None and not runs_to_come_today(state, job_key, now, tz):
         return _NO_RUN_LEFT
     return refusal
+
+
+def earliest_new_time(now: datetime, tz: tzinfo) -> datetime:
+    """The earliest time a run dragged on the page's timeline may be given: the first moment at
+    or after `now` whose local clock time is a whole 5 minutes, with no seconds."""
+    moment = now.replace(second=0, microsecond=0)
+    if moment < now:
+        moment += timedelta(minutes=1)
+    while moment.astimezone(tz).minute % _NEW_TIME_STEP_MIN:
+        moment += timedelta(minutes=1)
+    return moment
+
+
+def retime_refusal(
+    state: State, job_key: str, from_at: datetime, to_at: datetime, now: datetime, tz: tzinfo
+) -> str | None:
+    """Why the job's time `from_at` cannot become `to_at` from now on, as a change to its rule;
+    None when it can. Each time counts by its local clock time, to the minute. The job's days do
+    not count: the rule changes whatever day it is. The reasons are looked at in this order: a job
+    with no time of its own (as `move` says it), one that repeats, a `from_at` that is not one of
+    its times, a `to_at` already past, and a `to_at` that is one of its times already."""
+    refusal = _has_no_time(state, Request("save_job", job_key))
+    if refusal is not None:
+        return refusal
+    rule = state.jobs[job_key].start
+    if not isinstance(rule, At):
+        return "it repeats, so it has no set time to change"
+    if _local_clock(from_at, tz) not in rule.times:
+        return "it has no run at that time"
+    if to_at < now:
+        return _TIME_PASSED
+    if _local_clock(to_at, tz) in rule.times:
+        return _TIME_TAKEN
+    return None
 
 
 def _has_no_time(state: State, req: Request) -> str | None:
@@ -1235,6 +1272,12 @@ def _first_open_slot(
 
 def _end_of_day(now: datetime, tz: tzinfo) -> datetime:
     return times.day_bounds(times.local_day(now, tz), tz)[1]
+
+
+def _local_clock(moment: datetime, tz: tzinfo) -> time:
+    """The moment's local clock time, to the minute."""
+    local = moment.astimezone(tz)
+    return time(local.hour, local.minute)
 
 
 def _clock_time(value: object) -> time | None:
