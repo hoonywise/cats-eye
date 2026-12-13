@@ -108,6 +108,14 @@ def test_a_time_in_the_spring_forward_gap_is_found_by_its_moment():
     assert rules.retime_refusal(w.state, "a", from_at, local(4, day=SPRING), now, w.tz) is None
 
 
+def test_the_time_whose_clock_shows_the_moment_is_found_first():
+    """02:30 and 03:00 both run at 3:00 that day; the timeline shows one run there, and the time
+    found for it is the one its clock shows, whatever their order."""
+    for times in (("02:30", "03:00"), ("03:00", "02:30")):
+        a = job("a", start=at(*times))
+        assert rules.time_at(a, local(3, day=SPRING), LA) == at("03:00").times[0]
+
+
 def test_a_new_time_on_the_moment_of_a_time_in_the_gap_is_taken():
     w = World(job("a", start=at("02:30", "09:00")), start=local(0, day=SPRING))
     to_at, now = local(3, day=SPRING), local(1, day=SPRING)

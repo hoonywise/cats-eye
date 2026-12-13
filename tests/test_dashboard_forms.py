@@ -497,6 +497,17 @@ def test_from_now_on_from_a_slot_in_the_spring_forward_gap_replaces_its_own_time
     assert asked.args["job"]["start"] == {"at": ["04:00", "15:00"]}
 
 
+def test_from_now_on_from_a_slot_two_times_share_replaces_the_one_its_clock_shows():
+    """02:30 and 03:00 both run at 3:00 on the spring-forward day: the run dragged from there is
+    03:00's, and 02:30 is kept."""
+    spring = date(2027, 3, 14)
+    w = World(job("a", start=at("02:30", "03:00")), start=local(0, day=spring))
+    asked = forms.retime_request(
+        w.state, "a", local(3, day=spring), local(4, day=spring), local(1, day=spring), LA
+    )
+    assert asked.args["job"]["start"] == {"at": ["02:30", "04:00"]}
+
+
 @pytest.mark.parametrize(
     "key, from_at, to_at, refusal",
     [

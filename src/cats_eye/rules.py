@@ -814,12 +814,15 @@ def retime_refusal(
 def time_at(job: Job, moment: datetime, tz: tzinfo) -> time | None:
     """The job's set time whose run on `moment`'s local day is at `moment`; None when there is
     none, or the job has no set times. On an ordinary day that is the time with the moment's clock
-    time; a time in the spring-forward gap runs at the next minute that exists."""
+    time; a time in the spring-forward gap runs at the next minute that exists. When two times run
+    at the moment that way (02:30 and 03:00 both at 3:00), it is the one its clock shows."""
     rule = job.start
     if not isinstance(rule, At):
         return None
     day = times.local_day(moment, tz)
-    return next((t for t in rule.times if times.local_to_utc(day, t, tz) == moment), None)
+    running = [t for t in rule.times if times.local_to_utc(day, t, tz) == moment]
+    shown = _local_clock(moment, tz)
+    return shown if shown in running else next(iter(running), None)
 
 
 def _has_no_time(state: State, req: Request) -> str | None:
