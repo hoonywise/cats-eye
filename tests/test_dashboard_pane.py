@@ -1,4 +1,5 @@
 from dataclasses import replace
+from datetime import date
 
 import pytest
 
@@ -574,8 +575,8 @@ def test_move_with_a_from_time_from_the_page(home):
 MOMENT = "a moment written as YYYY-MM-DDTHH:MM:SSZ"
 
 
-def t(*hour_minute):
-    return to_text(local(*hour_minute))
+def t(*hour_minute, **day):
+    return to_text(local(*hour_minute, **day))
 
 
 def a_drag_client(home):
@@ -844,3 +845,16 @@ def test_from_now_on_for_a_job_that_repeats_says_why_not(home):
     asked = post(client, "/api/preview", by_clock("d", "12:00", "13:00")).get_json()
     assert asked["refusal"] == "it repeats, so it has no set time to change"
     assert requests_made(conn) == 0
+
+
+def test_a_drag_into_the_second_of_a_repeated_hour_is_refused_by_the_preview(home):
+    """On the night the clocks go back, a drop at the second 1:15 AM would be moved to the first."""
+    fall = date(2026, 11, 1)
+    w = World(job("b", start=at("01:00")), start=local(0, day=fall))
+    w.to(local(0, 50, day=fall))
+    saved(home, w, {"b": 600})
+    client = client_for(home, FakeClock(local(0, 50, day=fall)))
+    second = "2026-11-01T09:15:00Z"
+    asked = post(client, "/api/preview", drag("move", "b", t(1, day=fall), second)).get_json()
+    assert asked["refusal"] == "that time comes twice today, and a drag can only choose the first"
+    assert asked["day"] is None

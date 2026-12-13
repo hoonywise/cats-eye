@@ -5,7 +5,7 @@ import os
 import re
 from contextlib import closing
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
@@ -521,3 +521,20 @@ def test_a_move_is_only_within_today(from_at, to_at):
     with pytest.raises(forms.Refused) as refused:
         forms.move_request(job("a", start=at("09:00")), from_at, to_at, local(8), LA)
     assert str(refused.value) == "it can only be moved within today"
+
+
+FALL = date(2026, 11, 1)  # the clocks go back at 2:00 PDT: 1:00 to 1:59 comes twice
+
+
+def test_a_drag_into_the_second_of_a_repeated_hour_is_refused():
+    """1:15 AM PST (09:15Z) is the second 1:15; `move` reads "01:15" as the first (08:15Z), an
+    hour earlier than where it was dropped."""
+    a = job("a", start=at("01:00"))
+    now = local(0, 50, day=FALL)
+    second = datetime(2026, 11, 1, 9, 15, tzinfo=UTC)
+    with pytest.raises(forms.Refused) as refused:
+        forms.move_request(a, local(1, day=FALL), second, now, LA)
+    assert str(refused.value) == "that time comes twice today, and a drag can only choose the first"
+    first = datetime(2026, 11, 1, 8, 15, tzinfo=UTC)
+    asked = forms.move_request(a, local(1, day=FALL), first, now, LA)
+    assert asked == Request("move", "a", {"from": "01:00", "to": "01:15"})

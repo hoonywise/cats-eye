@@ -18,6 +18,7 @@ from cats_eye.model import Check, Job, Request, State
 
 FOLDER_MISSING = "The folder does not exist on this PC: {folder}"
 ONLY_TODAY = "it can only be moved within today"
+TWICE_TODAY = "that time comes twice today, and a drag can only choose the first"
 
 # The id of the form's part that holds each setting, by the label of its line in the pane.
 PART_OF_RULE = {
@@ -107,10 +108,15 @@ def move_request(
     """The move a drag of today's run from `from_at` (its slot) to `to_at` is sent as: both as
     local clock times, as the command line's `move` takes them. Refused when either moment is not
     on now's local day: `move` takes clock times for today, so a moment of another day would move
-    the wrong run. Whether the run can be moved there is for the rules' `move`."""
+    the wrong run; and refused when `to_at` is the second of a repeated hour, which `move` would
+    read as the first. Whether the run can be moved there is for the rules' `move`."""
     day = times.local_day(now, tz)
     if times.local_day(from_at, tz) != day or times.local_day(to_at, tz) != day:
         raise Refused(ONLY_TODAY)
+    clock = rules.clock_time(_clock(to_at, tz))
+    assert clock is not None  # _clock writes HH:MM
+    if times.local_to_utc(day, clock, tz) != to_at:
+        raise Refused(TWICE_TODAY)  # `move` reads the clock time as the first of the two
     return Request("move", job.key, {"from": _clock(from_at, tz), "to": _clock(to_at, tz)})
 
 
