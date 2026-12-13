@@ -157,8 +157,7 @@ function placeNow(shown, now) {
 function follow(root, shown, nowMs, rows) {
   if (!shown.isToday) return;
   const now = position(shown.range, nowMs);
-  for (const row of rows) row.nowLine.style.left = percent(now);
-  if (shown.foot.said !== null) placeFootLabel(shown.foot.said, now);
+  placeNow(shown, now);
   const moved = [];
   for (const row of rows.filter((found) => found.moves)) {
     if (moveMarks(row, shown.range, nowMs)) {
