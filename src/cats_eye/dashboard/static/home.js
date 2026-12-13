@@ -346,6 +346,13 @@ export function drawPreview(day, range) {
   markChosen();
 }
 
+// Draws the day as it is, in `range`, in place of a preview: a time the drag is refused for shows
+// no day. The page stays paused.
+export function drawActual(range) {
+  draw(byId("timeline"), { ...shown, ranges: [range] }, range.id, pageNow());
+  markChosen();
+}
+
 // Once a second. A row whose mark that says "now" came into the hours shown, or left them, is
 // made again, so the chosen row is marked again.
 function moveNow() {

@@ -13,7 +13,7 @@
 import { post } from "./api.js";
 import { failureWords, SENT } from "./dialog.js";
 import { make } from "./dom.js";
-import { drawPreview, pause, resume } from "./home.js";
+import { drawActual, drawPreview, pause, resume } from "./home.js";
 import { lengthOf, pieceOf, rangeOn } from "./timeline.js";
 
 const STEP_MS = 5 * 60_000; // a dragged run goes to a whole 5 minutes
@@ -196,6 +196,8 @@ function heard(drag, got) {
   if (got.error !== undefined) {
     bubbleSays(got.error.message);
   } else if (got.answer.refusal !== null) {
+    drawActual(drag.range); // no day is shown for a time the pointer is not on
+    app.classList.remove("previewing");
     bubbleSays("", got.answer.refusal);
   } else {
     drawPreview(got.answer.day, drag.range);

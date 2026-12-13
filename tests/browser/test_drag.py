@@ -243,7 +243,7 @@ def test_a_run_cannot_be_dragged_into_the_past(served_for_drag, page):
 
 def test_a_time_the_rules_refuse_is_said_while_dragging(served_two_times, page):
     """The 10:00 run dragged onto 11:00, a time b already has: the bubble gives the rules'
-    reason, and letting go there puts everything back."""
+    reason, the day is drawn as it is meanwhile, and letting go there puts everything back."""
     url, _, home = served_two_times
     page.goto(url)
     first = f"{B_BAR} >> nth=0"
@@ -253,6 +253,9 @@ def test_a_time_the_rules_refuse_is_said_while_dragging(served_two_times, page):
     expect(page.locator("#bubble")).to_have_text(
         "Not possible: it already has a run at that time.", use_inner_text=True
     )
+    # The day is drawn as it is while the bubble refuses: no frame, the bar at its real time.
+    expect(page.locator(".ce-app")).not_to_have_class(re.compile(r"\bpreviewing\b"))
+    assert abs(page.locator(first).bounding_box()["x"] - before) < 1
     drop(page)
     expect(page.locator("#pop")).to_be_hidden()
     expect(page.locator("#bubble")).to_be_hidden()
