@@ -513,6 +513,58 @@ def test_escape_is_cancel_and_the_focus_starts_on_just_today(served_for_drag, pa
     assert requests_made(home) == 0
 
 
+def test_escape_while_dragging_puts_everything_back(served_for_drag, page):
+    """Escape with the run still held: everything is put back, moving on does nothing, and the
+    release opens no pane."""
+    url, _, home = served_for_drag
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    box = page.locator(B_BAR).bounding_box()
+    assert box is not None
+    drag(page, B_BAR, 97)
+    page.wait_for_selector(".ce-app.previewing")
+    page.keyboard.press("Escape")
+    expect(page.locator(".ce-app")).not_to_have_class(re.compile(r"\bpreviewing\b"))
+    expect(page.locator("#bubble")).to_be_hidden()
+    assert abs(page.locator(B_BAR).bounding_box()["x"] - box["x"]) < 1
+    page.mouse.move(box["x"] + box["width"] / 2 + 40, box["y"] + box["height"] / 2, steps=4)
+    page.mouse.up()
+    page.wait_for_timeout(200)
+    expect(page.locator("#pop")).to_be_hidden()
+    expect(page.locator("#pane")).to_be_hidden()
+    expect(page.locator(".ce-app")).not_to_have_class(re.compile(r"\bpreviewing\b"))
+    expect(page.locator("#ranges button").first).to_be_enabled()
+    assert changes(home) == [] and requests_made(home) == 0
+
+
+def test_only_the_pointer_that_pressed_drives_the_drag(served_for_drag, page):
+    """Another pointer (a second finger) moving and lifting while B is dragged changes nothing:
+    no new time is asked about and the run is not let go."""
+    url, _, _ = served_for_drag
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    drag(page, B_BAR, 97)
+    page.wait_for_selector(".ce-app.previewing")
+    said = page.locator("#bubble").inner_text()
+    asked: list[str] = []
+    page.on("request", lambda sent: asked.append(sent.url) if "/api/preview" in sent.url else None)
+    page.evaluate(
+        """() => {
+            const other = { pointerId: 99, isPrimary: false, bubbles: true, clientY: 300 };
+            window.dispatchEvent(new PointerEvent("pointermove", { ...other, clientX: 1100 }));
+            window.dispatchEvent(new PointerEvent("pointerup", { ...other, clientX: 1100 }));
+            window.dispatchEvent(new PointerEvent("pointercancel", { ...other, clientX: 1100 }));
+        }"""
+    )
+    page.wait_for_timeout(300)
+    assert asked == []
+    expect(page.locator("#pop")).to_be_hidden()
+    expect(page.locator(".ce-app")).to_have_class(re.compile(r"\bpreviewing\b"))
+    assert page.locator("#bubble").inner_text() == said
+    drop(page)
+    expect(page.locator("#pop-today")).to_be_focused()
+
+
 def test_just_today_from_the_keyboard(served_for_drag, page):
     """The focus is on Just today once the drag is let go: Enter sends the move."""
     url, _, home = served_for_drag

@@ -121,7 +121,8 @@ function momentAt(drag, dx) {
 }
 
 // A press on a piece: one that can be dragged waits to see whether the pointer moves; one that
-// cannot says why. Nothing is pressed while a drag or its question is under way.
+// cannot says why. Nothing is pressed while a drag or its question is under way. Only the pointer
+// that pressed drives the drag (`pointer`): another finger's moves and lifts are not its own.
 function press(event) {
   if (event.button !== 0 || dragged !== null || asked !== null) return;
   const piece = pieceOf(event.target);
@@ -141,6 +142,7 @@ function press(event) {
   dragged = {
     key: row.dataset.job,
     drag: piece.drag,
+    pointer: event.pointerId,
     x0: event.clientX,
     range, // the hours shown when it was pressed: the preview is drawn in them too
     width: track.clientWidth,
@@ -156,9 +158,14 @@ function press(event) {
   };
 }
 
+// Whether `event` is from the pointer that pressed the drag under way, while it is held.
+function ofTheDrag(event) {
+  return dragged !== null && !dragged.dropped && event.pointerId === dragged.pointer;
+}
+
 function follow(event) {
+  if (!ofTheDrag(event)) return;
   const drag = dragged;
-  if (drag === null || drag.dropped) return;
   const dx = event.clientX - drag.x0;
   if (!drag.moved) {
     if (Math.abs(dx) < STARTS_AFTER_PX) return;
@@ -219,8 +226,8 @@ function heard(drag, got) {
 }
 
 function letGo(event) {
+  if (!ofTheDrag(event)) return;
   const drag = dragged;
-  if (drag === null || drag.dropped) return;
   if (!drag.moved) {
     dragged = null; // a click: it opens the job's pane, as ever
     return;
@@ -385,8 +392,9 @@ timeline.addEventListener("pointerdown", press);
 // On the window: the timeline is drawn again while dragging, so the piece pressed may be gone.
 window.addEventListener("pointermove", follow);
 window.addEventListener("pointerup", letGo);
-window.addEventListener("pointercancel", () => {
-  if (dragged?.moved) putBack();
+window.addEventListener("pointercancel", (event) => {
+  if (!ofTheDrag(event)) return;
+  if (dragged.moved) putBack();
   dragged = null;
 });
 // The click a drag's release makes, if the browser makes one, comes before any other press: a
@@ -419,9 +427,18 @@ byId("pop-cancel").addEventListener("click", () => {
   if (asked !== null && !asked.busy) putBack();
 });
 byId("pop-close").addEventListener("click", closeQuestion);
-// Escape is Cancel, or Close once only Close is offered; nothing while a request is on its way.
+// Escape while dragging, or while a drop waits for its answer, puts everything back; the release
+// still to come opens no pane. With the question open, Escape is Cancel, or Close once only Close
+// is offered; nothing while a request is on its way.
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape" || asked === null || asked.busy) return;
+  if (event.key !== "Escape") return;
+  if (dragged?.moved) {
+    event.preventDefault();
+    if (!dragged.dropped) swallowClick = true;
+    putBack();
+    return;
+  }
+  if (asked === null || asked.busy) return;
   event.preventDefault();
   if (!byId("pop-cancel").hidden) putBack();
   else closeQuestion();
