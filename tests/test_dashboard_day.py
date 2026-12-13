@@ -589,6 +589,20 @@ def test_a_removed_job_with_a_run_today_has_a_row(home):
     assert [j["key"] for j in doc["jobs"]] == ["build"]
 
 
+def test_a_removed_jobs_row_says_removed_in_place_of_its_old_rule(home):
+    w = World(job("build", start=at("08:00")), job("old", start=at("07:00")), start=local(6))
+    w.to(local(7, 20))
+    w.finish("old")
+    conn = saved(home, w)
+    before = store.load_state(conn, local(7, 20))
+    after = replace(before, jobs={"build": before.jobs["build"]})
+    with db.transaction(conn):
+        store.save_state(conn, before, after, local(7, 20))  # "old" is removed
+    rows = {row["key"]: row for row in day.document(conn, local(7, 30), LA)["rows"]}
+    assert rows["old"]["rule"] == day.REMOVED == "removed"  # not "at 7:00 AM": it will not run
+    assert rows["build"]["rule"] == "at 8:00 AM"
+
+
 def test_days_of_23_and_25_hours(home):
     conn = db.connect(home)
 
