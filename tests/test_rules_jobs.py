@@ -43,6 +43,35 @@ def test_a_changed_rule_counts_from_now_and_drops_the_changes_made_for_the_old_o
     assert [(r.due_at, r.state.value) for r in w.runs("a")] == [(local(9), "running")]
 
 
+@pytest.mark.parametrize("kind", ["move", "skip"])
+def test_a_page_save_keeps_todays_changes_for_the_times_the_job_still_has(kind):
+    """At 8:00 today's 09:00 run is moved to 16:00, and the 15:00 run is moved to 17:00 or skipped
+    (the 09:00 run moved away, the 15:00 one starts next, so `skip` takes it). At 8:10 A is saved
+    with 09:30 in place of 09:00: the 15:00 change stays, the 09:00 one goes with its time."""
+    w = World(job("a", start=at("09:00", "15:00")), start=local(7))
+    w.to(local(8))
+    assert w.request("move", "a", **{"from": "09:00", "to": "16:00"}) is None
+    if kind == "move":
+        assert w.request("move", "a", **{"from": "15:00", "to": "17:00"}) is None
+    else:
+        assert w.request("skip", "a") is None
+    w.to(local(8, 10))
+    later = {"name": "A", "command": "true", "folder": ".", "start": {"at": ["09:30", "15:00"]}}
+    assert w.request("save_job", "a", job=later, new=False) is None
+    assert [(c.kind, c.slot) for c in w.state.changes] == [(kind, local(15))]
+    w.to(local(9, 30))
+    w.finish("a")
+    w.to(local(18))
+    if kind == "move":
+        w.finish("a")
+    runs = [(r.slot, r.due_at, r.state.value) for r in w.runs("a")]
+    assert runs[0] == (local(9, 30), local(9, 30), "succeeded")
+    if kind == "move":
+        assert runs[1:] == [(local(15), local(17), "succeeded")]
+    else:
+        assert runs[1:] == [(local(15), local(15), "skipped")]
+
+
 def test_a_job_that_is_off_stays_off_when_its_entry_does_not_say():
     w = World(job("a", start=at("08:00"), on=False), start=local(7))
     entry = {"name": "A", "command": "true", "folder": ".", "start": {"at": ["08:00"]}}

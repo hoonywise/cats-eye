@@ -997,8 +997,9 @@ def _take_jobs(state: State, jobs: Mapping[str, Job], says_on: Set[str], now: da
     there whose entry does not say stays as it was, so a reload does not turn back on a job the
     owner or a watcher's success turned off. A job's times count from now when it is new, its
     start rule changed or it goes from off to on. Unused changes made for a rule that is gone are
-    dropped. The waiting runs of a removed job end as phase 1 ends them; those of a job that goes
-    from on to off are skipped as `off` skips them. Running runs go on to their end.
+    dropped; a save from the page (`_save_job`) keeps those for a slot whose time the job's new
+    rule still has. The waiting runs of a removed job end as phase 1 ends them; those of a job
+    that goes from on to off are skipped as `off` skips them. Running runs go on to their end.
     """
     taken: dict[str, Job] = {}
     for key, new in jobs.items():
@@ -1024,9 +1025,10 @@ def _save_job(
     """One job, new or changed on the page. Its entry is read as a jobs file reads it, in a file
     of the jobs in their order with this one in its place (at the end when it is new) that
     declares every shared thing they name: the file's mistakes are the refusal. The job then
-    comes in as it would from that file (`_take_jobs`), changed on the page. The page lets the
-    person type a new job's key, so a missing one is said plainly; one with other characters is
-    the file's mistake.
+    comes in as it would from that file (`_take_jobs`), changed on the page, but with today's
+    changes for the times it still has kept (`_for_times_kept`). The page lets the person type a
+    new job's key, so a missing one is said plainly; one with other characters is the file's
+    mistake.
 
     The page's form also sends `was`, the entry it was filled from (as `entry_of` gives it): a
     change to the job since then (a jobs file loaded, another tab) refuses it, so the form does
@@ -1062,8 +1064,25 @@ def _save_job(
         return state, Refusal(error.problems)
     jobs = dict(state.jobs)
     jobs[key] = replace(loaded.jobs[key], changed_on_page=True)
-    state = _take_jobs(state, jobs, {key} if "on" in entry else set(), now)
-    return replace(state, removed_on_page=state.removed_on_page - {key}), None
+    kept = {c.id for c in _for_times_kept(state.changes, jobs[key], tz)}
+    taken = _take_jobs(state, jobs, {key} if "on" in entry else set(), now)
+    kept |= {c.id for c in taken.changes}
+    changes = tuple(c for c in state.changes if c.id in kept)  # in the order they were made
+    return replace(taken, changes=changes, removed_on_page=taken.removed_on_page - {key}), None
+
+
+def _for_times_kept(changes: Iterable[Change], job: Job, tz: tzinfo) -> list[Change]:
+    """The job's unused changes for a slot whose time it still has (`time_at`): a page save keeps
+    them, though a new start rule drops its changes (`_take_jobs`), so changing one of its times
+    does not undo today's move or skip of another."""
+    return [
+        c
+        for c in changes
+        if c.job_key == job.key
+        and not c.used
+        and c.slot is not None
+        and time_at(job, c.slot, tz) is not None
+    ]
 
 
 def entry_of(job: Job) -> dict[str, Any]:
