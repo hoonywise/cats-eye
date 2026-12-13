@@ -562,6 +562,23 @@ def test_a_move_is_only_within_today(from_at, to_at):
     assert str(refused.value) == "it can only be moved within today"
 
 
+def test_a_drag_from_a_slot_in_the_spring_forward_gap_moves_that_run():
+    """On a made-up spring-forward day in LA 02:30 does not exist, so its run is at 3:00. Dragged
+    from there to 4:00 for today, it is sent as a move from 03:00, which `move` takes as that
+    run."""
+    spring = date(2027, 3, 14)
+    a = job("a", start=at("02:30"))
+    asked = forms.move_request(
+        a, local(3, day=spring), local(4, day=spring), local(1, day=spring), LA
+    )
+    assert asked == Request("move", "a", {"from": "03:00", "to": "04:00"})
+    w = World(a, start=local(0, day=spring))
+    w.to(local(1, day=spring))
+    assert w.request(asked.kind, asked.job_key, **asked.args) is None
+    moved = [(c.kind, c.slot, c.new_due_at) for c in w.state.changes]
+    assert moved == [("move", local(3, day=spring), local(4, day=spring))]
+
+
 FALL = date(2026, 11, 1)  # the clocks go back at 2:00 PDT: 1:00 to 1:59 comes twice
 
 
