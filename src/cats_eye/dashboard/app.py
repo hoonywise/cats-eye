@@ -544,35 +544,43 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         A drag (by moments) also has `to_label`, the time it was dropped at in words, `day`, the
         day document made from the state the rules would give, and `question`, asked when it is
         let go (both null for a refusal). A drag or a retime the page cannot turn into a request
-        (`forms.Refused`) is answered as a refusal."""
+        (`forms.Refused`) is answered as a refusal.
+
+        Everything is read at one moment (`store.one_reading`): the request a drag becomes is
+        made from the state the rules then judge it against."""
         now = clock.now()
         asked = _page_request(request.get_json(silent=True), now)
         if isinstance(asked, str):
             return {"error": asked}, 400
         conn = db.connect(home)
         try:
-            sent = asked
-            state = store.load_state(conn, now) if _made_here(asked) else None
-            if state is not None:
-                try:
-                    sent = _turned(asked, state, now, tz)
-                except forms.Refused as refused:
-                    answer = _refused(str(refused))
-                    if _is_drag(asked):
-                        answer.update(_dropped(asked, state, None, now, tz))
-                    return answer
-            found = whatif.preview(conn, sent, now, tz, live=ask.scheduler_is_live(conn, now))
-            answer: dict[str, Any] = {
-                "refusal": found.refusal,
-                "mistakes": rules.mistakes_of(found.refusal),
-                "lines": list(found.lines),
-            }
-            if asked.kind == "save_job":
-                answer["warning"] = forms.folder_warning(asked.args.get("job", {}))
-            if state is not None and _is_drag(asked):
-                after = found.after
-                doc = None if after is None else day.document(conn, now, tz, state=after, boot=boot)
-                answer.update(_dropped(asked, state, doc, now, tz))
+            with store.one_reading(conn):
+                sent = asked
+                state = store.load_state(conn, now) if _made_here(asked) else None
+                if state is not None:
+                    try:
+                        sent = _turned(asked, state, now, tz)
+                    except forms.Refused as refused:
+                        answer = _refused(str(refused))
+                        if _is_drag(asked):
+                            answer.update(_dropped(asked, state, None, now, tz))
+                        return answer
+                found = whatif.preview(conn, sent, now, tz, live=ask.scheduler_is_live(conn, now))
+                answer: dict[str, Any] = {
+                    "refusal": found.refusal,
+                    "mistakes": rules.mistakes_of(found.refusal),
+                    "lines": list(found.lines),
+                }
+                if asked.kind == "save_job":
+                    answer["warning"] = forms.folder_warning(asked.args.get("job", {}))
+                if state is not None and _is_drag(asked):
+                    after = found.after
+                    doc = (
+                        None
+                        if after is None
+                        else day.document(conn, now, tz, state=after, boot=boot)
+                    )
+                    answer.update(_dropped(asked, state, doc, now, tz))
         finally:
             conn.close()
         return answer
