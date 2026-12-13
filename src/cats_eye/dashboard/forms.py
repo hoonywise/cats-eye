@@ -10,7 +10,7 @@ it, and their refusal names every mistake.
 import os
 import re
 from collections.abc import Collection, Mapping
-from datetime import datetime, tzinfo
+from datetime import datetime, time, tzinfo
 from typing import Any
 
 from cats_eye import durations, rules, times
@@ -121,14 +121,23 @@ def move_request(
 
 
 def retime_request(
-    state: State, job_key: str, from_at: datetime, to_at: datetime, now: datetime, tz: tzinfo
+    state: State,
+    job_key: str,
+    from_at: datetime,
+    to_at: datetime,
+    now: datetime,
+    tz: tzinfo,
+    to_time: time | None = None,
 ) -> Request:
     """The job saved with its time `from_at` changed to `to_at` from now on: its entry
     (`rules.entry_of`, so it is left on or off as it is) with that one time replaced where it is
     and the days kept. The time replaced is the one whose run is at `from_at` (`rules.time_at`):
-    a 02:30 dragged from its 3:00 run on the spring-forward day is 02:30. Refused with
-    `rules.retime_refusal`'s reason. Its `was` is the entry it was made from, as the job form
-    sends it: a change to the job before the rules apply it refuses it."""
+    a 02:30 dragged from its 3:00 run on the spring-forward day is 02:30. The new time is
+    `to_time` when it was typed (`to_at` is then its moment today: a 02:30 typed on the
+    spring-forward day is saved as 02:30, though it runs at 3:00 that day), else `to_at`'s clock
+    time. Refused with `rules.retime_refusal`'s reason, judged for `to_at`. Its `was` is the entry
+    it was made from, as the job form sends it: a change to the job before the rules apply it
+    refuses it."""
     refusal = rules.retime_refusal(state, job_key, from_at, to_at, now, tz)
     if refusal is not None:
         raise Refused(refusal)
@@ -136,7 +145,8 @@ def retime_request(
     found = rules.time_at(job, from_at, tz)
     assert found is not None  # retime_refusal refuses a from_at that is none of its times
     entry = rules.entry_of(job)
-    dragged, new = found.strftime("%H:%M"), _clock(to_at, tz)
+    dragged = found.strftime("%H:%M")
+    new = _clock(to_at, tz) if to_time is None else to_time.strftime("%H:%M")
     start = entry["start"]
     entry["start"] = {**start, "at": [new if at == dragged else at for at in start["at"]]}
     return Request("save_job", job_key, {"job": entry, "new": False, "was": rules.entry_of(job)})

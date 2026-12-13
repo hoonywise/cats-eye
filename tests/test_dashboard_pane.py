@@ -837,6 +837,19 @@ def test_from_now_on_with_clock_times_is_refused_in_the_rules_words(home, from_,
     assert requests_made(conn) == 0
 
 
+def test_a_time_typed_for_from_now_on_is_saved_as_typed(home):
+    """On a made-up spring-forward day in LA 02:30 does not exist: today its run would be at 3:00,
+    but the job is saved at 02:30, as typed."""
+    spring = date(2027, 3, 14)
+    w = World(job("a", start=at("04:00")), start=local(0, day=spring))
+    w.to(local(1, day=spring))
+    conn = saved(home, w, {"a": 60})
+    client = client_for(home, FakeClock(local(1, day=spring)))
+    sent = post(client, "/api/requests", by_clock("a", "04:00", "02:30")).get_json()
+    assert sent == {"outcome": "done", "lines": ["A is saved."]}
+    assert store.load_state(conn, local(1, day=spring)).jobs["a"].start == at("02:30")
+
+
 def test_from_now_on_for_a_job_that_repeats_says_why_not(home):
     w = World(job("d", start=every("6h")), start=local(7))
     w.to(local(8, 10))

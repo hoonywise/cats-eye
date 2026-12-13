@@ -185,16 +185,18 @@ def _turned(asked: Request, state: State, now: datetime, tz: tzinfo) -> Request:
     """The request a drag or a new time from now on is sent as: a move by moments becomes the
     move the command line sends (`forms.move_request`), a retime the job saved with its new time
     (`forms.retime_request`). A retime's clock times are today's moments (`forms.today_at`,
-    "to" first, as `move` reads them). A move of no job has no clock times to give: it is sent
-    with none, and the rules refuse it for its job, in their words. Raises `forms.Refused`."""
+    "to" first, as `move` reads them), and its "to" is saved as it was typed. A move of no job
+    has no clock times to give: it is sent with none, and the rules refuse it for its job, in
+    their words. Raises `forms.Refused`."""
     key = asked.job_key or ""
     if asked.kind == "retime":
         if _is_drag(asked):
             from_at, to_at = _moments(asked)
-        else:
-            to_at = forms.today_at(asked.args["to"], now, tz)
-            from_at = forms.today_at(asked.args["from"], now, tz)
-        return forms.retime_request(state, key, from_at, to_at, now, tz)
+            return forms.retime_request(state, key, from_at, to_at, now, tz)
+        to_at = forms.today_at(asked.args["to"], now, tz)
+        from_at = forms.today_at(asked.args["from"], now, tz)
+        typed = rules.clock_time(asked.args["to"])  # today_at has read it
+        return forms.retime_request(state, key, from_at, to_at, now, tz, typed)
     from_at, to_at = _moments(asked)
     job = state.jobs.get(key)
     if job is None:
