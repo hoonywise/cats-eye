@@ -31,6 +31,21 @@ C_BAR = ".ce-row[data-job=c] .ce-bar.ce-plan"
 # The page has taken the drop: it asks its question, or it has put everything back.
 SETTLED = """() => !document.getElementById("pop").hidden
     || !document.querySelector(".ce-app").classList.contains("previewing")"""
+# The page has no preview on its way, so the answer for the latest moment is drawn.
+NOT_ASKING = "() => !document.querySelector('.ce-app').hasAttribute('data-asking')"
+# Counts in the page the asks for a preview on their way, and the most there were at once.
+COUNT_PREVIEWS = """(() => {
+    const fetched = window.fetch.bind(window);
+    const counted = { sent: 0, onTheirWay: 0, most: 0 };
+    window.previews = counted;
+    window.fetch = (path, options) => {
+        if (!String(path).endsWith("/api/preview")) return fetched(path, options);
+        counted.sent += 1;
+        counted.onTheirWay += 1;
+        counted.most = Math.max(counted.most, counted.onTheirWay);
+        return fetched(path, options).finally(() => { counted.onTheirWay -= 1; });
+    };
+})();"""
 
 
 @pytest.fixture
@@ -90,27 +105,16 @@ def served_before_the_earliest(home: Path) -> Iterator[tuple[str, FakeClock, Pat
 
 def drag(page: "Page", selector: str, dx: float) -> None:
     """Presses the middle of the element, moves the mouse `dx` pixels across in ten steps, and
-    stops there without letting go. It returns once the page's last ask on the way has its answer,
-    so what the test measures is not drawn again under it."""
+    stops there without letting go. It returns once the page has no preview on its way
+    (`NOT_ASKING`): the answer for where the mouse stopped is drawn, so what the test measures is
+    not drawn again under it."""
     box = page.locator(selector).bounding_box()
     assert box is not None
     x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
-    asks: list[Request] = []
-
-    def asked(sent: "Request") -> None:
-        if urlparse(sent.url).path == "/api/preview":
-            asks.append(sent)
-
-    page.on("request", asked)
     page.mouse.move(x, y)
     page.mouse.down()
     page.mouse.move(x + dx, y, steps=10)
-    page.remove_listener("request", asked)
-    if asks:
-        answer = asks[-1].response()
-        if answer is not None:
-            answer.finished()
-        page.evaluate("() => new Promise((done) => requestAnimationFrame(() => done()))")
+    page.wait_for_function(NOT_ASKING)
 
 
 def drop(page: "Page") -> None:
@@ -408,19 +412,19 @@ def test_a_drag_whose_preview_fails_shows_the_day_as_it_is(
     before = page.locator(B_BAR).bounding_box()["x"]
     answered: list[int] = []
 
-    def fail_after_a_few(route: "Route") -> None:
-        if len(answered) < 2:
+    def fail_after_the_first(route: "Route") -> None:
+        if not answered:
             answered.append(1)
             route.continue_()
         else:
             route.abort()
 
-    page.route("**/api/preview", fail_after_a_few)
-    drag(page, B_BAR, 97)
+    page.route("**/api/preview", fail_after_the_first)
+    drag(page, B_BAR, 97)  # the first step's moment is not the last: it is asked again
     expect(page.locator("#bubble")).to_have_text(
         "The dashboard is not answering.", use_inner_text=True
     )
-    assert len(answered) == 2
+    assert len(answered) == 1
     expect(page.locator(".ce-app")).not_to_have_class(re.compile(r"\bpreviewing\b"))
     assert abs(page.locator(B_BAR).bounding_box()["x"] - before) < 1
     drop(page)
@@ -801,31 +805,18 @@ def test_rows_keep_their_places_while_a_drag_is_previewed(served_for_drag, page)
 
 def test_a_drag_keeps_one_preview_ask_on_its_way_at_a_time(served_for_drag, page, let_go):
     """Each answer is held for a moment, and the mouse moves in many steps meanwhile: no more than
-    one ask is on its way at any time, and the last moment is still the one asked about."""
+    one ask is on its way at any time, as the page counts them, and the last moment is still the
+    one asked about."""
     url, _, home = served_for_drag
-    sent: list[Request] = []
-    ended: list[Request] = []
-    on_its_way: list[int] = []  # how many were on their way as each ask was sent
 
     def slow(route: "Route") -> None:
         page.wait_for_timeout(80)
         route.continue_()
 
-    def asked(request: "Request") -> None:
-        if urlparse(request.url).path == "/api/preview":
-            sent.append(request)
-            on_its_way.append(len(sent) - len(ended))
-
-    def over(request: "Request") -> None:
-        if urlparse(request.url).path == "/api/preview":
-            ended.append(request)
-
+    page.add_init_script(COUNT_PREVIEWS)
     page.route("**/api/preview", slow)
     page.goto(url)
     page.wait_for_selector(B_BAR)
-    page.on("request", asked)
-    page.on("requestfinished", over)
-    page.on("requestfailed", over)
     box = page.locator(B_BAR).bounding_box()
     assert box is not None
     x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
@@ -833,7 +824,8 @@ def test_a_drag_keeps_one_preview_ask_on_its_way_at_a_time(served_for_drag, page
     page.mouse.down()
     page.mouse.move(x + 1.5 * hour_width(page), y, steps=30)  # 10:00 to 11:30
     expect(page.locator("#bubble")).to_have_text(re.compile(r"^11:30 AM · "), use_inner_text=True)
-    assert len(sent) >= 2 and max(on_its_way) == 1
+    counted = page.evaluate("() => window.previews")
+    assert counted["sent"] >= 2 and counted["most"] == 1
     drop(page)
     assert page.locator("#pop-question").inner_text() == "Move B from 10:00 AM to 11:30 AM?"
     page.locator("#pop").get_by_role("button", name="Cancel").click()

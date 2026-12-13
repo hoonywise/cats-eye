@@ -51,6 +51,7 @@ let dragged = null; // the press, or the drag, under way: see `press`
 let asked = null; // the question open after a drop: { drag, retime, busy }
 let hintTimer = null;
 let swallowClick = false; // a drag has just ended: the click its release makes opens no pane
+let onItsWay = 0; // the asks on their way, of any drag (see `saysAsking`)
 
 // ---------------------------------------------------------------- the bubble
 
@@ -195,10 +196,21 @@ function askAbout(drag) {
   if (drag.asking) return;
   drag.asking = true;
   const moment = drag.moment;
-  post("/api/preview", moveOf(drag)).then(
-    (answer) => heard(drag, { moment, answer }),
-    (error) => heard(drag, { moment, error }),
-  );
+  saysAsking(1);
+  post("/api/preview", moveOf(drag))
+    .then(
+      (answer) => heard(drag, { moment, answer }),
+      (error) => heard(drag, { moment, error }),
+    )
+    .finally(() => saysAsking(-1));
+}
+
+// While an ask is on its way, `.ce-app` has `data-asking`: once it has none, the answer for the
+// latest moment is drawn (an answer for an earlier one asks again before its ask is counted done).
+// The browser tests wait on it.
+function saysAsking(change) {
+  onItsWay += change;
+  app.toggleAttribute("data-asking", onItsWay > 0);
 }
 
 function heard(drag, got) {
