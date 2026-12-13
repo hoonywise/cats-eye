@@ -787,23 +787,38 @@ def retime_refusal(
     state: State, job_key: str, from_at: datetime, to_at: datetime, now: datetime, tz: tzinfo
 ) -> str | None:
     """Why the job's time `from_at` cannot become `to_at` from now on, as a change to its rule;
-    None when it can. Each time counts by its local clock time, to the minute. The job's days do
-    not count: the rule changes whatever day it is. The reasons are looked at in this order: a job
-    with no time of its own (as `move` says it), one that repeats, a `from_at` that is not one of
-    its times, a `to_at` already past, and a `to_at` that is one of its times already."""
+    None when it can. `from_at` is one of its times when it is the moment of one of them on its
+    own local day (`time_at`), so a time in the spring-forward gap is found at the minute it runs.
+    The job's days do not count: the rule changes whatever day it is. The reasons are looked at in
+    this order: a job with no time of its own (as `move` says it), one that repeats, a `from_at`
+    that is not one of its times, a `to_at` already past, and a `to_at` it has already."""
     refusal = _has_no_time(state, Request("save_job", job_key))
     if refusal is not None:
         return refusal
-    rule = state.jobs[job_key].start
+    job = state.jobs[job_key]
+    rule = job.start
     if not isinstance(rule, At):
         return "it repeats, so it has no set time to change"
-    if _local_clock(from_at, tz) not in rule.times:
+    if time_at(job, from_at, tz) is None:
         return "it has no run at that time"
     if to_at < now:
         return _TIME_PASSED
-    if _local_clock(to_at, tz) in rule.times:
+    # Taken when one of its times runs at that moment, and when its clock time is one of them:
+    # the rule holds clock times, and in the hour that comes twice a clock time has two moments.
+    if time_at(job, to_at, tz) is not None or _local_clock(to_at, tz) in rule.times:
         return _TIME_TAKEN
     return None
+
+
+def time_at(job: Job, moment: datetime, tz: tzinfo) -> time | None:
+    """The job's set time whose run on `moment`'s local day is at `moment`; None when there is
+    none, or the job has no set times. On an ordinary day that is the time with the moment's clock
+    time; a time in the spring-forward gap runs at the next minute that exists."""
+    rule = job.start
+    if not isinstance(rule, At):
+        return None
+    day = times.local_day(moment, tz)
+    return next((t for t in rule.times if times.local_to_utc(day, t, tz) == moment), None)
 
 
 def _has_no_time(state: State, req: Request) -> str | None:

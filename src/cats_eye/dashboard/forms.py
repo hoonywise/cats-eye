@@ -119,13 +119,18 @@ def retime_request(
 ) -> Request:
     """The job saved with its time `from_at` changed to `to_at` from now on: its entry
     (`rules.entry_of`, so it is left on or off as it is) with that one time replaced where it is
-    and the days kept. Refused with `rules.retime_refusal`'s reason. No `was` is sent: the entry
-    is made from the job as it is when it is sent."""
+    and the days kept. The time replaced is the one whose run is at `from_at` (`rules.time_at`):
+    a 02:30 dragged from its 3:00 run on the spring-forward day is 02:30. Refused with
+    `rules.retime_refusal`'s reason. No `was` is sent: the entry is made from the job as it is
+    when it is sent."""
     refusal = rules.retime_refusal(state, job_key, from_at, to_at, now, tz)
     if refusal is not None:
         raise Refused(refusal)
-    entry = rules.entry_of(state.jobs[job_key])
-    dragged, new = _clock(from_at, tz), _clock(to_at, tz)
+    job = state.jobs[job_key]
+    found = rules.time_at(job, from_at, tz)
+    assert found is not None  # retime_refusal refuses a from_at that is none of its times
+    entry = rules.entry_of(job)
+    dragged, new = found.strftime("%H:%M"), _clock(to_at, tz)
     start = entry["start"]
     entry["start"] = {**start, "at": [new if at == dragged else at for at in start["at"]]}
     return Request("save_job", job_key, {"job": entry, "new": False})

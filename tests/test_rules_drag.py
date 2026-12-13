@@ -1,7 +1,7 @@
 """The rules a drag on the page's timeline follows: the earliest time it may choose, and why a
 job's time cannot become another from now on."""
 
-from datetime import timedelta
+from datetime import date, timedelta
 
 import pytest
 
@@ -92,3 +92,32 @@ def test_the_reasons_are_checked_in_order():
     assert rules.retime_refusal(w.state, "a", local(9, 30), local(7), local(8), w.tz) == NO_RUN
     # Already past, and a time it has: already past.
     assert rules.retime_refusal(w.state, "a", local(15), local(9), local(9, 30), w.tz) == PASSED
+
+
+# Made-up days in LA when the clocks change: 2:00 becomes 3:00 on the first, 2:00 becomes 1:00
+# on the second.
+SPRING = date(2027, 3, 14)
+FALL = date(2026, 11, 1)
+
+
+def test_a_time_in_the_spring_forward_gap_is_found_by_its_moment():
+    """02:30 does not exist that day: its run is at 3:00, and that slot is its time."""
+    w = World(job("a", start=at("02:30", "15:00")), start=local(0, day=SPRING))
+    from_at, now = local(3, day=SPRING), local(1, day=SPRING)
+    assert rules.time_at(w.state.jobs["a"], from_at, w.tz) == at("02:30").times[0]
+    assert rules.retime_refusal(w.state, "a", from_at, local(4, day=SPRING), now, w.tz) is None
+
+
+def test_a_new_time_on_the_moment_of_a_time_in_the_gap_is_taken():
+    w = World(job("a", start=at("02:30", "09:00")), start=local(0, day=SPRING))
+    to_at, now = local(3, day=SPRING), local(1, day=SPRING)
+    assert rules.retime_refusal(w.state, "a", local(9, day=SPRING), to_at, now, w.tz) == ALREADY
+
+
+def test_a_new_time_whose_clock_time_it_has_is_taken_in_the_hour_that_comes_twice():
+    """The second 1:30 is another moment than its 1:30 run, but the rule holds clock times: it
+    would say 01:30 twice."""
+    w = World(job("a", start=at("01:30", "09:00")), start=local(0, day=FALL))
+    second_130 = local(1, 30, day=FALL) + timedelta(hours=1)
+    now = local(1, day=FALL)
+    assert rules.retime_refusal(w.state, "a", local(9, day=FALL), second_130, now, w.tz) == ALREADY

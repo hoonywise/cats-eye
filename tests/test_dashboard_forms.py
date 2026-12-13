@@ -5,7 +5,7 @@ import os
 import re
 from contextlib import closing
 from dataclasses import replace
-from datetime import timedelta
+from datetime import date, timedelta
 
 import pytest
 
@@ -462,6 +462,17 @@ def test_from_now_on_keeps_the_times_in_their_order_and_leaves_on_or_off_alone()
         **forms.entry_of(w.state.jobs["a"]),
         "start": {"at": ["16:00", "15:00"]},
     }
+
+
+def test_from_now_on_from_a_slot_in_the_spring_forward_gap_replaces_its_own_time():
+    """On a made-up spring-forward day in LA 02:30 does not exist, so its run is at 3:00. Dragged
+    from that slot, it is 02:30 that is replaced."""
+    spring = date(2027, 3, 14)
+    w = World(job("a", start=at("02:30", "15:00")), start=local(0, day=spring))
+    asked = forms.retime_request(
+        w.state, "a", local(3, day=spring), local(4, day=spring), local(1, day=spring), LA
+    )
+    assert asked.args["job"]["start"] == {"at": ["04:00", "15:00"]}
 
 
 @pytest.mark.parametrize(
