@@ -166,11 +166,38 @@ The page (`static/*.js`, templates)
 - The form sends the values box as it was loaded unless it was edited, ticks and typed shared things without repeats, and the tries and "counted from" as text fields. A refusal shows `mistakes`, one a line.
 
 Found by the review of pull request C (#8) and left for later (minor):
-- After "Do it" on an unchanged shared table the outcome says `The shared things are saved.`, though the preview said `Nothing would change.`.
-- With no shared things in the table, the form reads `It uses these shared things, one job at a time:  and a new one called`.
+- After "Do it" on an unchanged shared table the outcome says `The shared things are saved.`, though the preview said `Nothing would change.` (fixed in pull request D: it says `Nothing was changed.`).
+- With no shared things in the table, the form reads `It uses these shared things, one job at a time:  and a new one called` (fixed in pull request D: `It uses a shared thing, one job at a time, called`).
 - The password is put in the password store before the settings are saved, as `mail set` does.
 - A failed refresh after a successful mail save; `jobs load` asks the rules twice; `send_test` reads the settings twice; the edit page reads every job; the jobs list's "last" looks at ten runs by due time (an every-minute job running for more than ten minutes).
 - A removed job's pane shows its controls switched off (the owner's taste, left as built).
+
+## As built: pull request D
+
+This part was written before pull request D (#9) was merged. Where it differs from Tasks 20 and 21 below, it is what the code does.
+
+The rules (`rules.py`)
+- `rules.NEW_TIME_STEP_MIN` (5); `rules.earliest_new_time(now, tz)`: the first moment at or after `now` whose local clock is a whole step.
+- `rules.retime_refusal(state, job_key, from_at, to_at, now, tz)`: why a set time cannot change from now on, in this order: `_has_no_time`'s words; `it repeats, so it has no set time to change`; `it has no run at that time`; `that time has already passed`; `it already has a run at that time` (one of its times, by clock or by moment, or the start of another of today's runs to come).
+- `rules.time_at(job, moment, tz)`: the job's time whose run is at `moment`: among those, the one whose clock reads the moment first, then a time in the spring-forward gap (a 02:30 job runs at 3:00 that day).
+- `rules.clock_time`, `rules.NOT_A_TIME`: `move`'s reading of HH:MM, shared with the page's retime.
+- A save from the page (`save_job`) keeps the unused changes of the job for the times its new rule still has (`_for_times_kept`), but not a move onto one of the new rule's times today. `load_jobs` drops them all, as in stage 1.
+
+What a drag becomes (`dashboard/forms.py`, `dashboard/app.py`)
+- `forms.Refused`; `forms.move_request(job, from_at, to_at, now, tz)`: a `move` in clock times, refused with `forms.ONLY_TODAY` for a moment not on today and `forms.TWICE_TODAY` for the second copy of a repeated hour; seconds are dropped. `forms.retime_request(state, job_key, from_at, to_at, now, tz, to_time=None)`: a `save_job` with that one time replaced and `was` set; `to_time` (the time typed in the pane) is saved as typed. `forms.today_at(text, now, tz)`.
+- The page kind `retime` takes `from_at`/`to_at` (a drag) or `from`/`to` (the pane's Move dialog); `move` takes either too, never a mix. A moment more than 400 days from now is not a moment. The preview of a move or retime given as moments also answers `day` (the day as it would be, read in the same reading as the preview), `to_label` and `question` (`Move B from 10:00 AM to 11:50 AM?`).
+
+The day document (`dashboard/day.py`)
+- Each piece has `drag` (`from_at` its slot, `at` where it would now start, `min_at`, `step_s`) or `no_drag` (the sentence). Whether a run can move is the rules' answer (`runs_to_come_today`, `move_refusal`); `day.py` only chooses the sentence. A piece with no run whose time passed says `Its time has passed, so it cannot be moved.`
+
+The page (`static/drag.js`, `home.js`, `dialog.js`)
+- `home.js`: `pause()` holds only the timeline and the range buttons; the rest of the page keeps updating. `resume()` draws the latest day; `resumeWithNext()` keeps a done drag's preview until the next day comes; `drawPreview(day, range)` keeps the rows in their places; `drawActual(range)` draws the real day under a refused or failed preview.
+- `drag.js`: one preview ask on its way at a time, the latest moment asked when it returns; the moment follows the pointer that pressed (others are ignored; Escape stops the drag), never moves against it, and is the run's own `at` when the pointer is back within half a step. A drop waits for an ask on its way. `#pop` asks the question; after a refused "From now on", "Just today" is offered again (in the pane's dialog too).
+
+Found by the review of pull request D (#9) and left for later (minor):
+- After "Do it" on shared things already so, `Nothing was changed.` is judged before the send.
+- Each preview answer draws the whole timeline (rows compare once).
+- A save from the page also drops a move onto a new time whose own run was moved away today.
 
 ## Global Constraints
 
