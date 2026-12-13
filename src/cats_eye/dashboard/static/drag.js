@@ -9,8 +9,9 @@
 // cannot be dragged says why (`no_drag`) when pressed. Every word and time comes from the
 // documents or the page (home.html).
 //
-// While a run is dragged and while its question is open, the home page asks for no document
-// (`pause`); putting everything back draws the latest one again (`resume`).
+// While a run is dragged and while its question is open, the home page holds its timeline
+// (`pause`) and draws the rest of the page as ever; putting everything back draws the latest day
+// on the timeline again (`resume`).
 import { post } from "./api.js";
 import { failureWords, sentFailureWords, SENT } from "./dialog.js";
 import { make } from "./dom.js";

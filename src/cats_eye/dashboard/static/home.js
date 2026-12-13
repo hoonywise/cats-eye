@@ -10,9 +10,10 @@
 // the answers come from a later start of the dashboard (a new `boot`), which may be a new
 // version, the page reloads itself.
 //
-// While a run is dragged to a new time and while its question is open (drag.js), the page is
-// paused: it asks for no document, and the timeline shows the day as the dashboard says the drag
-// would leave it (`drawPreview`) until `resume` draws the latest document again.
+// While a run is dragged to a new time and while its question is open (drag.js), only the
+// timeline is held (`pause`): the page asks for its documents as ever and draws all the rest, and
+// the timeline shows the day as the dashboard says the drag would leave it (`drawPreview`) until
+// `resume` draws the latest document on it again.
 import { get } from "./api.js";
 import { reloadWhenFree, SENT } from "./dialog.js";
 import { askPane, choose, chosenJob, sync } from "./pane.js";
@@ -34,7 +35,8 @@ const pageBoot = bootMeta === null ? "" : bootMeta.content;
 let clock = null; // { now: the document's now, at: it in ms, since: performance.now() it came }
 let rangeChoice = savedRange();
 let dayFieldFilled = false;
-let paused = false; // a drag or its question is under way: see `pause`
+let paused = false; // a drag or its question is under way: the timeline is held (`pause`)
+let places = null; // while paused, each row's place in the timeline when the drag began
 
 function byId(id) {
   return document.getElementById(id);
@@ -245,15 +247,12 @@ async function update() {
   try {
     doc = await get(source);
   } catch (error) {
-    if (!paused) {
-      shownText = "";
-      drawUnanswered(error);
-    }
+    shownText = "";
+    drawUnanswered(error);
     await paneAsked;
     return;
   }
-  // An answer that comes while the page is paused is not drawn: `resume` asks again.
-  if (!paused) drawDay(doc, performance.now());
+  drawDay(doc, performance.now());
   await paneAsked;
 }
 
@@ -277,10 +276,17 @@ function drawDay(doc, came) {
     if (done === false) shownText = ""; // drawn again with the next answer, as it is
     return done;
   });
-  part("ranges", doc.ranges.map((range) => [range.id, range.label]), () => drawRanges(doc));
-  updateTimeline(doc);
+  if (!paused) drawTimelinePart(doc, false); // held: `resume` draws the latest
   // A list left as it is never loses a click on one of its links.
   part("jobs", doc.jobs, () => drawJobs(doc.jobs));
+}
+
+// The range buttons and the timeline. `whole`: all of the timeline is drawn again, as its rows
+// may be a preview's.
+function drawTimelinePart(doc, whole) {
+  part("ranges", doc.ranges.map((range) => [range.id, range.label]), () => drawRanges(doc));
+  if (whole) drawTimeline(doc);
+  else updateTimeline(doc);
 }
 
 // One ask at a time, every EVERY_MS (`everyMs`); `refresh` asks at once, or as soon as the ask
@@ -292,7 +298,6 @@ let again = false;
 async function keepUpdating() {
   window.clearTimeout(timer);
   timer = null;
-  if (paused) return; // `resume` asks
   if (asking) {
     again = true;
     return;
@@ -305,7 +310,7 @@ async function keepUpdating() {
     asking = false;
     const wait = again ? 0 : Math.max(0, everyMs() - (performance.now() - began));
     again = false;
-    if (!paused) timer = window.setTimeout(keepUpdating, wait);
+    timer = window.setTimeout(keepUpdating, wait);
   }
 }
 
@@ -318,45 +323,49 @@ function holdRanges(held) {
   for (const button of byId("ranges").children) button.disabled = held;
 }
 
-// No document is asked for or drawn until `resume`: a new width does not draw the day over the
-// preview, and the once-a-second tick only moves the now line. The range buttons wait too (a click on a disabled
-// button does nothing), so the one pressed always matches what is drawn.
+// The timeline is held until `resume`: the documents are still asked for and drawn, all but the
+// timeline; a new width does not draw the day over the preview, and the once-a-second tick only
+// moves the now line. The range buttons wait too (a click on a disabled button does nothing), so
+// the one pressed always matches what is drawn. The rows keep the places they have now.
 export function pause() {
+  if (paused) return;
   paused = true;
+  places = new Map((shown?.rows ?? []).map((row, index) => [row.key, index]));
   holdRanges(true);
-  window.clearTimeout(timer);
-  timer = null;
 }
 
-// The preview ends: the latest document is drawn again, all of it (the rows the timeline keeps
-// are the preview's), and the documents are asked for at once.
+// The preview ends: the latest document is drawn on the timeline again, all of it (the rows the
+// timeline keeps are the preview's), and the documents are asked for at once.
 export function resume() {
   paused = false;
+  places = null;
   holdRanges(false);
-  if (shown !== null) drawTimeline(shown);
+  if (shown !== null) drawTimelinePart(shown, true);
   keepUpdating();
 }
 
-// Draws `day`, a day as a change would leave it, in place of the day, in `range`: the hours that
-// were shown when the drag began, so the run dragged stays under the pointer.
-//
-// The rows keep the places they had in the day drawn before (the document orders them by their
-// first entry, so a run dragged past another job's would move its row under the pointer); a row
-// that was not there goes after the others, in the preview's order.
-export function drawPreview(day, range) {
-  const places = new Map(shown.rows.map((row, index) => [row.key, index]));
+// `day` with its rows in the places they had when the drag began (the document orders them by
+// their first entry, so a run dragged past another job's would move its row under the pointer); a
+// row that was not there goes after the others, in the day's order. Only `range` is offered.
+function inPlaces(day, range) {
   const placeOf = (row) => places.get(row.key) ?? places.size;
   const rows = day.rows.map((row, index) => ({ row, index }));
   rows.sort((a, b) => placeOf(a.row) - placeOf(b.row) || a.index - b.index);
-  const ordered = { ...day, rows: rows.map((found) => found.row), ranges: [range] };
-  draw(byId("timeline"), ordered, range.id, pageNow());
+  return { ...day, rows: rows.map((found) => found.row), ranges: [range] };
+}
+
+// Draws `day`, a day as a change would leave it, in place of the day, in `range`: the hours that
+// were shown when the drag began, so the run dragged stays under the pointer. The rows keep their
+// places (`inPlaces`).
+export function drawPreview(day, range) {
+  draw(byId("timeline"), inPlaces(day, range), range.id, pageNow());
   markChosen();
 }
 
-// Draws the day as it is, in `range`, in place of a preview: a time the drag is refused for shows
-// no day. The page stays paused.
+// Draws the latest day as it is, in `range`, in place of a preview: a time the drag is refused for
+// shows no day. The rows keep their places, and the timeline stays held.
 export function drawActual(range) {
-  draw(byId("timeline"), { ...shown, ranges: [range] }, range.id, pageNow());
+  draw(byId("timeline"), inPlaces(shown, range), range.id, pageNow());
   markChosen();
 }
 

@@ -439,24 +439,70 @@ def test_a_press_that_does_not_move_opens_the_pane_and_a_drag_does_not(served_fo
     expect(page.locator(".ce-app")).not_to_have_class(re.compile(r"\bpreviewing\b"))
 
 
-def test_the_day_is_not_asked_for_while_dragging_or_asking(served_for_drag, page, let_go):
+def test_the_day_is_asked_for_while_dragging_but_not_drawn_on_the_timeline(
+    served_for_drag, page, let_go
+):
+    """The page keeps asking for the day while a run is dragged and while its question is open;
+    the timeline keeps the preview, so B stays where it was dropped."""
     url, _, _ = served_for_drag
     paced(page, url, 200)
     page.goto(url)
     page.wait_for_selector(B_BAR)
+    before = page.locator(B_BAR).bounding_box()["x"]
     asked: list[str] = []
     page.on("request", lambda sent: asked.append("day") if is_day(sent) else None)
     drag(page, B_BAR, 97)
     page.wait_for_selector(".ce-app.previewing")
-    page.wait_for_timeout(300)  # an ask already on its way when the drag began has come back
+    dropped = page.locator(B_BAR).bounding_box()["x"]
+    assert dropped > before + 50
     asked.clear()
     page.wait_for_timeout(1000)
-    assert asked == []  # while dragging
+    assert asked  # while dragging
+    assert page.locator(B_BAR).bounding_box()["x"] == dropped
     drop(page)
+    asked.clear()
     page.wait_for_timeout(1000)
-    assert asked == []  # while the question is open
-    with page.expect_request(is_day, timeout=1000):
-        page.locator("#pop").get_by_role("button", name="Cancel").click()
+    assert asked  # while the question is open
+    assert page.locator(B_BAR).bounding_box()["x"] == dropped
+    page.locator("#pop").get_by_role("button", name="Cancel").click()
+    page.wait_for_selector(".ce-app:not(.previewing)")
+    assert abs(page.locator(B_BAR).bounding_box()["x"] - before) < 1
+
+
+def test_a_job_chosen_while_the_question_is_open_shows_its_pane(served_for_drag, page):
+    url, _, _ = served_for_drag
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    drag(page, B_BAR, 97)
+    page.wait_for_selector(".ce-app.previewing")
+    drop(page)
+    page.locator("#jobs tr[data-job=a] button").click()
+    expect(page.locator("#pane-name")).to_have_text("A")
+    expect(page.locator("#pane-head-act")).to_be_visible()
+    expect(page.locator("button[data-control=stop]")).to_be_enabled()  # A is running
+    expect(page.locator("#pop")).to_be_visible()
+    expect(page.locator(".ce-app")).to_have_class(re.compile(r"\bpreviewing\b"))
+
+
+def test_a_change_sent_while_the_question_is_open_is_drawn_in_the_job_list(served_for_drag, page):
+    """D's pane is open when B is dragged; D is turned off from it while the question is open.
+    The job list, behind the pane, says so at once."""
+    url, _, _ = served_for_drag
+    page.goto(url)
+    page.locator("#jobs tr[data-job=d] button").click()
+    expect(page.locator("#pane-switch")).to_be_enabled()
+    on_or_off = page.locator("#jobs tr[data-job=d] td").nth(4)
+    expect(on_or_off).to_have_text("on")
+    drag(page, B_BAR, 97)
+    page.wait_for_selector(".ce-app.previewing")
+    drop(page)
+    page.locator("#pane-switch").click()
+    dialog = page.locator("dialog[open]")
+    dialog.get_by_role("button", name="Do it").click()
+    dialog.get_by_role("button", name="Close").click()
+    expect(on_or_off).to_have_text("off")
+    expect(page.locator("#pop")).to_be_visible()
+    expect(page.locator(".ce-app")).to_have_class(re.compile(r"\bpreviewing\b"))
 
 
 def test_a_moment_reached_while_an_ask_is_on_its_way_is_asked_when_it_is_answered(
