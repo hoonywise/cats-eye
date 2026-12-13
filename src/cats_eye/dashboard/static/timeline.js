@@ -119,8 +119,9 @@ export function update(root, doc, rangeId, nowMs) {
   const made = [];
   const rows = doc.rows.map((row) => {
     const same = kept.get(row.key);
-    if (same !== undefined && JSON.stringify(same.doc) === JSON.stringify(row)) return same;
-    const fresh = jobRow(row, range, nowMs, now);
+    const text = JSON.stringify(row); // each row of a document is turned into text once
+    if (same !== undefined && same.text === text) return same;
+    const fresh = jobRow(row, range, nowMs, now, text);
     made.push(fresh);
     return fresh;
   });
@@ -164,7 +165,7 @@ function follow(root, shown, nowMs, rows) {
       moved.push(row);
     } else {
       // A mark came into the hours shown or left them: the row is made again.
-      const fresh = jobRow(row.doc, shown.range, nowMs, now);
+      const fresh = jobRow(row.doc, shown.range, nowMs, now, row.text);
       shown.rows[shown.rows.indexOf(row)] = fresh;
       const focused = document.activeElement;
       root.replaceChild(fresh.drawn, row.drawn);
@@ -222,8 +223,9 @@ function hours(range) {
 // and where the label begins: `gap` pixels after the place `at` (0 to 100) where its last mark
 // ends, or nowhere yet (`at` null) for a piece with no marks. `placeLabels` places the labels once
 // the row is laid out. `doc` is the row's part of the document as it was drawn, and `moves`
-// says something in it is placed at "now".
-function jobRow(row, range, nowMs, now) {
+// says something in it is placed at "now". `text` is the row's part as text, which a new document's
+// is compared with.
+function jobRow(row, range, nowMs, now, text = JSON.stringify(row)) {
   const name = make("div", "ce-name");
   const called = make("button", "ce-job", row.name); // opens the job's pane, from the keyboard too
   called.type = "button";
@@ -258,7 +260,7 @@ function jobRow(row, range, nowMs, now) {
       piece.label_at === "now" ||
       piece.marks.some((mark) => mark.start === "now" || mark.end === "now"),
   );
-  return { key: row.key, doc: row, drawn, track, nowLine, pieces, moves };
+  return { key: row.key, doc: row, text, drawn, track, nowLine, pieces, moves };
 }
 
 // The marks of a piece that are drawn, each with the mark after it in the piece: those inside the
