@@ -82,25 +82,31 @@ export async function failureWords(error) {
   return byId("ask-restarted").textContent;
 }
 
-// The same for the request that makes the change itself, as lines: with no answer to it, not even
-// a refusal, the change may still be made, and the dialog's sentence for that comes first.
+// Whether a failed request got no answer at all, not even a refusal: when it was the request that
+// makes the change, the change may still be made.
+function noAnswer(error) {
+  return !error.answered && error.status === 0;
+}
+
+// The same for the request that makes the change itself, as lines: with no answer to it
+// (`noAnswer`), the dialog's sentence that the change may still be made comes first.
 export async function sentFailureWords(error) {
   const words = await failureWords(error);
-  if (error.answered || error.status !== 0) return [words];
+  if (!noAnswer(error)) return [words];
   return [byId("ask-unsure").textContent, words];
 }
 
 // Says why a request failed: the dashboard has restarted, the change may have been made, or the
 // failure's own sentence, which `buttons` follow (Close unless given). Nothing, when the dialog
-// was closed meanwhile. `sent`: the failed ask was the request itself; with no answer to it, not
-// even a refusal, the change may be made.
+// was closed meanwhile. `sent`: the failed ask was the request itself; with no answer to it
+// (`noAnswer`), the change may be made.
 async function sayFailed(error, isClosed, { sent = false, buttons = ["ask-close"] } = {}) {
   const restarted = await restartedBy(error);
   if (isClosed()) return;
   if (restarted) {
     reloadOnClose = true;
     showOnly("ask-restarted", "ask-close");
-  } else if (sent && !error.answered && error.status === 0) {
+  } else if (sent && noAnswer(error)) {
     showOnly("ask-unsure", "ask-close");
   } else {
     byId("ask-failed").textContent = error.message;
