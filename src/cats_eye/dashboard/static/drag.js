@@ -76,6 +76,7 @@ function hideBubble() {
 
 // The reason a piece cannot be dragged, above the place pressed, for a moment.
 function hint(event, reason) {
+  bubble.removeAttribute("aria-live"); // a status: the reason is read out
   bubbleSays(reason);
   placeBubble(event.clientX, event.target.getBoundingClientRect().top - ABOVE_PX);
   window.clearTimeout(hintTimer);
@@ -156,6 +157,7 @@ function follow(event) {
     drag.moved = true;
     pause();
     hideBubble();
+    bubble.setAttribute("aria-live", "off"); // not read out at every step: the question is
     document.body.classList.add("dragging");
   }
   drag.x = event.clientX;

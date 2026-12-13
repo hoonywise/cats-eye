@@ -311,6 +311,33 @@ def test_the_hours_shown_cannot_change_while_a_drag_is_previewed(served_for_drag
     expect(chips.last).to_have_attribute("aria-pressed", "true")
 
 
+def test_a_screen_reader_is_not_told_every_step_of_a_drag(served_for_drag, page):
+    """The bubble is a status for the reason a piece cannot be dragged; while dragging it is not
+    read out, and the question that takes the focus is."""
+    url, _, _ = served_for_drag
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    bubble = page.locator("#bubble")
+    expect(bubble).to_have_attribute("role", "status")
+    box = page.locator(C_BAR).bounding_box()
+    assert box is not None
+    page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    expect(bubble).to_have_text(re.compile(r"^It starts after B"), use_inner_text=True)
+    assert bubble.get_attribute("aria-live") is None  # a status is read out
+    expect(bubble).to_be_hidden(timeout=5000)
+    drag(page, B_BAR, 97)
+    page.wait_for_selector(".ce-app.previewing")
+    expect(bubble).to_be_visible()
+    expect(bubble).to_have_attribute("aria-live", "off")
+    drop(page)
+    expect(page.locator("#pop-today")).to_be_focused()
+    page.keyboard.press("Escape")
+    page.wait_for_selector(".ce-app:not(.previewing)")
+    page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    expect(bubble).to_have_text(re.compile(r"^It starts after B"), use_inner_text=True)
+    assert bubble.get_attribute("aria-live") is None
+
+
 def test_a_drag_sent_with_no_answer_says_the_change_may_still_be_made(
     served_for_drag, page, let_go
 ):
