@@ -16,7 +16,7 @@ from typing import Any
 
 from cats_eye import durations, forecast, rules, store, times, today
 from cats_eye.clock import show_day, show_time, to_text
-from cats_eye.model import ACTIVE, WORDS, After, Every, Job, Run, RunState, State, Try
+from cats_eye.model import ACTIVE, WORDS, After, At, Every, Job, Run, RunState, State, Try
 
 SYMBOLS = {
     "succeeded": "✓",
@@ -243,10 +243,14 @@ def _movable(
     state: State | None, key: str, now: datetime, tz: tzinfo
 ) -> Mapping[datetime, datetime]:
     """The slots of the job's runs that can be moved, each with the moment its run would start,
-    as the rules say: those still to come today (`rules.runs_to_come_today`) when a run of the job
-    can be moved at all (`rules.move_refusal`). Empty on a day other than today, which has no
+    as the rules say: those still to come today (`rules.runs_to_come_today`), worked out once and
+    only for a job that starts at set times, which is the one `rules.move_refusal` lets move when
+    it has a run left. Empty for any other job, and on a day other than today, which has no
     state."""
-    if state is None or rules.move_refusal(state, key, now, tz) is not None:
+    if state is None:
+        return {}
+    job = state.jobs.get(key)
+    if job is None or not isinstance(job.start, At):
         return {}
     return rules.runs_to_come_today(state, key, now, tz)
 
