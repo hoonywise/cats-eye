@@ -94,6 +94,13 @@ function drawMissing(sentence) {
   byId("pane-cols").hidden = true;
 }
 
+// Hides or shows the element; hiding it with the focus inside, the focus goes to the job's name,
+// not to the top of the page.
+function hideKeepingFocus(element, hidden) {
+  if (hidden && element.contains(document.activeElement)) byId("pane-name").focus();
+  element.hidden = hidden;
+}
+
 function part(name, value, drawer) {
   drawPart(drawn, name, value, drawer);
 }
@@ -101,7 +108,7 @@ function part(name, value, drawer) {
 function drawPane(doc) {
   shown = doc;
   byId("pane-error").hidden = true;
-  byId("pane-head-act").hidden = doc.removed !== null;
+  hideKeepingFocus(byId("pane-head-act"), doc.removed !== null);
   byId("pane-cols").hidden = false;
   part("name", doc.name, (name) => {
     byId("pane-name").textContent = name;
@@ -156,7 +163,7 @@ function drawControls(controls) {
     act.querySelector(".ce-why").textContent = control.off ?? "";
     for (const field of act.querySelectorAll("input, select")) field.disabled = button.disabled;
   }
-  byId("pane-today-col").hidden = !anyShown;
+  hideKeepingFocus(byId("pane-today-col"), !anyShown);
   byId("pane-cols").classList.toggle("ce-two", !anyShown);
 }
 

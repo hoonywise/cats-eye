@@ -386,6 +386,30 @@ def test_a_removed_jobs_run_can_be_stopped_until_it_ends(served, page):
     expect(page.locator("#pane-cols")).to_have_class(re.compile(r"\bce-two\b"))
 
 
+def test_the_focus_stays_in_the_pane_when_the_column_holding_it_goes(served, page):
+    """Stop has the focus, as the dialog leaves it, when the removed job's run ends: the column
+    goes, and the focus moves to the job's name, not to the top of the page."""
+    url, _, home = served
+    with closing(db.connect(home)) as conn:
+        removed(conn, "refresh", local(9, 30))
+    open_pane(page, url, "refresh")
+    page.locator("#pane-cols button[data-control=stop]").focus()
+    ended_elsewhere(home, "refresh", local(9, 30))
+    expect(page.locator("#pane-today-col")).to_be_hidden(timeout=10_000)
+    expect(page.locator("#pane-name")).to_be_focused()
+
+
+def test_the_focus_stays_in_the_pane_when_the_switch_goes(served, page):
+    """The switch has the focus when the job is removed: the focus moves to the job's name."""
+    url, _, home = served
+    open_pane(page, url, "build")
+    page.locator("#pane-switch").focus()
+    with closing(db.connect(home)) as conn:
+        removed(conn, "build", local(9, 30))
+    expect(page.locator("#pane-head-act")).to_be_hidden(timeout=10_000)
+    expect(page.locator("#pane-name")).to_be_focused()
+
+
 def test_the_next_job_after_a_removed_one_has_its_whole_pane(served, page):
     """From a removed job's pane to another job's: the switch, the column and "How it starts"
     come back."""

@@ -139,10 +139,6 @@ def _controls(
     is Run now, shown when the job's run that ended last (by its end, then its id) failed or
     timed out: a run due later can end first, dropped while an earlier one still went. A removed
     job shows Stop alone, and only when the rules accept it: the rest it can no longer do."""
-    if removed:
-        stops = rules.request(state, Request("stop", key), now, tz, live=live)[1] is None
-        kinds = ("run_now", "rerun", "skip", "move", "stop", "on", "off")
-        return {kind: _control(kind == "stop" and stops, None) for kind in kinds}
     off = {kind: rules.request(state, Request(kind, key), now, tz, live=live)[1] for kind in _ASKED}
     latest = max(
         (run for run in recent if run.state not in ACTIVE),
@@ -150,7 +146,7 @@ def _controls(
         default=None,
     )
     failed = latest is not None and latest.state in rules.FAILED
-    return {
+    controls = {
         "run_now": _control(True, off["run_now"]),
         "rerun": _control(failed, off["run_now"]),
         "skip": _control(True, off["skip"]),
@@ -159,6 +155,10 @@ def _controls(
         "on": _control(not on, off["on"]),
         "off": _control(on, off["off"]),
     }
+    if removed:
+        stops = off["stop"] is None
+        return {kind: _control(kind == "stop" and stops, None) for kind in controls}
+    return controls
 
 
 def _control(shown: bool, off: str | None) -> dict[str, Any]:

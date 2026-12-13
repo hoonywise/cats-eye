@@ -453,6 +453,16 @@ def test_a_removed_job_says_when_it_was_removed_and_offers_nothing_to_do(home):
     assert doc["rules"][0]["label"] == "When" and doc["runs"]  # what it did stays
 
 
+def test_a_removed_job_has_the_same_controls_as_any_job(home):
+    """The page looks each control up by name: a removed job's pane names every one, too."""
+    conn = morning_in_the_database(home)
+    existing = pane.document(conn, "download", local(9, 30), LA, live=True)
+    removed(conn, "build", local(9, 30))
+    gone = pane.document(conn, "build", local(9, 31), LA, live=True)
+    assert existing is not None and gone is not None
+    assert list(gone["controls"]) == list(existing["controls"])
+
+
 def test_a_removed_job_whose_last_run_failed_has_no_run_again(home):
     w = World(job("build", start=at("08:45")), job("hand"), start=local(8))
     w.to(local(8, 50))
