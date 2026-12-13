@@ -350,13 +350,14 @@ def test_the_day_is_not_asked_for_while_dragging_or_asking(served_for_drag, page
         page.locator("#pop").get_by_role("button", name="Cancel").click()
 
 
-def test_only_the_answer_to_the_latest_ask_is_drawn(served_for_drag, page, let_go):
-    """The first ask's answer is held back until a later one has been drawn: it comes too late
-    to be drawn."""
+def test_a_moment_reached_while_an_ask_is_on_its_way_is_asked_when_it_is_answered(
+    served_for_drag, page, let_go
+):
+    """The first ask's answer is held back while the pointer goes on: no other ask is sent until
+    it comes, and then the one ask sent is for the latest moment."""
     url, _, _ = served_for_drag
     held: list[Route] = []
     asks: list[str] = []
-    answers: list[str] = []
 
     def answer(route: "Route") -> None:
         if not held:
@@ -364,29 +365,37 @@ def test_only_the_answer_to_the_latest_ask_is_drawn(served_for_drag, page, let_g
         else:
             route.continue_()
 
-    def previewed(path: str) -> bool:
-        return urlparse(path).path == "/api/preview"
+    def asked(sent: "Request") -> None:
+        if urlparse(sent.url).path == "/api/preview":
+            body = sent.post_data_json
+            assert body is not None
+            asks.append(body["args"]["to_at"])
 
     page.route("**/api/preview", answer)
-    page.on("request", lambda sent: asks.append("ask") if previewed(sent.url) else None)
-    page.on("response", lambda got: answers.append("ok") if previewed(got.url) else None)
+    page.on("request", asked)
     page.goto(url)
     page.wait_for_selector(B_BAR)
-    drag(page, B_BAR, 97)
-    for _ in range(200):  # every ask but the first has its answer
-        if len(asks) > 1 and len(answers) == len(asks) - 1:
+    box = page.locator(B_BAR).bounding_box()
+    assert box is not None
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x + 97, y, steps=10)
+    for _ in range(200):
+        if held:
             break
         page.wait_for_timeout(25)
-    assert held and len(answers) == len(asks) - 1
-    page.wait_for_selector(".ce-app.previewing")
-    said = page.locator("#bubble").inner_text()
+    page.wait_for_timeout(200)
+    assert held and len(asks) == 1  # the pointer has gone on, and nothing else is asked
+    page.mouse.move(x + 2 * hour_width(page), y, steps=10)
+    page.wait_for_timeout(200)
+    assert len(asks) == 1
     with page.expect_response("**/api/preview"):
         held[0].continue_()
-    page.wait_for_timeout(200)
-    assert page.locator("#bubble").inner_text() == said
+    expect(page.locator("#bubble")).to_have_text(re.compile(r"^12:00 PM · "), use_inner_text=True)
+    assert len(asks) == 2 and asks[1].endswith("T20:00:00Z")
     drop(page)
-    asked = page.locator("#pop-question").inner_text()
-    assert dropped_at(asked) == clock_time(said.split(" · ")[0])
+    assert page.locator("#pop-question").inner_text() == "Move B from 10:00 AM to 12:00 PM?"
 
 
 def row_order(page: "Page") -> list[str]:
@@ -410,6 +419,48 @@ def test_rows_keep_their_places_while_a_drag_is_previewed(served_for_drag, page)
     assert row_order(page) == before
     page.locator("#pop").get_by_role("button", name="Cancel").click()
     page.wait_for_selector(".ce-app:not(.previewing)")
+
+
+def test_a_drag_keeps_one_preview_ask_on_its_way_at_a_time(served_for_drag, page, let_go):
+    """Each answer is held for a moment, and the mouse moves in many steps meanwhile: no more than
+    one ask is on its way at any time, and the last moment is still the one asked about."""
+    url, _, home = served_for_drag
+    sent: list[Request] = []
+    ended: list[Request] = []
+    on_its_way: list[int] = []  # how many were on their way as each ask was sent
+
+    def slow(route: "Route") -> None:
+        page.wait_for_timeout(80)
+        route.continue_()
+
+    def asked(request: "Request") -> None:
+        if urlparse(request.url).path == "/api/preview":
+            sent.append(request)
+            on_its_way.append(len(sent) - len(ended))
+
+    def over(request: "Request") -> None:
+        if urlparse(request.url).path == "/api/preview":
+            ended.append(request)
+
+    page.route("**/api/preview", slow)
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    page.on("request", asked)
+    page.on("requestfinished", over)
+    page.on("requestfailed", over)
+    box = page.locator(B_BAR).bounding_box()
+    assert box is not None
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x + 1.5 * hour_width(page), y, steps=30)  # 10:00 to 11:30
+    expect(page.locator("#bubble")).to_have_text(re.compile(r"^11:30 AM · "), use_inner_text=True)
+    assert len(sent) >= 2 and max(on_its_way) == 1
+    drop(page)
+    assert page.locator("#pop-question").inner_text() == "Move B from 10:00 AM to 11:30 AM?"
+    page.locator("#pop").get_by_role("button", name="Cancel").click()
+    page.wait_for_selector(".ce-app:not(.previewing)")
+    assert requests_made(home) == 0
 
 
 # ---------------------------------------------------------------- the button that does the same

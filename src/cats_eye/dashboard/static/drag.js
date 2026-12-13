@@ -3,9 +3,9 @@
 // is drawn (`drag.at`) plus how far the pointer has moved, turned into time by the hours shown,
 // rounded to 5 minutes, never before `drag.min_at` and never after the last 5 minutes of those
 // hours. Each new moment is asked of the dashboard (POST /api/preview), and the day its answer
-// carries is drawn as a preview, with a bubble that says the time and the run's words; only the
-// answer to the latest ask is drawn. Let go, the page asks the answer's question, "just today or
-// from now on", and sends what is chosen. A piece that cannot be dragged says why (`no_drag`)
+// carries is drawn as a preview, with a bubble that says the time and the run's words; one ask is
+// on its way at a time, and the next is for the latest moment. Let go, the page asks the answer's
+// question, "just today or from now on", and sends what is chosen. A piece that cannot be dragged says why (`no_drag`)
 // when pressed. Every word and time comes from the documents or the page (home.html).
 //
 // While a run is dragged and while its question is open, the home page asks for no document
@@ -140,9 +140,9 @@ function press(event) {
     latest: (Math.ceil(end / STEP_MS) - 1) * STEP_MS, // the last 5 minutes before the end
     moved: false,
     moment: at,
-    asks: 0, // the number of the latest ask
-    heard: false, // an answer to the latest ask at its time has come
-    answer: null, // that answer: { number, answer } or { number, error }
+    asking: false, // an ask is on its way: no other is sent until it is answered
+    heard: false, // an answer has come
+    answer: null, // the latest: { moment, answer } or { moment, error }, for the moment asked
     dropped: false,
   };
 }
@@ -171,20 +171,28 @@ function placeBubbleOver(drag) {
   if (track) placeBubble(drag.x, track.getBoundingClientRect().top - ABOVE_PX);
 }
 
-// What the move to the drag's moment would do: the answer is drawn if it is still the latest.
+// What the move to the drag's moment would do. One ask is on its way at a time: a moment reached
+// meanwhile is only remembered (`drag.moment`), and the answer to the ask on its way asks about
+// the latest moment when it is not the one answered.
 function askAbout(drag) {
-  drag.asks += 1;
-  const number = drag.asks;
+  if (drag.asking) return;
+  drag.asking = true;
+  const moment = drag.moment;
   post("/api/preview", moveOf(drag)).then(
-    (answer) => heard(drag, { number, answer }),
-    (error) => heard(drag, { number, error }),
+    (answer) => heard(drag, { moment, answer }),
+    (error) => heard(drag, { moment, error }),
   );
 }
 
 function heard(drag, got) {
-  if (drag !== dragged || got.number !== drag.asks) return; // a later ask, or the drag has ended
+  if (drag !== dragged) return; // the drag has ended
+  drag.asking = false;
   drag.heard = true;
   drag.answer = got;
+  const stale = got.moment !== drag.moment;
+  if (stale) askAbout(drag);
+  // Let go, the question must name the time it was let go at: that answer is waited for.
+  if (stale && drag.dropped) return;
   if (got.error !== undefined) {
     bubbleSays(got.error.message);
   } else if (got.answer.refusal !== null) {
@@ -215,14 +223,15 @@ function letGo(event) {
 }
 
 // Let go where it started, or with a refusal, or before any answer: everything is put back. With
-// the latest ask still unanswered, its answer settles it. Otherwise the question is asked.
+// no answer yet for the moment it was let go at, that answer settles it. Otherwise the question is
+// asked.
 function settle(drag) {
   if (drag.moment === drag.at || !drag.heard) {
     putBack();
     return;
   }
   const got = drag.answer;
-  if (got.number !== drag.asks) return;
+  if (got.moment !== drag.moment) return;
   if (got.error !== undefined || got.answer.refusal !== null) {
     putBack();
     return;
