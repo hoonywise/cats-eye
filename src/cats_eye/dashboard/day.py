@@ -130,7 +130,7 @@ def _document(
         by_job.setdefault(entry.job_key, []).append(entry)
     rows: list[dict[str, Any]] = []
     moments = [now] if is_today else []
-    earliest = to_text(rules.earliest_new_time(now, tz))
+    earliest = to_text(rules.earliest_new_time(now, tz)) if is_today else None  # none to drag
     for key in sorted(by_job, key=lambda key: _earliest(by_job[key][0], now)):
         job = jobs.get(key) or store.get_job(conn, key)  # a removed job keeps its row
         movable = _movable(state, key, now, tz)
@@ -260,14 +260,15 @@ def _drag(
     job: Job | None,
     names: Mapping[str, str],
     movable: Mapping[datetime, datetime],
-    earliest: str,
+    earliest: str | None,
 ) -> dict[str, Any]:
     """`drag` when the piece can be dragged to a new time: the slot a move or a new time from now
     on takes it from (for a run moved today, its first time, not its new one), the moment its run
-    would now start (`at`: its new time, for a run moved today), and the earliest time it may go
-    to. Else `no_drag`, the sentence that says why not. A run that has ended, is running or waits
-    cannot be moved; a run still to come can be when the job starts at set times and its slot is
-    one the rules can move (`movable`)."""
+    would now start (`at`: its new time, for a run moved today), the earliest time it may go to
+    (None only on a day other than today, which has nothing `movable`), and the step its new time
+    goes in (`rules.NEW_TIME_STEP_MIN`, in seconds). Else `no_drag`, the sentence that says why
+    not. A run that has ended, is running or waits cannot be moved; a run still to come can be
+    when the job starts at set times and its slot is one the rules can move (`movable`)."""
     run, item = entry.run, entry.item
     if run is not None:
         if run.state not in ACTIVE:
@@ -280,7 +281,10 @@ def _drag(
         return {"no_drag": REPEATS}
     if item is not None and item.slot is not None and item.slot in movable:
         at = to_text(movable[item.slot])
-        return {"drag": {"from_at": to_text(item.slot), "at": at, "min_at": earliest}}
+        step_s = rules.NEW_TIME_STEP_MIN * 60
+        return {
+            "drag": {"from_at": to_text(item.slot), "at": at, "min_at": earliest, "step_s": step_s}
+        }
     return {"no_drag": TIME_PASSED}
 
 

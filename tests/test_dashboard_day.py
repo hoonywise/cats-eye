@@ -2,7 +2,7 @@ import itertools
 import sqlite3
 import time as timer
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime, tzinfo
 
 import pytest
 
@@ -816,7 +816,7 @@ def test_what_can_be_dragged_and_why_not(home):
         for row in doc["rows"]
     }
     assert drag["a"] == [(None, "Already running. You can stop it, but not move it.")]
-    assert drag["b"] == [({"from_at": t(10), "at": t(10), "min_at": t(8, 10)}, None)]
+    assert drag["b"] == [({"from_at": t(10), "at": t(10), "min_at": t(8, 10), "step_s": 300}, None)]
     assert drag["c"] == [(None, "It starts after B, so it follows that job. Drag B instead.")]
     assert drag["d"][0][1].startswith("It repeats, so it has no set time to drag.")
 
@@ -837,7 +837,9 @@ def test_min_at_is_the_next_five_minutes(home):
     w = a_drag_world()
     w.to(local(8, 12, 30))
     doc = day.document(saved(home, w, DRAG_USUAL), local(8, 12, 30), LA)
-    assert drags_of(doc)["b"] == [({"from_at": t(10), "at": t(10), "min_at": t(8, 15)}, None)]
+    assert drags_of(doc)["b"] == [
+        ({"from_at": t(10), "at": t(10), "min_at": t(8, 15), "step_s": 300}, None)
+    ]
 
 
 def test_an_ended_and_a_waiting_piece_say_why(home):
@@ -867,6 +869,25 @@ def test_every_piece_of_an_earlier_day_has_ended(home):
     assert pieces and {p.get("no_drag") for p in pieces} == {ALREADY_DONE}
 
 
+def test_the_earliest_new_time_is_worked_out_only_for_today(home, monkeypatch):
+    """An earlier day has nothing to drag: its document does not work out the earliest time."""
+    w = a_drag_world()
+    w.to(local(23, 59))
+    conn = saved(home, w, DRAG_USUAL)
+    asked: list[datetime] = []
+    worked_out = rules.earliest_new_time
+
+    def earliest(now: datetime, tz: tzinfo) -> datetime:
+        asked.append(now)
+        return worked_out(now, tz)
+
+    monkeypatch.setattr(rules, "earliest_new_time", earliest)
+    day.document(conn, local(9, day=WED), LA, TUE)
+    assert asked == []
+    day.document(conn, local(9, day=WED), LA)
+    assert asked == [local(9, day=WED)]
+
+
 def test_a_day_as_it_would_be(home):
     w = a_drag_world()
     w.to(local(8, 10))
@@ -891,7 +912,9 @@ def test_a_run_moved_today_drags_from_its_slot(home):
     w.to(local(8, 10))
     assert w.request("move", "b", to="11:00") is None
     doc = day.document(saved(home, w, DRAG_USUAL), local(8, 10), LA)
-    assert drags_of(doc)["b"] == [({"from_at": t(10), "at": t(11), "min_at": t(8, 10)}, None)]
+    assert drags_of(doc)["b"] == [
+        ({"from_at": t(10), "at": t(11), "min_at": t(8, 10), "step_s": 300}, None)
+    ]
     assert marks_of(doc)["b"] == [[("planned", t(11), t(11, 10))]]
 
 

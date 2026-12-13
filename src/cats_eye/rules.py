@@ -56,7 +56,7 @@ _NO_RUN_LEFT = "it has no run left today"
 _TIME_PASSED = "that time has already passed"
 _TIME_TAKEN = "it already has a run at that time"
 NOT_A_TIME = '"{text}" is not a time; use HH:MM'  # a clock time `move` cannot read
-_NEW_TIME_STEP_MIN = 5  # a run dragged on the page's timeline goes to a whole 5 minutes
+NEW_TIME_STEP_MIN = 5  # a run dragged on the page's timeline goes to a whole 5 minutes
 
 # Spec 6.9: a job skipped because of the run before it says, after that job's name, how it ended.
 _HOW_IT_ENDED = {
@@ -779,7 +779,7 @@ def earliest_new_time(now: datetime, tz: tzinfo) -> datetime:
     moment = now.replace(second=0, microsecond=0)
     if moment < now:
         moment += timedelta(minutes=1)
-    while moment.astimezone(tz).minute % _NEW_TIME_STEP_MIN:
+    while moment.astimezone(tz).minute % NEW_TIME_STEP_MIN:
         moment += timedelta(minutes=1)
     return moment
 

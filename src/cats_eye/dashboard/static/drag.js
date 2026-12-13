@@ -1,12 +1,13 @@
 // Dragging a run on the timeline to a new time (the main design, section 9). A piece the day's
 // document says can be dragged (its `drag`) is pressed and moved: its new moment is where its run
 // is drawn (`drag.at`) plus how far the pointer has moved, turned into time by the hours shown,
-// rounded to 5 minutes, never before `drag.min_at` and never after the last 5 minutes of those
-// hours. Each new moment is asked of the dashboard (POST /api/preview), and the day its answer
-// carries is drawn as a preview, with a bubble that says the time and the run's words; one ask is
-// on its way at a time, and the next is for the latest moment. Let go, the page asks the answer's
-// question, "just today or from now on", and sends what is chosen. A piece that cannot be dragged says why (`no_drag`)
-// when pressed. Every word and time comes from the documents or the page (home.html).
+// rounded to the document's step (`drag.step_s`), never before `drag.min_at` and never after the
+// last step of those hours. Each new moment is asked of the dashboard (POST /api/preview), and the
+// day its answer carries is drawn as a preview, with a bubble that says the time and the run's
+// words; one ask is on its way at a time, and the next is for the latest moment. Let go, the page
+// asks the answer's question, "just today or from now on", and sends what is chosen. A piece that
+// cannot be dragged says why (`no_drag`) when pressed. Every word and time comes from the
+// documents or the page (home.html).
 //
 // While a run is dragged and while its question is open, the home page asks for no document
 // (`pause`); putting everything back draws the latest one again (`resume`).
@@ -16,7 +17,6 @@ import { make } from "./dom.js";
 import { drawActual, drawPreview, pause, resume } from "./home.js";
 import { lengthOf, pieceOf, rangeOn } from "./timeline.js";
 
-const STEP_MS = 5 * 60_000; // a dragged run goes to a whole 5 minutes
 const STARTS_AFTER_PX = 4; // a press becomes a drag once the pointer has moved this far across
 const HINT_MS = 3000; // how long the reason a piece cannot be dragged is shown
 const ABOVE_PX = 6; // the bubble's bottom, above the piece
@@ -109,7 +109,7 @@ function moveOf(drag) {
 
 // The moment the pointer, `dx` pixels from where it pressed, puts the run at.
 function momentAt(drag, dx) {
-  const moment = Math.round((drag.at + lengthOf(drag.range, dx, drag.width)) / STEP_MS) * STEP_MS;
+  const moment = Math.round((drag.at + lengthOf(drag.range, dx, drag.width)) / drag.step) * drag.step;
   return Math.max(drag.earliest, Math.min(drag.latest, moment));
 }
 
@@ -130,6 +130,7 @@ function press(event) {
   event.preventDefault(); // no text is picked while dragging
   const at = Date.parse(piece.drag.at);
   const end = Date.parse(range.end);
+  const step = piece.drag.step_s * 1000; // a dragged run goes to a whole step
   dragged = {
     key: row.dataset.job,
     drag: piece.drag,
@@ -137,8 +138,9 @@ function press(event) {
     range, // the hours shown when it was pressed: the preview is drawn in them too
     width: track.clientWidth,
     at,
+    step,
     earliest: Date.parse(piece.drag.min_at),
-    latest: (Math.ceil(end / STEP_MS) - 1) * STEP_MS, // the last 5 minutes before the end
+    latest: (Math.ceil(end / step) - 1) * step, // the last step before the end
     moved: false,
     moment: at,
     asking: false, // an ask is on its way: no other is sent until it is answered
