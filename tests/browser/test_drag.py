@@ -69,6 +69,24 @@ def served_two_times(home: Path) -> Iterator[tuple[str, FakeClock, Path]]:
         yield served
 
 
+@pytest.fixture
+def served_off_the_grid(home: Path) -> Iterator[tuple[str, FakeClock, Path]]:
+    """At 8:10, b runs at 9:03, a time off the 5-minute grid."""
+    world = World(job("b", start=at("09:03")), start=local(7))
+    with served_world(home, world, {"b": 600}) as served:
+        yield served
+
+
+@pytest.fixture
+def served_before_the_earliest(home: Path) -> Iterator[tuple[str, FakeClock, Path]]:
+    """At 8:10:30, b runs at 8:11: the earliest a run may be dragged to is 8:15, after it."""
+    world = World(job("b", start=at("08:11")), start=local(7))
+    world.to(local(8, 10, 30))
+    saved(home, world, {"b": 600}).close()
+    with served_from(home, local(8, 10, 30)) as served:
+        yield served
+
+
 def drag(page: "Page", selector: str, dx: float) -> None:
     """Presses the middle of the element, moves the mouse `dx` pixels across in ten steps, and
     stops there without letting go. It returns once the page's last ask on the way has its answer,
@@ -280,6 +298,53 @@ def test_a_run_cannot_be_dragged_into_the_past(served_for_drag, page):
     assert page.locator("#bubble").inner_text().startswith("8:10 AM · ")
     drop(page)
     expect(page.locator("#pop-question")).to_have_text("Move B from 10:00 AM to 8:10 AM?")
+
+
+def test_a_run_off_the_grid_moved_away_and_back_is_put_back(served_off_the_grid, page):
+    """Back where it was pressed, the run is at its own 9:03, not the nearest 5 minutes: let go
+    there, everything is put back and nothing is asked."""
+    url, _, home = served_off_the_grid
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    box = page.locator(B_BAR).bounding_box()
+    assert box is not None
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x + 97, y, steps=10)
+    bubble = page.locator("#bubble")
+    expect(bubble).to_have_text(re.compile(r"^\d+:[0-5][05] AM · "), use_inner_text=True)
+    page.mouse.move(x + 1, y, steps=10)
+    expect(page.locator("#bubble")).to_have_text(re.compile(r"^9:03 AM · "), use_inner_text=True)
+    drop(page)
+    expect(page.locator("#pop")).to_be_hidden()
+    expect(page.locator(".ce-app")).not_to_have_class(re.compile(r"\bpreviewing\b"))
+    assert abs(page.locator(B_BAR).bounding_box()["x"] - box["x"]) < 1
+    assert changes(home) == [] and requests_made(home) == 0
+
+
+def test_a_drag_never_moves_a_run_against_the_pointer(served_before_the_earliest, page):
+    """Dragged to the left, the 8:11 run cannot go earlier (8:15 is the earliest); it stays at
+    8:11 rather than going later, so nothing is asked, and let go, everything is put back."""
+    url, _, home = served_before_the_earliest
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    box = page.locator(B_BAR).bounding_box()
+    assert box is not None
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    asked: list[str] = []
+    page.on("request", lambda sent: asked.append(sent.url) if "/api/preview" in sent.url else None)
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x - 30, y, steps=5)
+    page.wait_for_timeout(300)
+    assert asked == []
+    expect(page.locator("#bubble")).to_be_hidden()
+    expect(page.locator(".ce-app")).not_to_have_class(re.compile(r"\bpreviewing\b"))
+    drop(page)
+    expect(page.locator("#pop")).to_be_hidden()
+    assert abs(page.locator(B_BAR).bounding_box()["x"] - box["x"]) < 1
+    assert changes(home) == [] and requests_made(home) == 0
 
 
 def test_a_time_the_rules_refuse_is_said_while_dragging(served_two_times, page):

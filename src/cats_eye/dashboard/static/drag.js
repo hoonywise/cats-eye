@@ -108,10 +108,16 @@ function moveOf(drag) {
   return { kind: "move", job: drag.key, args };
 }
 
-// The moment the pointer, `dx` pixels from where it pressed, puts the run at.
+// The moment the pointer, `dx` pixels from where it pressed, puts the run at. Within half a step of
+// where it pressed, the run's own `at` (which need not be a whole step: it can be put back). Never
+// on the other side of `at` from the pointer: when the hours allowed on its side (`earliest` to
+// `latest`) leave no step there, the run stays at `at`.
 function momentAt(drag, dx) {
-  const moment = Math.round((drag.at + lengthOf(drag.range, dx, drag.width)) / drag.step) * drag.step;
-  return Math.max(drag.earliest, Math.min(drag.latest, moment));
+  const length = lengthOf(drag.range, dx, drag.width);
+  if (Math.abs(length) < drag.step / 2) return drag.at;
+  const moment = Math.round((drag.at + length) / drag.step) * drag.step;
+  const allowed = Math.max(drag.earliest, Math.min(drag.latest, moment));
+  return length > 0 ? Math.max(drag.at, allowed) : Math.min(drag.at, allowed);
 }
 
 // A press on a piece: one that can be dragged waits to see whether the pointer moves; one that
