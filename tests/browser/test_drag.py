@@ -870,7 +870,9 @@ def test_the_move_dialog_from_now_on_changes_the_times(served_for_drag, page):
     assert changes(home) == []
 
 
-def test_the_move_dialog_from_now_on_says_why_a_job_that_repeats_cannot(served_for_drag, page):
+def test_the_move_dialog_from_now_on_refused_leaves_just_today(served_for_drag, page):
+    """D repeats: from now on is refused, saying why, and Just today is still offered, and
+    works."""
     url, _, home = served_for_drag
     page.goto(url)
     page.click(".ce-row[data-job=d] .ce-name")
@@ -882,6 +884,43 @@ def test_the_move_dialog_from_now_on_says_why_a_job_that_repeats_cannot(served_f
     expect(dialog.locator(".ce-refusal")).to_have_text(
         "Not possible: it repeats, so it has no set time to change."
     )
-    assert [b.inner_text() for b in dialog.get_by_role("button").all()] == ["Close"]
-    dialog.get_by_role("button", name="Close").click()
+    assert [b.inner_text() for b in dialog.get_by_role("button").all()] == ["Just today", "Cancel"]
+    expect(dialog.get_by_role("button", name="Cancel")).to_be_focused()
     assert requests_made(home) == 0
+    dialog.get_by_role("button", name="Just today").click()
+    expect(dialog.locator(".ce-outcome")).to_have_text(
+        "Today's 12:00 PM run of D moves to 1:00 PM."
+    )
+    dialog.get_by_role("button", name="Close").click()
+    assert changes(home) == ["move"]
+
+
+def test_a_failed_from_now_on_leaves_just_today(served_for_drag, page, page_errors, let_go):
+    """The ask for "From now on" gets no answer: the question says so, and Just today is still
+    offered, with the preview of the move still drawn, and works."""
+    url, _, home = served_for_drag
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+
+    def no_answer_for_from_now_on(route: "Route") -> None:
+        body = route.request.post_data_json
+        if body is not None and body["kind"] == "retime":
+            route.abort()
+        else:
+            route.continue_()
+
+    page.route("**/api/preview", no_answer_for_from_now_on)
+    drag(page, B_BAR, 97)
+    page.wait_for_selector(".ce-app.previewing")
+    drop(page)
+    pop = page.locator("#pop")
+    pop.get_by_role("button", name="From now on").click()
+    expect(page.locator("#pop-failed")).to_have_text("The dashboard is not answering.")
+    assert [b.inner_text() for b in pop.get_by_role("button").all()] == ["Just today", "Cancel"]
+    expect(page.locator("#pop-question")).to_be_visible()
+    expect(page.locator(".ce-app")).to_have_class(re.compile(r"\bpreviewing\b"))
+    pop.get_by_role("button", name="Just today").click()
+    expect(pop).to_be_hidden()
+    assert changes(home) == ["move"]
+    assert page_errors and all("ERR_FAILED" in error for error in page_errors)  # the aborted ask
+    page_errors.clear()

@@ -353,7 +353,8 @@ async function send(body) {
 }
 
 // What the same new time from now on would do: its day drawn as the preview, its lines with
-// "Do it", or its refusal with only Cancel.
+// "Do it". Refused, or with no answer, it says why, and "Just today" is offered again, with the
+// move's preview still drawn.
 async function fromNowOn() {
   const question = asked;
   if (question === null || question.busy) return;
@@ -366,16 +367,15 @@ async function fromNowOn() {
     answer = await post("/api/preview", retime);
   } catch (error) {
     byId("pop-failed").textContent = await failureWords(error);
-    showOnly("pop-failed", "pop-close");
+    showOnly("pop-question", "pop-failed", "pop-today", "pop-cancel");
     question.busy = false;
-    endPreview();
-    byId("pop-close").focus();
+    byId("pop-cancel").focus();
     return;
   }
   question.busy = false;
   if (answer.refusal !== null) {
     byId("pop-reason").textContent = answer.refusal;
-    showOnly("pop-question", "pop-refusal", "pop-cancel");
+    showOnly("pop-question", "pop-refusal", "pop-today", "pop-cancel");
     byId("pop-cancel").focus();
     return;
   }
