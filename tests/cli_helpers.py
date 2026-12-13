@@ -102,6 +102,15 @@ def saved(
     return conn
 
 
+def removed(conn: sqlite3.Connection, key: str, now: datetime) -> None:
+    """The job `key` is removed in the database as a jobs file without it would leave it: its row
+    and its runs are kept, and a run of it that is running goes on."""
+    before = store.load_state(conn, now)
+    after = replace(before, jobs={k: j for k, j in before.jobs.items() if k != key})
+    with db.transaction(conn):
+        store.save_state(conn, before, after, now)
+
+
 def save_try(conn: sqlite3.Connection, run: Run, run_id: int, number: int = 1) -> None:
     """A try for the run, if it started: ended when the run has ended."""
     if run.started_at is None:

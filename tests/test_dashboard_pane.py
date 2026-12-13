@@ -10,7 +10,7 @@ from cats_eye.dashboard.app import TOKEN_HEADER
 from cats_eye.model import Check
 from cats_eye.proc import Lock
 from tests.builders import LA, WED, World, after, at, every, job, local
-from tests.cli_helpers import a_scheduler, loaded, morning_in_the_database, saved
+from tests.cli_helpers import a_scheduler, loaded, morning_in_the_database, removed, saved
 from tests.dash_helpers import ORIGIN, TOKEN, client_for, post
 from tests.helpers import state_of, wait_until
 
@@ -24,6 +24,11 @@ def without_edit(lines):
     return [{name: value for name, value in line.items() if name != "edit"} for line in lines]
 
 
+def shown(doc):
+    """The controls the pane shows."""
+    return {name for name, control in doc["controls"].items() if control["shown"]}
+
+
 # ---------------------------------------------------------------- from the brief
 
 
@@ -32,6 +37,7 @@ def test_the_pane_of_a_job_that_waits_its_turn(home):
     doc = pane.document(conn, "publish", local(9, 30), LA, live=True)
     assert doc is not None
     assert doc["state"] == "⏸ planned, waits its turn, ends about 10:04 AM"
+    assert doc["removed"] is None
     off = {name: control["off"] for name, control in doc["controls"].items() if control["shown"]}
     assert off == {
         "run_now": "it is already running or waiting",
@@ -423,18 +429,55 @@ def test_a_removed_job_still_has_its_pane(home):
     w = World(job("build", start=at("08:45")), job("hand"), start=local(8))
     w.to(local(8, 50))
     conn = saved(home, w)
-    before = store.load_state(conn, local(8, 50))
-    after = replace(before, jobs={"hand": before.jobs["hand"]})
-    with db.transaction(conn):
-        store.save_state(conn, before, after, local(8, 50))  # build is removed; its run goes on
+    removed(conn, "build", local(8, 50))  # its run goes on
     doc = pane.document(conn, "build", local(9), LA, live=True)
     assert doc is not None
     assert (doc["name"], doc["on"]) == ("Build", False)
+    assert doc["removed"] == "removed Tue Dec 8, 8:50 AM"
     assert doc["state"] == "● running, no estimate yet"  # as its row on the timeline says
+    assert shown(doc) == {"stop"}  # all it can still do
     assert doc["controls"]["stop"] == {"shown": True, "off": None}
-    assert doc["controls"]["run_now"]["off"] == 'there is no job called "build"'
+    assert doc["controls"]["run_now"] == {"shown": False, "off": None}
     assert doc["rules"] and all("edit" not in line for line in doc["rules"])  # nothing to change
     assert doc["edit"] is None
+
+
+def test_a_removed_job_says_when_it_was_removed_and_offers_nothing_to_do(home):
+    conn = morning_in_the_database(home)
+    removed(conn, "build", local(9, 30))  # Build is done for the day
+    doc = pane.document(conn, "build", local(9, 31), LA, live=True)
+    assert doc is not None
+    assert doc["removed"] == "removed Tue Dec 8, 9:30 AM"
+    assert shown(doc) == set()
+    assert all(control["off"] is None for control in doc["controls"].values())
+    assert doc["rules"][0]["label"] == "When" and doc["runs"]  # what it did stays
+
+
+def test_a_removed_job_whose_last_run_failed_has_no_run_again(home):
+    w = World(job("build", start=at("08:45")), job("hand"), start=local(8))
+    w.to(local(8, 50))
+    w.finish("build", exit_code=1)  # no retries: failed
+    conn = saved(home, w)
+    before = pane.document(conn, "build", local(8, 55), LA, live=True)
+    assert before is not None and "rerun" in shown(before)
+    removed(conn, "build", local(8, 55))
+    doc = pane.document(conn, "build", local(9), LA, live=True)
+    assert doc is not None and shown(doc) == set()
+
+
+def test_a_job_brought_back_has_its_whole_pane_again(home):
+    conn = morning_in_the_database(home)
+    removed(conn, "build", local(9, 30))
+    before = store.load_state(conn, local(9, 40))
+    back = store.get_job(conn, "build")
+    assert back is not None
+    after = replace(before, jobs={**before.jobs, "build": back})
+    with db.transaction(conn):
+        store.save_state(conn, before, after, local(9, 40))
+    doc = pane.document(conn, "build", local(9, 41), LA, live=True)
+    assert doc is not None and doc["removed"] is None
+    assert shown(doc) >= {"run_now", "skip", "move", "stop"}
+    assert all("edit" in line for line in doc["rules"])
 
 
 # ---------------------------------------------------------------- the routes
