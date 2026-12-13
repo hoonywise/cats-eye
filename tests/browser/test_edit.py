@@ -182,18 +182,23 @@ def test_edit_job_opens_the_whole_form(served, page):
 
 
 def test_a_removed_job_has_no_edit_job(served, page):
+    """The button is shown for a job, and goes once the job is removed (here from another tab),
+    on the same page: the pane drawn again says the job can no longer be changed."""
     url, _, _ = served
-    page.goto(f"{url}/jobs/report/edit")
-    expect(page.locator("#f-name")).to_have_value("Report")
-    page.get_by_role("button", name="Remove this job").click()
-    saved_from_the_dialog(
-        page, "Report will be removed. Its past runs are kept.", "Report is removed."
-    )
     page.goto(f"{url}/#job=report")
+    expect(page.locator("#pane-edit")).to_be_visible()
+    other = page.context.new_page()
+    other.goto(f"{url}/jobs/report/edit")
+    expect(other.locator("#f-name")).to_have_value("Report")
+    other.get_by_role("button", name="Remove this job").click()
+    saved_from_the_dialog(
+        other, "Report will be removed. Its past runs are kept.", "Report is removed."
+    )
+    other.close()
+    expect(page.locator("#pane-edit")).to_be_hidden(timeout=10_000)  # the next ask draws it
+    expect(page.locator("#pane-edit")).not_to_have_attribute("href", re.compile("."))
     expect(page.locator("#pane-name")).to_have_text("Report")
-    expect(rule_line(page, "When")).to_be_visible()  # the pane is drawn
     expect(rule_line(page, "When").get_by_role("link", name="Change")).to_have_count(0)
-    expect(page.locator("#pane-edit")).to_be_hidden()
 
 
 def test_a_form_opened_before_the_job_changed_cannot_save_over_the_change(served, page):
