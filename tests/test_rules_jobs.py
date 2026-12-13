@@ -89,6 +89,28 @@ def test_a_page_save_drops_a_move_onto_one_of_its_new_times():
     assert [(r.due_at, r.state.value) for r in w.runs("a")] == [(local(9, 30), "running")]
 
 
+def test_a_page_save_drops_todays_changes_when_it_takes_today_out_of_the_days():
+    """Today (a Tuesday) the 15:00 run was moved to 17:00; then A is saved with the same time on
+    every day but Tuesday. The move goes with the day, as before such changes were kept: A has no
+    run today."""
+    w = World(job("a", start=at("15:00")), start=local(7))
+    w.to(local(8))
+    assert w.request("move", "a", **{"from": "15:00", "to": "17:00"}) is None
+    w.to(local(8, 10))
+    days = ["mon", "wed", "thu", "fri", "sat", "sun"]
+    later = {
+        "name": "A",
+        "command": "true",
+        "folder": ".",
+        "start": {"at": ["15:00"], "days": days},
+    }
+    assert w.request("save_job", "a", job=later, new=False) is None
+    assert w.state.changes == ()
+    assert rules.runs_to_come_today(w.state, "a", local(8, 10), w.tz) == {}
+    w.to(local(23, 59))
+    assert w.runs("a") == []
+
+
 def test_a_job_that_is_off_stays_off_when_its_entry_does_not_say():
     w = World(job("a", start=at("08:00"), on=False), start=local(7))
     entry = {"name": "A", "command": "true", "folder": ".", "start": {"at": ["08:00"]}}

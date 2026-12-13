@@ -1006,9 +1006,10 @@ def _take_jobs(state: State, jobs: Mapping[str, Job], says_on: Set[str], now: da
     there whose entry does not say stays as it was, so a reload does not turn back on a job the
     owner or a watcher's success turned off. A job's times count from now when it is new, its
     start rule changed or it goes from off to on. Unused changes made for a rule that is gone are
-    dropped; a save from the page (`_save_job`) keeps those for a slot whose time the job's new
-    rule still has. The waiting runs of a removed job end as phase 1 ends them; those of a job
-    that goes from on to off are skipped as `off` skips them. Running runs go on to their end.
+    dropped; a save from the page (`_save_job`) keeps those for a slot the job's new rule still
+    has, its time and its day. The waiting runs of a removed job end as phase 1 ends them; those
+    of a job that goes from on to off are skipped as `off` skips them. Running runs go on to their
+    end.
     """
     taken: dict[str, Job] = {}
     for key, new in jobs.items():
@@ -1081,11 +1082,12 @@ def _save_job(
 
 
 def _for_times_kept(state: State, job: Job, now: datetime, tz: tzinfo) -> list[Change]:
-    """The job's unused changes for a slot whose time it still has (`time_at`): a page save keeps
-    them, though a new start rule drops its changes (`_take_jobs`), so changing one of its times
-    does not undo today's move or skip of another. A move to the moment one of the job's times
-    today starts a run under it (a slot still to come with no run) is not kept: two runs at one
-    moment would make the catch-up rule call one of them missed."""
+    """The job's unused changes for a slot it still has, its time and its day (`_is_slot_of`): a
+    page save keeps them, though a new start rule drops its changes (`_take_jobs`), so changing
+    one of its times does not undo today's move or skip of another, and taking a day out drops
+    that day's changes as before. A move to the moment one of the job's times today starts a run
+    under it (a slot still to come with no run) is not kept: two runs at one moment would make the
+    catch-up rule call one of them missed."""
     end = _end_of_day(now, tz)
     taken = _taken_slots(state.runs, job.key)
     starts = {slot for slot in times.slots(job, now, end, tz) if slot not in taken}
@@ -1095,9 +1097,17 @@ def _for_times_kept(state: State, job: Job, now: datetime, tz: tzinfo) -> list[C
         if c.job_key == job.key
         and not c.used
         and c.slot is not None
-        and time_at(job, c.slot, tz) is not None
+        and _is_slot_of(job, c.slot, tz)
         and (c.kind != "move" or c.new_due_at not in starts - {c.slot})
     ]
+
+
+def _is_slot_of(job: Job, moment: datetime, tz: tzinfo) -> bool:
+    """Whether `moment` is a slot of the job's set times: one of its times runs then (`time_at`),
+    on a day of its rule."""
+    if time_at(job, moment, tz) is None:
+        return False
+    return moment in times.slots(job, moment - timedelta(minutes=1), moment, tz)
 
 
 def entry_of(job: Job) -> dict[str, Any]:
