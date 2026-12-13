@@ -34,14 +34,6 @@ PLACE = "line => parseFloat(line.style.left)"  # the now line's place, from 0 to
 LENGTH = "bar => parseFloat(bar.style.width)"  # a bar's length, from 0 to 100
 
 
-@pytest.fixture
-def let_go(page):
-    """For a test that rewrites answers on their way: a route still at it when the test ends is
-    let go before the page closes. Asked for after `page`, so it ends first."""
-    yield
-    page.unroute_all(behavior="ignoreErrors")
-
-
 def is_day(response: "Response") -> bool:
     return urlparse(response.url).path == "/api/day"
 

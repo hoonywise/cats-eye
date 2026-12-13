@@ -48,14 +48,6 @@ COUNT_PREVIEWS = """(() => {
 })();"""
 
 
-@pytest.fixture
-def let_go(page):
-    """For a test that holds answers on their way: a route still at it when the test ends is let
-    go before the page closes. Asked for after `page`, so it ends first."""
-    yield
-    page.unroute_all(behavior="ignoreErrors")
-
-
 def served_world(home: Path, world: World, usual: dict[str, int | None]):
     world.to(local(8, 10))
     saved(home, world, usual).close()
@@ -166,14 +158,13 @@ def is_day(request: "Request") -> bool:
 def test_a_drag_snaps_previews_and_asks(served_for_drag, page):
     url, _, home = served_for_drag
     page.goto(url)
-    bar = ".ce-row[data-job=b] .ce-bar.ce-plan"
-    page.wait_for_selector(bar)
-    before = page.locator(".ce-row[data-job=c] .ce-bar.ce-plan").bounding_box()["x"]
-    drag(page, bar, 97)  # an odd distance, so the time must snap
+    page.wait_for_selector(B_BAR)
+    before = page.locator(C_BAR).bounding_box()["x"]
+    drag(page, B_BAR, 97)  # an odd distance, so the time must snap
     page.wait_for_selector(".ce-app.previewing")
     said = page.locator("#bubble").inner_text()
     assert re.match(r"1[01]:[0-5][05] AM", said)  # a 5-minute time
-    assert page.locator(".ce-row[data-job=c] .ce-bar.ce-plan").bounding_box()["x"] > before
+    assert page.locator(C_BAR).bounding_box()["x"] > before
     drop(page)
     question = page.locator("#pop")
     assert question.inner_text().startswith("Move B from 10:00 AM to ")
@@ -184,8 +175,7 @@ def test_a_drag_snaps_previews_and_asks(served_for_drag, page):
     ]
     question.get_by_role("button", name="Just today").click()
     page.wait_for_selector(".ce-app:not(.previewing)")
-    with closing(db.connect(home)) as conn:
-        assert [c.kind for c in store.load_state(conn, local(8, 10)).changes] == ["move"]
+    assert changes(home) == ["move"]
 
 
 def test_a_done_drag_keeps_the_run_where_it_was_dropped(served_for_drag, page, let_go):
@@ -539,7 +529,7 @@ def test_escape_is_cancel_and_the_focus_starts_on_just_today(served_for_drag, pa
     drop(page)
     expect(page.locator("#pop-today")).to_be_focused()
     pop = page.locator("#pop").bounding_box()
-    assert pop is not None and pop["x"] >= 0 and pop["x"] + pop["width"] <= 1280
+    assert pop is not None and pop["x"] >= 0 and pop["x"] + pop["width"] <= WIDTH
     page.keyboard.press("Escape")
     expect(page.locator("#pop")).to_be_hidden()
     page.wait_for_selector(".ce-app:not(.previewing)")

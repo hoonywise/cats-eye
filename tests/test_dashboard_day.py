@@ -801,20 +801,10 @@ DRAG_USUAL: dict[str, int | None] = {"a": 3600, "b": 600, "c": 60, "d": 60}
 
 
 def test_what_can_be_dragged_and_why_not(home):
-    w = World(
-        job("a", start=at("08:00")),
-        job("b", start=at("10:00")),
-        job("c", start=after("b")),
-        job("d", start=every("6h")),
-        start=local(7),
-    )
+    w = a_drag_world()
     w.to(local(8, 10))  # a is running; d's first run in this world is at noon
-    conn = saved(home, w, {"a": 3600, "b": 600, "c": 60, "d": 60})
-    doc = day.document(conn, local(8, 10), LA)
-    drag = {
-        row["key"]: [(p.get("drag"), p.get("no_drag")) for p in row["pieces"]]
-        for row in doc["rows"]
-    }
+    doc = day.document(saved(home, w, DRAG_USUAL), local(8, 10), LA)
+    drag = drags_of(doc)
     assert drag["a"] == [(None, "Already running. You can stop it, but not move it.")]
     assert drag["b"] == [({"from_at": t(10), "at": t(10), "min_at": t(8, 10), "step_s": 300}, None)]
     assert drag["c"] == [(None, "It starts after B, so it follows that job. Drag B instead.")]
