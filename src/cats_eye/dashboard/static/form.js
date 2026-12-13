@@ -124,9 +124,13 @@ function fillStart(start) {
   }
 }
 
-// A tick for each shared thing: the job's own first, in its order, then the others.
+// A tick for each shared thing: the job's own first, in its order, then the others. With none to
+// tick, the sentence is the template's own wording for that case.
 function fillShares(shares) {
   const keys = [...shares, ...doc.shared.filter((key) => !shares.includes(key))];
+  byId("shares-some").hidden = keys.length === 0;
+  byId("shares-and-new").hidden = keys.length === 0;
+  byId("shares-only-new").hidden = keys.length > 0;
   byId("f-shares").replaceChildren(
     ...keys.map((key) => {
       const tick = make("input");

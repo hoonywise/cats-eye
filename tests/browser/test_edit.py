@@ -223,6 +223,34 @@ def test_a_value_with_a_line_break_is_kept_when_only_the_time_changes(served, pa
     assert report is not None and dict(report.env) == {"MODE": "quick"}
 
 
+def shares_sentence(page: "Page") -> str:
+    """The visible words of the shared-things part, with its tick boxes left out."""
+    return re.sub(r"\s+", " ", page.locator("#shares p").inner_text()).strip()
+
+
+def test_the_shared_things_sentence_reads_right_when_there_are_none(home, page):
+    db.connect(home).close()
+    with served_from(home) as (url, _, _):
+        page.goto(f"{url}/jobs/new")
+        expect(page.locator("#f-new-share")).to_be_visible()
+        assert shares_sentence(page) == "It uses a shared thing, one job at a time, called"
+        expect(page.locator("input[name=shares]")).to_have_count(0)
+        expect(page.get_by_text("and a new one called")).to_be_hidden()
+
+
+def test_the_shared_things_sentence_offers_the_ones_there_are(served, page):
+    url, _, home = served
+    with closing(db.connect(home)) as conn:
+        store.replace_shared(conn, {"bi-token": None})
+    page.goto(f"{url}/jobs/new")
+    expect(page.locator("#f-new-share")).to_be_visible()
+    assert shares_sentence(page) == (
+        "It uses these shared things, one job at a time: bi-token and a new one called"
+    )
+    expect(page.locator("input[name=shares]")).to_have_count(1)
+    expect(page.get_by_text("It uses a shared thing, one job at a time, called")).to_be_hidden()
+
+
 def test_a_shared_thing_typed_that_is_already_ticked_is_sent_once(served, page):
     url, _, home = served
     page.goto(f"{url}/jobs/publish/edit")

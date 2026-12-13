@@ -51,8 +51,8 @@ counted from <input class="ce-field ce-short" id="f-from" aria-label="Counted fr
 
 <fieldset class="ce-part" id="shares">
 <legend>What it shares</legend>
-<p>It uses these shared things, one job at a time: <span class="ce-days" id="f-shares" role="group" aria-label="Shared things"></span>
-<label>and a new one called <input class="ce-field" id="f-new-share" placeholder="bi-token" spellcheck="false"></label></p>
+<p><span id="shares-some" hidden>It uses these shared things, one job at a time: <span class="ce-days" id="f-shares" role="group" aria-label="Shared things"></span></span>
+<label><span id="shares-and-new" hidden>and a new one called</span><span id="shares-only-new" hidden>It uses a shared thing, one job at a time, called</span> <input class="ce-field" id="f-new-share" placeholder="bi-token" spellcheck="false"></label></p>
 <small class="ce-hint">Jobs that share a thing never run at the same time.</small>
 </fieldset>
 
