@@ -300,6 +300,9 @@ def test_a_long_reason_in_the_bubble_wraps_inside_the_window(served_for_drag, pa
     page.mouse.up()
     expect(bubble).to_be_hidden(timeout=5000)
     page.set_viewport_size({"width": WIDTH, "height": HEIGHT})
+    # A new width draws the timeline again on the next frame: wait for it, so the bar the drag
+    # presses is the one drawn for this width.
+    page.evaluate("() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
     page.wait_for_selector(B_BAR)
     drag(page, B_BAR, 97)
     page.wait_for_selector(".ce-app.previewing")
