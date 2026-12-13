@@ -327,6 +327,20 @@ def test_saving_shared_things_that_are_already_so_says_nothing_was_changed(home,
     assert store.shared(conn) == {"bi-token": "BI token", "spare": None}
 
 
+def test_shared_things_sent_with_no_table_are_refused_not_a_server_error(home, request):
+    conn = morning_in_the_database(home)
+    request.addfinalizer(conn.close)
+    store.replace_shared(conn, {"bi-token": "BI token"})
+    body = {"kind": "set_shared", "job": "", "args": {}}
+    answer = post(client_for(home), "/api/requests", body)
+    assert answer.status_code == 200
+    assert answer.get_json() == {
+        "outcome": "refused",
+        "lines": ["Not done: the request has no shared things."],
+    }
+    assert store.shared(conn) == {"bi-token": "BI token"}
+
+
 def test_the_shared_things_are_sent_as_an_object(home):
     morning_in_the_database(home).close()
     answer = post(client_for(home), "/api/preview", set_shared(["bi-token"]))

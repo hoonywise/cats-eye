@@ -586,7 +586,8 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         try:
             before = store.load_state(conn, now)
             # Shared things that are already so are sent all the same, and said to change nothing.
-            already_so = asked.kind == "set_shared" and asked.args["things"] == store.shared(conn)
+            things = asked.args.get("things")  # the rules refuse a request with none
+            already_so = asked.kind == "set_shared" and things == store.shared(conn)
             if _made_here(asked):
                 try:
                     asked = _turned(asked, before, now, tz)
