@@ -151,7 +151,6 @@ function press(event) {
     moved: false,
     moment: at,
     asking: false, // an ask is on its way: no other is sent until it is answered
-    heard: false, // an answer has come
     answer: null, // the latest: { moment, answer } or { moment, error }, for the moment asked
     dropped: false,
   };
@@ -198,7 +197,6 @@ function askAbout(drag) {
 function heard(drag, got) {
   if (drag !== dragged) return; // the drag has ended
   drag.asking = false;
-  drag.heard = true;
   drag.answer = got;
   const stale = got.moment !== drag.moment;
   if (stale) askAbout(drag);
@@ -234,16 +232,20 @@ function letGo(event) {
   settle(drag);
 }
 
-// Let go where it started, or with a refusal, or before any answer: everything is put back. With
-// no answer yet for the moment it was let go at, that answer settles it. Otherwise the question is
-// asked.
+// Let go where it started, or with a refusal: everything is put back. With no answer yet for the
+// moment it was let go at, that answer settles it, however many came before (the ask on its way,
+// or the one sent once it is answered, is for that moment); with no ask on its way, everything is
+// put back. Otherwise the question is asked.
 function settle(drag) {
-  if (drag.moment === drag.at || !drag.heard) {
+  if (drag.moment === drag.at) {
     putBack();
     return;
   }
   const got = drag.answer;
-  if (got.moment !== drag.moment) return;
+  if (got === null || got.moment !== drag.moment) {
+    if (!drag.asking) putBack(); // nothing will answer for it
+    return;
+  }
   if (got.error !== undefined || got.answer.refusal !== null) {
     putBack();
     return;

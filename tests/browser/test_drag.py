@@ -659,6 +659,42 @@ def test_a_moment_reached_while_an_ask_is_on_its_way_is_asked_when_it_is_answere
     assert page.locator("#pop-question").inner_text() == "Move B from 10:00 AM to 12:00 PM?"
 
 
+def test_a_drop_before_the_first_answer_waits_for_it(served_for_drag, page, let_go):
+    """The first ask's answer is held back, and the run is let go meanwhile: the page waits for
+    an answer for the time it was let go at, and then asks its question."""
+    url, _, _ = served_for_drag
+    held: list[Route] = []
+
+    def answer(route: "Route") -> None:
+        if not held:
+            held.append(route)
+        else:
+            route.continue_()
+
+    page.route("**/api/preview", answer)
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    box = page.locator(B_BAR).bounding_box()
+    assert box is not None
+    x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x + 97, y, steps=10)
+    for _ in range(200):
+        if held:
+            break
+        page.wait_for_timeout(25)
+    assert held
+    page.mouse.up()
+    page.wait_for_timeout(200)
+    expect(page.locator("#pop")).to_be_hidden()  # no answer yet
+    held[0].continue_()
+    expect(page.locator("#pop-question")).to_have_text(re.compile(r"^Move B from 10:00 AM to "))
+    expect(page.locator("#pop-today")).to_be_focused()
+    page.locator("#pop").get_by_role("button", name="Cancel").click()
+    page.wait_for_selector(".ce-app:not(.previewing)")
+
+
 def row_order(page: "Page") -> list[str]:
     return page.eval_on_selector_all(
         ".ce-row[data-job]", "(rows) => rows.map((row) => row.dataset.job)"
