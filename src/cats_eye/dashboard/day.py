@@ -40,6 +40,7 @@ NOT_KEPT = "That day is no longer kept."
 
 NOW = "now"
 NO_RUN = "–"
+REMOVED = "removed"  # under a removed job's name, in place of the rule it had: it will not run
 # Why a piece cannot be dragged to a new time (`_drag`).
 ALREADY_DONE = "Already done. A finished run cannot be moved."
 ALREADY_RUNNING = "Already running. You can stop it, but not move it."
@@ -200,12 +201,16 @@ def _row(
     shared: Mapping[str, str | None],
     pieces: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """A job's row; a removed job (not `kept`) is never on."""
+    """A job's row; a removed job (not `kept`) is never on, and says so in place of its rule."""
+    if not kept:
+        rule = REMOVED
+    else:
+        rule = "" if job is None else _rule(job, names, shared)
     return {
         "key": key,
         "name": name if job is None else job.name,
         "on": kept and job is not None and job.on,
-        "rule": "" if job is None else _rule(job, names, shared),
+        "rule": rule,
         "pieces": pieces,
     }
 

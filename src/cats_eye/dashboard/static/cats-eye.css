@@ -741,6 +741,24 @@ body.dragging * {
   margin-top: 14px;
 }
 
+/* A column's heading with a button at its right, above the column's own links. The heading
+   stays where the other columns' headings are; the button reaches up beside it. */
+.ce-colh {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 4px;
+}
+
+.ce-colh h3 {
+  margin: 0;
+}
+
+.ce-colh .ce-btn {
+  margin-top: -6px;
+}
+
 .ce-act {
   display: flex;
   flex-wrap: wrap;

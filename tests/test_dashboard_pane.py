@@ -99,6 +99,12 @@ def test_the_pane_names_the_job_and_whether_it_is_on(home):
     assert pane.document(conn, "nothing", local(9, 30), LA, live=True) is None
 
 
+def test_the_pane_says_where_the_whole_job_form_is(home):
+    conn = morning_in_the_database(home)
+    doc = pane.document(conn, "publish", local(9, 30), LA, live=True)
+    assert doc is not None and doc["edit"] == "/jobs/publish/edit"
+
+
 def test_the_state_is_the_first_piece_that_has_not_ended_else_the_last(home):
     conn = morning_in_the_database(home)
 
@@ -428,6 +434,7 @@ def test_a_removed_job_still_has_its_pane(home):
     assert doc["controls"]["stop"] == {"shown": True, "off": None}
     assert doc["controls"]["run_now"]["off"] == 'there is no job called "build"'
     assert doc["rules"] and all("edit" not in line for line in doc["rules"])  # nothing to change
+    assert doc["edit"] is None
 
 
 # ---------------------------------------------------------------- the routes
