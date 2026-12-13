@@ -3,7 +3,8 @@
 // what its request would do before it is sent, and each rule line of a job that can be changed
 // links to its part of the job form. Every word and time comes from the document or
 // the page; a part of the pane is drawn again only when its part of the document changed, and
-// the fields are never made again, so what is being typed in stays.
+// the fields are never made again, so what is being typed in stays. A removed job's pane says so
+// in place of the switch, and shows only what can still be done (Stop, while its run goes on).
 import { get } from "./api.js";
 import { ask } from "./dialog.js";
 import { make, part as drawPart } from "./dom.js";
@@ -60,6 +61,7 @@ export function sync() {
   byId("pane-name").textContent = "";
   byId("pane-state").textContent = "";
   byId("pane-error").hidden = true;
+  byId("pane-removed").hidden = true;
   byId("pane-head-act").hidden = true;
   byId("pane-cols").hidden = true;
   byId("pane-followers").checked = false;
@@ -87,6 +89,7 @@ function drawMissing(sentence) {
   drawn = {};
   byId("pane-error").textContent = sentence;
   byId("pane-error").hidden = false;
+  byId("pane-removed").hidden = true;
   byId("pane-head-act").hidden = true;
   byId("pane-cols").hidden = true;
 }
@@ -98,7 +101,7 @@ function part(name, value, drawer) {
 function drawPane(doc) {
   shown = doc;
   byId("pane-error").hidden = true;
-  byId("pane-head-act").hidden = false;
+  byId("pane-head-act").hidden = doc.removed !== null;
   byId("pane-cols").hidden = false;
   part("name", doc.name, (name) => {
     byId("pane-name").textContent = name;
@@ -108,6 +111,7 @@ function drawPane(doc) {
   part("state", doc.state, (state) => {
     byId("pane-state").textContent = state;
   });
+  part("removed", doc.removed, drawRemoved);
   part("switch", [doc.on, doc.controls.on, doc.controls.off], () => drawSwitch(doc));
   part("controls", doc.controls, drawControls);
   part("moves", [doc.moves, doc.controls.move.off], () => drawMoves(doc.moves));
@@ -130,17 +134,30 @@ function drawSwitch(doc) {
   byId("pane-switch-why").textContent = control.off ?? "";
 }
 
+// A removed job says so, and when, in the heading; its rules are what it did.
+function drawRemoved(removed) {
+  byId("pane-removed").textContent = removed ?? "";
+  byId("pane-removed").hidden = removed === null;
+  const title = byId("pane-rules-title");
+  title.textContent = removed === null ? title.dataset.starts : title.dataset.ran;
+}
+
 // Each control of today's run: shown or not, and when it cannot be used now, disabled with the
-// rules' reason beside it. The fields that go with it are disabled with it.
+// rules' reason beside it. The fields that go with it are disabled with it. With none of them
+// shown (a removed job whose run has ended), the column is hidden and the other two take its room.
 function drawControls(controls) {
+  let anyShown = false;
   for (const button of byId("pane-cols").querySelectorAll("button[data-control]")) {
     const control = controls[button.dataset.control];
     const act = button.closest(".ce-act");
     act.hidden = !control.shown;
+    anyShown ||= control.shown;
     button.disabled = control.off !== null;
     act.querySelector(".ce-why").textContent = control.off ?? "";
     for (const field of act.querySelectorAll("input, select")) field.disabled = button.disabled;
   }
+  byId("pane-today-col").hidden = !anyShown;
+  byId("pane-cols").classList.toggle("ce-two", !anyShown);
 }
 
 // The runs Move can take: a choice only when there is more than one. The time field starts at the

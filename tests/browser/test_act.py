@@ -13,7 +13,7 @@ import pytest
 from cats_eye import db
 from cats_eye.dashboard.app import FAILED
 from tests.builders import World, after, at, job, local
-from tests.cli_helpers import saved
+from tests.cli_helpers import ended_elsewhere, removed, saved
 from tests.dash_helpers import served_from
 
 expect: Any = pytest.importorskip("playwright.sync_api").expect
@@ -348,6 +348,59 @@ def test_a_job_that_is_not_there_has_a_pane_that_says_so(served, page, page_erro
     # the browser logs the 404 itself (once for each ask), and only that
     assert page_errors and all("404" in error for error in page_errors)
     page_errors.clear()
+
+
+def test_a_job_removed_while_its_pane_is_open_says_so_once(served, page):
+    """Build is done for the day. Removed (as `jobs load` would), its open pane says so in place
+    of the switch, offers nothing to do, and keeps what the job did under "How it ran"."""
+    url, _, home = served
+    open_pane(page, url, "build")
+    expect(page.locator("#pane-head-act")).to_be_visible()
+    with closing(db.connect(home)) as conn:
+        removed(conn, "build", local(9, 30))
+    expect(page.locator("#pane-removed")).to_have_text(
+        "removed Tue Dec 8, 9:30 AM", timeout=10_000
+    )  # the next ask draws it
+    expect(page.locator("#pane-head-act")).to_be_hidden()
+    expect(page.locator("#pane-today-col")).to_be_hidden()
+    expect(page.locator("#pane-cols")).to_have_class(re.compile(r"\bce-two\b"))
+    expect(page.locator("#pane-rules-title")).to_have_text("How it ran")
+    expect(page.locator("#pane-rules .ce-rule").first).to_be_visible()
+    expect(page.locator("#pane-runs li")).to_have_count(1)
+    expect(page.locator("#pane").get_by_text(re.compile("there is no job called"))).to_have_count(0)
+
+
+def test_a_removed_jobs_run_can_be_stopped_until_it_ends(served, page):
+    """Refresh is removed while its 8:45 run goes on: Stop alone, usable, until the run ends."""
+    url, _, home = served
+    with closing(db.connect(home)) as conn:
+        removed(conn, "refresh", local(9, 30))
+    open_pane(page, url, "refresh")
+    expect(page.locator("#pane-today-col")).to_be_visible()
+    expect(page.locator("#pane-cols button[data-control=stop]")).to_be_enabled()
+    for kind in ("run_now", "rerun", "skip", "move"):
+        expect(page.locator(f"#pane-cols button[data-control={kind}]")).to_be_hidden()
+    expect(page.locator("#pane-head-act")).to_be_hidden()
+    ended_elsewhere(home, "refresh", local(9, 30))
+    expect(page.locator("#pane-today-col")).to_be_hidden(timeout=10_000)
+    expect(page.locator("#pane-cols")).to_have_class(re.compile(r"\bce-two\b"))
+
+
+def test_the_next_job_after_a_removed_one_has_its_whole_pane(served, page):
+    """From a removed job's pane to another job's: the switch, the column and "How it starts"
+    come back."""
+    url, _, home = served
+    with closing(db.connect(home)) as conn:
+        removed(conn, "build", local(9, 30))
+    open_pane(page, url, "build")
+    expect(page.locator("#pane-removed")).to_be_visible()
+    page.click(".ce-row[data-job=download] .ce-name")
+    expect(page.locator("#pane-name")).to_have_text("Download")
+    expect(page.locator("#pane-removed")).to_be_hidden()
+    expect(page.locator("#pane-head-act")).to_be_visible()
+    expect(page.locator("#pane-today-col")).to_be_visible()
+    expect(page.locator("#pane-cols")).not_to_have_class(re.compile(r"\bce-two\b"))
+    expect(page.locator("#pane-rules-title")).to_have_text("How it starts")
 
 
 def test_a_running_row_is_kept_through_updates(served, page):

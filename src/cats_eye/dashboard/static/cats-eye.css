@@ -727,6 +727,15 @@ body.dragging * {
   gap: 26px;
 }
 
+/* A removed job's pane with nothing left to do: its rules and its runs only. */
+.ce-cols.ce-two {
+  grid-template-columns: 1.5fr 1.1fr;
+}
+
+.ce-removed {
+  color: var(--ink2);
+}
+
 .ce-col h3,
 .ce-col h4 {
   font-size: 11px;

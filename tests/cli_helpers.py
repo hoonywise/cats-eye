@@ -103,8 +103,9 @@ def saved(
 
 
 def removed(conn: sqlite3.Connection, key: str, now: datetime) -> None:
-    """The job `key` is removed in the database as a jobs file without it would leave it: its row
-    and its runs are kept, and a run of it that is running goes on."""
+    """The job `key` is marked removed in the database, as `store.save_state` marks it, with no
+    rule run: its row and its runs are kept and a running run goes on, but unlike a real removal
+    (`rules._take_jobs`) a waiting run is not ended and its unused changes are not dropped."""
     before = store.load_state(conn, now)
     after = replace(before, jobs={k: j for k, j in before.jobs.items() if k != key})
     with db.transaction(conn):
