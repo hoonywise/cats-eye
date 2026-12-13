@@ -15,6 +15,7 @@ import pytest
 from cats_eye import db, store
 from cats_eye.clock import FakeClock
 from cats_eye.model import Job
+from tests.browser.conftest import HEIGHT, WIDTH
 from tests.browser.test_act import UNSURE, paced, requests_made
 from tests.builders import World, after, at, every, job, local
 from tests.cli_helpers import saved
@@ -283,6 +284,34 @@ def test_a_run_that_cannot_move_says_why(served_for_drag, page):
         expect(page.locator(".ce-app")).not_to_have_class(re.compile(r"\bpreviewing\b"))
     expect(bubble).to_be_hidden(timeout=5000)  # after about 3 seconds
     assert requests_made(home) == 0
+
+
+def test_a_long_reason_in_the_bubble_wraps_inside_the_window(served_for_drag, page):
+    """In a narrow window the reason D cannot be dragged (it repeats) wraps inside it; at the
+    usual width a drag's time and words stay on one line."""
+    url, _, _ = served_for_drag
+    page.set_viewport_size({"width": 420, "height": HEIGHT})
+    page.goto(url)
+    mark = page.locator(".ce-row[data-job=d] .ce-track > *").first
+    box = mark.bounding_box()
+    assert box is not None
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.mouse.down()
+    bubble = page.locator("#bubble")
+    expect(bubble).to_have_text(re.compile(r"^It repeats, so"), use_inner_text=True)
+    said = bubble.bounding_box()
+    assert said is not None and said["x"] >= 0 and said["x"] + said["width"] <= 420
+    lines = "() => document.getElementById('bubble-text').getClientRects().length"
+    assert page.evaluate(lines) > 1
+    page.mouse.up()
+    expect(bubble).to_be_hidden(timeout=5000)
+    page.set_viewport_size({"width": WIDTH, "height": HEIGHT})
+    page.wait_for_selector(B_BAR)
+    drag(page, B_BAR, 97)
+    page.wait_for_selector(".ce-app.previewing")
+    assert page.evaluate(lines) == 1
+    drop(page)
+    page.keyboard.press("Escape")
 
 
 def test_a_run_cannot_be_dragged_into_the_past(served_for_drag, page):

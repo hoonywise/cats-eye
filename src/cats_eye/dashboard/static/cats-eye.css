@@ -537,10 +537,13 @@ body.dragging * {
   box-shadow: 0 6px 20px rgb(0 0 0 / 25%);
 }
 
+/* As wide as its words on one line, so where it is placed never makes it wrap; a reason too long
+   for that wraps inside the window. */
 .ce-bubble {
   padding: 5px 10px;
   pointer-events: none;
-  white-space: nowrap;
+  width: max-content;
+  max-width: min(340px, calc(100vw - 16px));
   transform: translate(-50%, -100%);
 }
 
