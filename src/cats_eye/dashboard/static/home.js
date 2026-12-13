@@ -332,8 +332,17 @@ export function resume() {
 
 // Draws `day`, a day as a change would leave it, in place of the day, in `range`: the hours that
 // were shown when the drag began, so the run dragged stays under the pointer.
+//
+// The rows keep the places they had in the day drawn before (the document orders them by their
+// first entry, so a run dragged past another job's would move its row under the pointer); a row
+// that was not there goes after the others, in the preview's order.
 export function drawPreview(day, range) {
-  draw(byId("timeline"), { ...day, ranges: [range] }, range.id, pageNow());
+  const places = new Map(shown.rows.map((row, index) => [row.key, index]));
+  const placeOf = (row) => places.get(row.key) ?? places.size;
+  const rows = day.rows.map((row, index) => ({ row, index }));
+  rows.sort((a, b) => placeOf(a.row) - placeOf(b.row) || a.index - b.index);
+  const ordered = { ...day, rows: rows.map((found) => found.row), ranges: [range] };
+  draw(byId("timeline"), ordered, range.id, pageNow());
   markChosen();
 }
 

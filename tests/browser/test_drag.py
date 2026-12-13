@@ -389,6 +389,29 @@ def test_only_the_answer_to_the_latest_ask_is_drawn(served_for_drag, page, let_g
     assert dropped_at(asked) == clock_time(said.split(" · ")[0])
 
 
+def row_order(page: "Page") -> list[str]:
+    return page.eval_on_selector_all(
+        ".ce-row[data-job]", "(rows) => rows.map((row) => row.dataset.job)"
+    )
+
+
+def test_rows_keep_their_places_while_a_drag_is_previewed(served_for_drag, page):
+    """The day document orders rows by their first entry, so B dragged past D's noon run would
+    move B's row (and C's, which follows it) below D's while the pointer is held."""
+    url, _, _ = served_for_drag
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    before = row_order(page)
+    assert before == ["a", "b", "c", "d"]
+    drag(page, B_BAR, 2.5 * hour_width(page))  # 10:00 to 12:30
+    expect(page.locator("#bubble")).to_have_text(re.compile(r"^12:30 PM · "), use_inner_text=True)
+    assert row_order(page) == before
+    drop(page)
+    assert row_order(page) == before
+    page.locator("#pop").get_by_role("button", name="Cancel").click()
+    page.wait_for_selector(".ce-app:not(.previewing)")
+
+
 # ---------------------------------------------------------------- the button that does the same
 
 
