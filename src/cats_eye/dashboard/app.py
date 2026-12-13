@@ -10,7 +10,7 @@ The rules hold for every answer, the files under /static/ and the errors include
 
 import hmac
 import sqlite3
-from datetime import date, datetime, tzinfo
+from datetime import date, datetime, timedelta, tzinfo
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -88,6 +88,8 @@ _KEPT_AS = {
 _PAGE_BODY = frozenset({"kind", "job", "args"})
 _DRAGGED = frozenset({"from_at", "to_at"})  # the arguments of a drag, both always given
 _BY_CLOCK = frozenset({"from", "to"})
+# How far from now a moment may be, either way: the page never sends one further.
+_MOMENT_REACH = timedelta(days=400)
 QUESTION = "Move {name} from {old} to {new}?"  # asked when a dragged run is let go
 NOT_MAIL_SETTINGS = (
     'The mail settings must be an object with "server", "port", "user", "from", "to" and '
@@ -119,12 +121,12 @@ def _same(given: str, token: str) -> bool:
     return hmac.compare_digest(given.encode(), token.encode())
 
 
-def _page_request(body: object, tz: tzinfo) -> Request | str:
+def _page_request(body: object, now: datetime) -> Request | str:
     """The request one of the page's controls sends, or why the body is not one (a sentence).
     Only its shape is checked: what its values mean, a time included, is for the rules. A moment
     must be text a moment can be read from. A move or a retime gives clock times or moments,
     never a mix; a drag (a `move` by moments) gives both its moments, and a retime both of
-    whichever it gives. A moment that cannot be shown in `tz` is not a moment."""
+    whichever it gives. A moment more than 400 days from `now` is not a moment (`_reads_as`)."""
     if not isinstance(body, dict) or not body.keys() <= _PAGE_BODY:
         return NOT_A_REQUEST
     kind, job, args = body.get("kind"), body.get("job"), body.get("args", {})
@@ -138,7 +140,7 @@ def _page_request(body: object, tz: tzinfo) -> Request | str:
     for name, value in args.items():
         if name not in allowed:
             return f'{kind} takes no argument "{name}".'
-        if not _reads_as(allowed[name], value, tz):
+        if not _reads_as(allowed[name], value, now):
             return f"{name} must be {_KEPT_AS[allowed[name]]}."
     dragged, by_clock = args.keys() & _DRAGGED, args.keys() & _BY_CLOCK
     if dragged and by_clock:
@@ -150,18 +152,19 @@ def _page_request(body: object, tz: tzinfo) -> Request | str:
     return Request(kind, job, dict(args))
 
 
-def _reads_as(kept_as: type, value: object, tz: tzinfo) -> bool:
-    """Whether an argument's value is of its type; a moment is text `clock.from_text` reads that
-    can also be turned into `tz` (one near year 1 or 9999 cannot)."""
+def _reads_as(kept_as: type, value: object, now: datetime) -> bool:
+    """Whether an argument's value is of its type; a moment is text `clock.from_text` reads, no
+    more than 400 days from `now` either way. The page never sends one further, and that keeps
+    out every moment near year 1 or 9999, whose day the rules could not work out in local time."""
     if kept_as is not datetime:
         return isinstance(value, kept_as)
     if not isinstance(value, str):
         return False
     try:
-        from_text(value).astimezone(tz)
-    except (ValueError, OverflowError):
+        moment = from_text(value)
+    except ValueError:
         return False
-    return True
+    return abs(moment - now) <= _MOMENT_REACH
 
 
 def _is_drag(asked: Request) -> bool:
@@ -542,10 +545,10 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         day document made from the state the rules would give, and `question`, asked when it is
         let go (both null for a refusal). A drag or a retime the page cannot turn into a request
         (`forms.Refused`) is answered as a refusal."""
-        asked = _page_request(request.get_json(silent=True), tz)
+        now = clock.now()
+        asked = _page_request(request.get_json(silent=True), now)
         if isinstance(asked, str):
             return {"error": asked}, 400
-        now = clock.now()
         conn = db.connect(home)
         try:
             sent = asked
@@ -580,10 +583,10 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         `said.done` when it is done, else the sentence of `said.not_done`. A drag or a retime is
         sent as the request it becomes (`_turned`); one the page cannot turn into a request
         (`forms.Refused`) is refused, and nothing is sent."""
-        asked = _page_request(request.get_json(silent=True), tz)
+        now = clock.now()
+        asked = _page_request(request.get_json(silent=True), now)
         if isinstance(asked, str):
             return {"error": asked}, 400
-        now = clock.now()
         conn = db.connect(home)
         try:
             before = store.load_state(conn, now)

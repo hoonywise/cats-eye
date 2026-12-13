@@ -772,6 +772,20 @@ def test_a_move_by_moments_is_checked_for_its_shape(home, args, error):
         ),
         ({"from": 10, "to": "11:00"}, "from must be a time written as HH:MM."),
         ({"from_at": "2026-12-08T18:00:00Z", "to_at": "tomorrow"}, f"to_at must be {MOMENT}."),
+        # More than 400 days from now: the page never sends it, and near year 9999 the rules'
+        # own times on that day could not be worked out.
+        (
+            {"from_at": "2026-12-08T18:00:00Z", "to_at": "9999-12-31T23:00:00Z"},
+            f"to_at must be {MOMENT}.",
+        ),
+        (
+            {"from_at": "2026-12-08T18:00:00Z", "to_at": "2028-01-13T18:00:00Z"},
+            f"to_at must be {MOMENT}.",
+        ),
+        (
+            {"from_at": "2025-11-02T18:00:00Z", "to_at": "2026-12-08T19:00:00Z"},
+            f"from_at must be {MOMENT}.",
+        ),
         (
             {"from": "10:00", "to": "11:00", "with_followers": True},
             'retime takes no argument "with_followers".',

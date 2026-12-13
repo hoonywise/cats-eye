@@ -109,7 +109,9 @@ def move_request(
     local clock times, as the command line's `move` takes them. Refused when either moment is not
     on now's local day: `move` takes clock times for today, so a moment of another day would move
     the wrong run; and refused when `to_at` is the second of a repeated hour, which `move` would
-    read as the first. Whether the run can be moved there is for the rules' `move`."""
+    read as the first. `to_at` is taken to the minute (`_minute`). Whether the run can be moved
+    there is for the rules' `move`."""
+    to_at = _minute(to_at)
     day = times.local_day(now, tz)
     if times.local_day(from_at, tz) != day or times.local_day(to_at, tz) != day:
         raise Refused(ONLY_TODAY)
@@ -135,9 +137,10 @@ def retime_request(
     a 02:30 dragged from its 3:00 run on the spring-forward day is 02:30. The new time is
     `to_time` when it was typed (`to_at` is then its moment today: a 02:30 typed on the
     spring-forward day is saved as 02:30, though it runs at 3:00 that day), else `to_at`'s clock
-    time. Refused with `rules.retime_refusal`'s reason, judged for `to_at`. Its `was` is the entry
-    it was made from, as the job form sends it: a change to the job before the rules apply it
-    refuses it."""
+    time. `to_at` is taken to the minute (`_minute`). Refused with `rules.retime_refusal`'s reason,
+    judged for `to_at`. Its `was` is the entry it was made from, as the job form sends it: a
+    change to the job before the rules apply it refuses it."""
+    to_at = _minute(to_at)
     refusal = rules.retime_refusal(state, job_key, from_at, to_at, now, tz)
     if refusal is not None:
         raise Refused(refusal)
@@ -160,6 +163,12 @@ def today_at(text: str, now: datetime, tz: tzinfo) -> datetime:
     if found is None:
         raise Refused(rules.NOT_A_TIME.format(text=text))
     return times.local_to_utc(times.local_day(now, tz), found, tz)
+
+
+def _minute(moment: datetime) -> datetime:
+    """The moment with no seconds: the page sends whole minutes, as a jobs file and `move` hold
+    times, so a moment with seconds is taken as the minute it is in."""
+    return moment.replace(second=0, microsecond=0)
 
 
 def _clock(moment: datetime, tz: tzinfo) -> str:

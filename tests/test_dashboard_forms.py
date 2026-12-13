@@ -5,7 +5,7 @@ import os
 import re
 from contextlib import closing
 from dataclasses import replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 
 import pytest
 
@@ -449,6 +449,20 @@ def test_from_now_on_replaces_only_the_time_that_was_dragged():
 def test_a_drag_becomes_a_move_in_local_clock_times():
     asked = forms.move_request(job("a", start=at("09:00")), local(9), local(10, 15), local(8), LA)
     assert asked == Request("move", "a", {"from": "09:00", "to": "10:15"})
+
+
+def test_a_drag_to_a_moment_with_seconds_is_a_drag_to_its_minute():
+    """The page sends whole minutes; a moment with seconds is taken as its minute, not refused as
+    the second of a repeated hour (in UTC no hour comes twice)."""
+    day = date(2026, 12, 12)
+    eight, nine = (datetime.combine(day, time(h), tzinfo=UTC) for h in (8, 9))
+    a = job("a", start=at("08:00"))
+    asked = forms.move_request(a, eight, nine + timedelta(seconds=30), eight, UTC)
+    assert asked == Request("move", "a", {"from": "08:00", "to": "09:00"})
+    w = World(a, start=eight - timedelta(hours=1), tz=UTC)
+    with_seconds = nine + timedelta(seconds=30, microseconds=5)
+    retimed = forms.retime_request(w.state, "a", eight, with_seconds, eight, UTC)
+    assert retimed.args["job"]["start"] == {"at": ["09:00"]}
 
 
 def test_a_clock_time_of_the_move_dialog_is_todays_moment():
