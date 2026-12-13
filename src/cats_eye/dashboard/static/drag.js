@@ -195,12 +195,11 @@ function heard(drag, got) {
   if (stale) askAbout(drag);
   // Let go, the question must name the time it was let go at: that answer is waited for.
   if (stale && drag.dropped) return;
-  if (got.error !== undefined) {
-    bubbleSays(got.error.message);
-  } else if (got.answer.refusal !== null) {
+  if (got.error !== undefined || got.answer.refusal !== null) {
     drawActual(drag.range); // no day is shown for a time the pointer is not on
     app.classList.remove("previewing");
-    bubbleSays("", got.answer.refusal);
+    if (got.error !== undefined) bubbleSays(got.error.message);
+    else bubbleSays("", got.answer.refusal);
   } else {
     drawPreview(got.answer.day, drag.range);
     app.classList.add("previewing");

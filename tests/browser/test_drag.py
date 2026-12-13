@@ -264,6 +264,36 @@ def test_a_time_the_rules_refuse_is_said_while_dragging(served_two_times, page):
     assert requests_made(home) == 0
 
 
+def test_a_drag_whose_preview_fails_shows_the_day_as_it_is(
+    served_for_drag, page, page_errors, let_go
+):
+    url, _, _ = served_for_drag
+    page.goto(url)
+    page.wait_for_selector(B_BAR)
+    before = page.locator(B_BAR).bounding_box()["x"]
+    answered: list[int] = []
+
+    def fail_after_a_few(route: "Route") -> None:
+        if len(answered) < 2:
+            answered.append(1)
+            route.continue_()
+        else:
+            route.abort()
+
+    page.route("**/api/preview", fail_after_a_few)
+    drag(page, B_BAR, 97)
+    expect(page.locator("#bubble")).to_have_text(
+        "The dashboard is not answering.", use_inner_text=True
+    )
+    assert len(answered) == 2
+    expect(page.locator(".ce-app")).not_to_have_class(re.compile(r"\bpreviewing\b"))
+    assert abs(page.locator(B_BAR).bounding_box()["x"] - before) < 1
+    drop(page)
+    expect(page.locator("#pop")).to_be_hidden()
+    assert page_errors and all("ERR_FAILED" in error for error in page_errors)  # the aborted asks
+    page_errors.clear()
+
+
 def test_a_send_refused_meanwhile_is_said_and_closed(served_for_drag, page):
     """The question was asked at 8:10; by the time "Just today" is pressed, the time chosen has
     passed. The rules' reason is said with only Close, and the timeline is put back."""
