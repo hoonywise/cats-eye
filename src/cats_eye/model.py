@@ -94,6 +94,7 @@ class Job:
     email: frozenset[str] = EVENTS
     usual_length_s: int | None = None
     on_since: datetime | None = None
+    changed_on_page: bool = False  # last changed on the page; never in a jobs file
 
 
 @dataclass(frozen=True)
@@ -152,6 +153,7 @@ class State:
     changes: tuple[Change, ...]
     scheduled_through: datetime
     awake_since: datetime
+    removed_on_page: frozenset[str] = frozenset()  # keys of jobs removed on the page
 
 
 @dataclass(frozen=True)

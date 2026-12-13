@@ -95,6 +95,26 @@ def off_warnings(jobs: Mapping[str, Job], job_key: str) -> list[str]:
     ]
 
 
+def shared_changes(stored: Mapping[str, str | None], table: Mapping[str, str | None]) -> list[str]:
+    """What saving the shared things `table` would change in the `stored` ones, one sentence a
+    thing that differs, in key order; none when they are the same."""
+    lines: list[str] = []
+    for key in sorted(stored.keys() | table.keys()):
+        if key not in table:
+            lines.append(f"{key} will be removed.")
+            continue
+        name = table[key]
+        if key not in stored:
+            lines.append(
+                f"{key} will be added." if name is None else f"{key} will be added, named {name}."
+            )
+        elif name != stored[key]:
+            lines.append(
+                f"{key} will lose its name." if name is None else f"{key} will be renamed {name}."
+            )
+    return lines
+
+
 def _unknown(request: Request) -> ValueError:
     return ValueError(f"no sentence for a {request.kind} request")
 
@@ -117,6 +137,12 @@ def done(request: Request, name: str, before: State, after: State, tz: tzinfo) -
             return [f"{name} is on."]
         case "off":
             return [f"{name} is off.", *off_warnings(after.jobs, key)]
+        case "save_job":
+            return [f"{name} is saved."]
+        case "remove_job":
+            return [f"{name} is removed."]
+        case "set_shared":
+            return ["The shared things are saved."]
         case _:
             raise _unknown(request)
 
@@ -136,6 +162,12 @@ def will(request: Request, name: str, before: State, after: State, tz: tzinfo) -
             return f"{name} will be on. Its times count from now."
         case "off":
             return f"{name} will be off until it is turned on again."
+        case "save_job":
+            return f"{name} will be saved."
+        case "remove_job":
+            return f"{name} will be removed. Its past runs are kept."
+        case "set_shared":
+            return "The shared things will be saved."
         case _:
             raise _unknown(request)
 

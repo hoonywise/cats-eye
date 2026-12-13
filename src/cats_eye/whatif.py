@@ -3,7 +3,9 @@
 Nothing here decides anything and nothing is written. Each line is read from one of three
 places: the rules' answer to the request, the request's own sentence (`said`), and the plan for
 the rest of the day made from the state before and from the state after (`today.plan_of`). The
-plan assumes each try succeeds, so nothing is said about retries.
+plan assumes each try succeeds, so nothing is said about retries. A change to the shared things
+is made outside the state: it is said from its table compared with the one stored
+(`said.shared_changes`).
 """
 
 import sqlite3
@@ -25,6 +27,8 @@ _GOING = frozenset({forecast.PLANNED, *(state.value for state in ACTIVE)})
 _NOT_ABOUT_WHAT_STAYS = frozenset({"run_now", "stop"})
 # Requests whose own sentence names the run of the change they make.
 _NAME_A_RUN = frozenset({"skip", "move"})
+# Requests that can give the job's runs new slots (a new time): its runs are matched in order.
+_NEW_SLOTS = frozenset({"save_job"})
 
 type _Names = Callable[[str], str]
 type _Pair = tuple[forecast.PlanItem | None, forecast.PlanItem | None]
@@ -53,8 +57,15 @@ def _preview(
     after, refusal = rules.request(before, request, now, tz, live=live)
     if refusal is not None:
         return Preview(refusal, (), None)
-    if after == before:  # accepted, and nothing changes: the one place this is said
-        return Preview(None, (NOTHING,), after)
+    if request.kind == "set_shared":
+        # Accepted, it leaves the state as it was: the scheduler saves the table outside it. What
+        # it changes is said by comparing it with the table stored.
+        found = said.shared_changes(store.shared(conn), request.args["things"])
+        if not found:
+            return Preview(None, (NOTHING,), after)
+        return Preview(None, (said.will(request, "", before, after, tz), *found), after)
+    if after == before:
+        return Preview(None, (NOTHING,), after)  # accepted, and nothing changes
     name = _names(conn, after, before)
     key = request.job_key or ""
     # The request's own sentence first; for `off`, its warnings. When either plan cannot be
@@ -123,7 +134,10 @@ def _differences(
         return item.run_id not in ended and not is_named(item)
 
     listed = {item.job_key for item in will_be}
-    pairs = _pairs([i for i in planned if kept(i)], [i for i in will_be if kept(i)])
+    # A saved job's changed time is a new slot: its runs to come are matched across slots, so
+    # a run whose time changed is said to move.
+    across = own if request.kind in _NEW_SLOTS else None
+    pairs = _pairs([i for i in planned if kept(i)], [i for i in will_be if kept(i)], across)
     for was, will in pairs:
         if was is None:
             assert will is not None  # a pair has at least one side
@@ -151,26 +165,33 @@ def _named_slot(request: Request, before: State, after: State) -> datetime | Non
 
 
 def _pairs(
-    planned: Sequence[forecast.PlanItem], will_be: Sequence[forecast.PlanItem]
+    planned: Sequence[forecast.PlanItem],
+    will_be: Sequence[forecast.PlanItem],
+    across: str | None = None,
 ) -> list[_Pair]:
     """The items of the two plans, matched. An item of a run in the state is matched with the
     item of the same run; one whose run is in only one plan (a run the request made) is alone.
-    The other items are matched by job and slot (`_same_start_first`)."""
+    The other items are matched by job and slot (`_same_start_first`); those of the job `across`
+    by job alone, whatever their slots."""
     by_run = {i.run_id: i for i in will_be if i.run_id is not None}
     was_runs = {i.run_id for i in planned if i.run_id is not None}
     pairs: list[_Pair] = []
     groups: dict[tuple[str, datetime | None], tuple[list[forecast.PlanItem], ...]] = {}
+
+    def group(item: forecast.PlanItem) -> tuple[str, datetime | None]:
+        return item.job_key, None if item.job_key == across else item.slot
+
     for item in planned:
         if item.run_id is not None:
             pairs.append((item, by_run.get(item.run_id)))
         else:
-            groups.setdefault((item.job_key, item.slot), ([], []))[0].append(item)
+            groups.setdefault(group(item), ([], []))[0].append(item)
     for item in will_be:
         if item.run_id is not None:
             if item.run_id not in was_runs:
                 pairs.append((None, item))
         else:
-            groups.setdefault((item.job_key, item.slot), ([], []))[1].append(item)
+            groups.setdefault(group(item), ([], []))[1].append(item)
     for olds, news in groups.values():
         pairs += _same_start_first(olds, news)
     return pairs
@@ -182,7 +203,8 @@ def _same_start_first(
     """The items of one job and slot, matched: first the items with the same start, then the
     rest in order. A slot has one run, so this matters for items with no slot, as every run of a
     job that starts after another has: when a move takes one such run past another, the run
-    that keeps its start is not taken to move."""
+    that keeps its start is not taken to move. It matters too for a saved job's runs, matched
+    across slots: a time that stays keeps its run, and a changed one moves."""
     rest = list(news)
     pairs: list[_Pair] = []
     unmatched: list[forecast.PlanItem] = []
@@ -216,13 +238,13 @@ def _difference(
         # has a run there, and that job is still planned.
         return None if was.job_key in listed else f"{job} is no longer planned today."
     if _ends(will):
-        if _ends(was):
+        if not _ends(was):
+            return _will_end(job, _when(was), will, tz)
+        # Neither runs. Matched across slots (a saved job's new time), the one after can be at
+        # another time: it is said at its own time, so a new time that will not run is said.
+        if _shown(_when(was), tz) == _shown(_when(will), tz):
             return None
-        moment = _when(was)
-        words = _words(will.state, will.note)
-        if moment is None:
-            return f"{job}'s run will be {words}."
-        return f"{job}'s {show_time(moment, tz)} run will be {words}."
+        return _will_end(job, _when(will), will, tz)
     if was.start is not None and will.start is not None:
         old, new = show_time(was.start, tz), show_time(will.start, tz)
         if old == new:
@@ -233,6 +255,19 @@ def _difference(
     # It had a time before and has none after, or the other way round, or it was not going to
     # run before: it is said as the plan after has it.
     return _new(will, name, tz)
+
+
+def _will_end(job: str, moment: datetime | None, item: forecast.PlanItem, tz: tzinfo) -> str:
+    """The line for an item of the plan after that ends without starting, named by `moment`."""
+    words = _words(item.state, item.note)
+    if moment is None:
+        return f"{job}'s run will be {words}."
+    return f"{job}'s {show_time(moment, tz)} run will be {words}."
+
+
+def _shown(moment: datetime | None, tz: tzinfo) -> str | None:
+    """The moment as the lines show it (to the minute); None for none."""
+    return None if moment is None else show_time(moment, tz)
 
 
 def _new(item: forecast.PlanItem, name: _Names, tz: tzinfo) -> str:

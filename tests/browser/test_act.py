@@ -2,7 +2,6 @@
 with its controls, and the dialog that says what a control would do before it is sent."""
 
 import re
-import time
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
@@ -24,6 +23,10 @@ if TYPE_CHECKING:
 
 NOT_ANSWERING = (
     "The dashboard is not answering. It may be restarting. This page will catch up by itself."
+)
+UNSURE = (
+    "The dashboard did not answer in time. The change may still be made: "
+    "look at the page before you press Do it again."
 )
 RESTARTED = "Not done: the dashboard has restarted. This page will reload."
 SELECTED = re.compile(r"\bsel\b")
@@ -55,6 +58,16 @@ def open_pane(page: "Page", url: str, key: str) -> None:
     page.goto(url)
     page.click(f".ce-row[data-job={key}] .ce-name")
     expect(page.locator("#pane-name")).to_have_text(key.capitalize())
+
+
+def tab_to_job(page: "Page", key: str) -> None:
+    """Tabs through the page until the job's name has the focus; fails when it never does."""
+    on = "() => document.activeElement.closest('.ce-row[data-job]')?.dataset.job ?? null"
+    for _ in range(40):
+        page.keyboard.press("Tab")
+        if page.evaluate(on) == key:
+            return
+    pytest.fail(f"the focus never reached the job {key} in 40 presses of Tab")
 
 
 def the_dialog(page: "Page", control: str) -> "Locator":
@@ -193,19 +206,30 @@ def test_a_refusal_is_said_and_can_only_be_closed(served, page, let_go):
     assert requests_made(home) == 0
 
 
-def test_the_documents_are_asked_for_at_once_after_a_change(served, page):
+def paced(page: "Page", url: str, every_ms: int) -> None:
+    """The home page at `url` asks for its documents every `every_ms`: its <html> says
+    data-every-ms, as a test may make it."""
+
+    def answer(route: "Route") -> None:
+        got = route.fetch()
+        body = got.text().replace("<html ", f'<html data-every-ms="{every_ms}" ', 1)
+        route.fulfill(response=got, body=body)
+
+    page.route(f"{url}/", answer)
+
+
+def test_the_documents_are_asked_for_at_once_after_a_change(served, page, let_go):
     url, _, _ = served
+    paced(page, url, 60_000)  # only the ask made at once after "Do it" can come in time
     open_pane(page, url, "publish")
+    expect(page.locator("html")).to_have_attribute("data-every-ms", "60000")
     switch = page.locator("#pane-switch")
     expect(switch).to_have_attribute("aria-checked", "true")
-    asked: list[tuple[str, float]] = []
-    answered: list[float] = []
-    page.on("request", lambda sent: asked.append((urlparse(sent.url).path, time.monotonic())))
+    seen: list[str] = []  # in order: each ask by its path, and the answer to /api/requests
+    page.on("request", lambda sent: seen.append(urlparse(sent.url).path))
     page.on(
         "response",
-        lambda got: (
-            answered.append(time.monotonic()) if urlparse(got.url).path == "/api/requests" else None
-        ),
+        lambda got: seen.append("answered") if urlparse(got.url).path == "/api/requests" else None,
     )
     dialog = the_dialog(page, "off")
     expect(dialog.locator("h2")).to_have_text("Turn off · Publish")
@@ -216,9 +240,9 @@ def test_the_documents_are_asked_for_at_once_after_a_change(served, page):
     expect(dialog.locator(".ce-outcome li").first).to_have_text("Publish is off.")
     expect(switch).to_have_attribute("aria-checked", "false")
     expect(page.locator("#jobs tr[data-job=publish]")).to_contain_text("off")
-    [done] = answered
+    done = seen.index("answered")
     for path in ("/api/day", "/api/jobs/publish"):
-        assert any(0 <= moment - done < 0.5 for found, moment in asked if found == path), path
+        assert path in seen[done:], path  # asked again after the answer: its timer is a minute
 
 
 # ---------------------------------------------------------------- the job pane
@@ -250,11 +274,7 @@ def test_the_pane_opens_from_the_keyboard(served, page):
     url, _, _ = served
     page.goto(url)
     expect(page.locator(".ce-row[data-job=publish]")).to_have_count(1)
-    on = "() => document.activeElement.closest('.ce-row[data-job]')?.dataset.job ?? null"
-    for _ in range(40):  # Tab through the page until Publish's name has the focus
-        page.keyboard.press("Tab")
-        if page.evaluate(on) == "publish":
-            break
+    tab_to_job(page, "publish")
     focused = page.locator(":focus")
     expect(focused).to_have_role("button")
     expect(focused).to_have_accessible_name("Publish")
@@ -280,11 +300,7 @@ def test_a_row_drawn_again_keeps_the_focus_on_its_job_name(served, page, let_go)
     rewritten(page, "**/api/day*", change)
     page.goto(url)
     expect(page.locator(".ce-row[data-job=refresh]")).to_have_count(1)
-    on = "() => document.activeElement.closest('.ce-row[data-job]')?.dataset.job ?? null"
-    for _ in range(40):  # Tab through the page until Refresh's name has the focus
-        page.keyboard.press("Tab")
-        if page.evaluate(on) == "refresh":
-            break
+    tab_to_job(page, "refresh")
     name = page.locator(".ce-row[data-job=refresh] .ce-job")
     expect(name).to_be_focused()
     page.locator(".ce-row[data-job=refresh]").evaluate("row => { row.kept = true; }")
@@ -299,11 +315,7 @@ def test_the_focus_follows_the_dialog_and_the_pane(served, page):
     url, _, _ = served
     page.goto(url)
     expect(page.locator(".ce-row[data-job=publish]")).to_have_count(1)
-    on = "() => document.activeElement.closest('.ce-row[data-job]')?.dataset.job ?? null"
-    for _ in range(40):  # Tab through the page until Publish's name has the focus
-        page.keyboard.press("Tab")
-        if page.evaluate(on) == "publish":
-            break
+    tab_to_job(page, "publish")
     page.keyboard.press("Enter")
     expect(page.locator("#pane-name")).to_have_text("Publish")
     expect(page.locator("#pane-name")).to_be_focused()
@@ -841,3 +853,16 @@ def test_a_refusal_with_no_restart_is_not_said_to_be_one(served, page, page_erro
     assert requests_made(home) == 0
     assert page_errors and all("403" in error for error in page_errors)  # the refusal
     page_errors.clear()
+
+
+def test_a_request_that_got_no_answer_in_time_says_the_change_may_be_made(served, page, let_go):
+    url, _, _ = served
+    open_pane(page, url, "publish")
+    page.evaluate("document.documentElement.dataset.answerWithinMs = '600'")
+    held: list[Route] = []
+    page.route("**/api/requests", lambda route: held.append(route))  # never answered
+    dialog = the_dialog(page, "skip")
+    dialog.get_by_role("button", name="Do it").click()
+    expect(page.locator("#ask-unsure")).to_have_text(UNSURE, timeout=6000)
+    expect(page.locator("#ask-failed")).to_be_hidden()
+    assert held

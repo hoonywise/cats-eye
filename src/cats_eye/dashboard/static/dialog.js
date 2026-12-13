@@ -1,22 +1,29 @@
 // The dialog before a change. It says what a request would do, as the rules and the plan say it
-// (POST /api/preview), sends it only when "Do it" is pressed (POST /api/requests), and then says
-// what was done. Its words are in the page (base.html); its lines come from the dashboard.
+// (POST /api/preview), with the preview's warning on a line of its own when it has one, sends it
+// only when "Do it" is pressed (POST /api/requests), and then says what was done. Its words are in
+// the page (base.html); its lines come from the dashboard.
 //
 // A request refused with 403 carries a token an earlier start of the dashboard gave the page:
 // when the day's document says the dashboard has started again since, the dialog says so and the
-// page reloads when the dialog closes.
+// page reloads when the dialog closes. A page's requests that do not go through the dialog (the
+// settings page's mail and checks) say it with `failureWords`.
 import { get, post } from "./api.js";
 import { make } from "./dom.js";
 
 // Sent on `document` once a request has gone to the dashboard, whatever came of it.
 export const SENT = "cats-eye-sent";
+// How long a page that is not in the dialog shows that the dashboard has restarted before it
+// reloads: the home page's pace.
+const RELOAD_AFTER_MS = 3000;
 
 // The parts of the dialog that are shown or hidden, by id.
 const PARTS = [
   "ask-lines",
+  "ask-warning",
   "ask-refusal",
   "ask-restarted",
   "ask-failed",
+  "ask-unsure",
   "ask-outcome",
   "ask-do",
   "ask-cancel",
@@ -53,14 +60,32 @@ async function restartedSince() {
   }
 }
 
-// Says why a request failed: the dashboard has restarted, or the failure's own sentence. Nothing,
-// when the dialog was closed meanwhile.
-async function sayFailed(error, isClosed) {
-  const restarted = error.status === 403 && (await restartedSince());
+// True when the request failed because the dashboard has restarted since it gave the page its
+// token: it was refused (403), and the day's document comes from a later start.
+async function restartedBy(error) {
+  return error.status === 403 && (await restartedSince());
+}
+
+// For a request a page sends without the dialog: when it failed because the dashboard has
+// restarted, the dialog's sentence for that, and the page reloads a moment later; otherwise the
+// failure's own sentence.
+export async function failureWords(error) {
+  if (!(await restartedBy(error))) return error.message;
+  window.setTimeout(reloadWhenFree, RELOAD_AFTER_MS);
+  return byId("ask-restarted").textContent;
+}
+
+// Says why a request failed: the dashboard has restarted, the change may have been made, or the
+// failure's own sentence. Nothing, when the dialog was closed meanwhile. `sent`: the failed ask
+// was the request itself; with no answer to it, not even a refusal, the change may be made.
+async function sayFailed(error, isClosed, sent = false) {
+  const restarted = await restartedBy(error);
   if (isClosed()) return;
   if (restarted) {
     reloadOnClose = true;
     showOnly("ask-restarted", "ask-close");
+  } else if (sent && !error.answered && error.status === 0) {
+    showOnly("ask-unsure", "ask-close");
   } else {
     byId("ask-failed").textContent = error.message;
     showOnly("ask-failed", "ask-close");
@@ -122,7 +147,7 @@ export function ask(title, body) {
           listed("ask-outcome", answer.lines);
           showOnly("ask-outcome", "ask-close");
         } catch (error) {
-          await sayFailed(error, () => false);
+          await sayFailed(error, () => false, true);
         } finally {
           sending = false;
           if (!dialog.open) dialog.showModal(); // closed while it was on its way
@@ -141,8 +166,11 @@ export function ask(title, body) {
           byId("ask-reason").textContent = answer.refusal;
           showOnly("ask-refusal", "ask-close");
         } else {
+          const warning = typeof answer.warning === "string" ? answer.warning : null;
           listed("ask-lines", answer.lines);
-          showOnly("ask-lines", "ask-do", "ask-cancel");
+          byId("ask-warning").textContent = warning ?? "";
+          const shown = ["ask-lines", "ask-do", "ask-cancel"];
+          showOnly(...shown, ...(warning === null ? [] : ["ask-warning"]));
         }
       },
       (error) => sayFailed(error, () => closed),

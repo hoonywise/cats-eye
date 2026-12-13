@@ -1,0 +1,123 @@
+{% extends "base.html" %}
+{% block title %}{% if new %}Add a job{% else %}Change {{ name }}{% endif %} - cats-eye{% endblock %}
+{% block scripts %}<script type="module" src="{{ url_for('static', filename='form.js') }}"></script>{% endblock %}
+{% block main %}
+{% set back = "/" if new else "/#job=" ~ (key|urlencode) %}
+<noscript><p class="ce-noscript">This form needs JavaScript. Turn JavaScript on for it, then reload the page.</p></noscript>
+<form class="ce-form" id="job-form" data-key="{{ key }}" data-new="{{ 'true' if new else 'false' }}" novalidate>
+<div class="ce-form-head">
+<h1>{% if new %}Add a job{% else %}Change {{ name }}{% endif %}</h1>
+<a class="ce-btn" href="{{ back }}">Back</a>
+</div>
+<p class="ce-form-error" id="form-error" role="alert" hidden></p>
+<div class="ce-form-refusal" id="form-refusal" role="alert" hidden>
+<p>Not possible:</p>
+<ul class="ce-lines" id="form-mistakes"></ul>
+</div>
+<fieldset class="ce-form-parts" id="form-parts" disabled>
+
+<fieldset class="ce-part" id="name">
+<legend>Name</legend>
+<p><label>It is called <input class="ce-field ce-wide" id="f-name" autocomplete="off"></label></p>
+<p><label>Its key is <input class="ce-field" id="f-key" value="{{ key }}" autocomplete="off" spellcheck="false"{% if not new %} readonly{% endif %}></label>
+{% if new %}<small class="ce-hint">It is made from the name; type another to choose it. A key uses lowercase letters, digits and hyphens.</small>{% else %}<small class="ce-hint">A job's key cannot change.</small>{% endif %}</p>
+</fieldset>
+
+<fieldset class="ce-part" id="runs">
+<legend>What it runs</legend>
+<p><label>It runs <input class="ce-field ce-wide" id="f-command" spellcheck="false"></label>
+<label>in the folder <input class="ce-field ce-wide" id="f-folder" spellcheck="false"></label></p>
+<p><label for="f-env">It is given these values, one NAME=value a line:</label></p>
+<textarea class="ce-field ce-wide" id="f-env" rows="3" spellcheck="false"></textarea>
+</fieldset>
+
+<fieldset class="ce-part" id="when">
+<legend>When it starts</legend>
+<div class="ce-choice"><label><input type="radio" name="start" value="at"> at these times:</label>
+<input class="ce-field" id="f-at" aria-label="At these times" placeholder="08:45, 13:00" spellcheck="false">
+<span class="ce-days" role="group" aria-label="On these days, at these times">on {% for day in days %}<label class="ce-tick"><input type="checkbox" name="at-days" value="{{ day }}" checked> {{ day|capitalize }}</label>{% endfor %}</span></div>
+<div class="ce-choice"><label><input type="radio" name="start" value="every"> every</label>
+<input class="ce-field ce-short" id="f-every" aria-label="Every" placeholder="6h" spellcheck="false">
+counted from <input class="ce-field ce-short" id="f-from" aria-label="Counted from" placeholder="00:00" spellcheck="false">
+<span class="ce-days" role="group" aria-label="On these days, every">on {% for day in days %}<label class="ce-tick"><input type="checkbox" name="every-days" value="{{ day }}" checked> {{ day|capitalize }}</label>{% endfor %}</span>
+<label class="ce-tick"><input type="checkbox" id="f-until-success"> until it succeeds, then switch itself off</label></div>
+<div class="ce-choice"><label><input type="radio" name="start" value="after"> after</label>
+<select class="ce-field" id="f-after" aria-label="After this job"></select>
+<label class="ce-tick"><input type="radio" name="only-if" value="succeeded" checked> only if it succeeded</label>
+<label class="ce-tick"><input type="radio" name="only-if" value="either_way"> either way</label></div>
+<div class="ce-choice"><label><input type="radio" name="start" value="hand" checked> only by hand</label></div>
+<small class="ce-hint">Times are this PC's clock, written as HH:MM and separated by commas. A length is written like 90s, 5m, 2h or 1d.</small>
+</fieldset>
+
+<fieldset class="ce-part" id="shares">
+<legend>What it shares</legend>
+<p>It uses these shared things, one job at a time: <span class="ce-days" id="f-shares" role="group" aria-label="Shared things"></span>
+<label>and a new one called <input class="ce-field" id="f-new-share" placeholder="bi-token" spellcheck="false"></label></p>
+<small class="ce-hint">Jobs that share a thing never run at the same time.</small>
+</fieldset>
+
+<fieldset class="ce-part" id="check">
+<legend>A check to wait for</legend>
+<div class="ce-choice"><label><input type="radio" name="check" value="none" checked> It waits for no check.</label></div>
+<div class="ce-choice"><label><input type="radio" name="check" value="command"> It waits for the check</label>
+<input class="ce-field ce-wide" id="f-check-command" aria-label="The check" spellcheck="false">,
+asked every <input class="ce-field ce-short" id="f-check-every" value="{{ defaults.check_every }}" aria-label="Asked every" spellcheck="false">
+for up to <input class="ce-field ce-short" id="f-check-up-to" value="{{ defaults.check_up_to }}" aria-label="For up to" spellcheck="false">, and then:
+<label class="ce-tick"><input type="radio" name="check-then" value="run"{% if defaults.check_then == "run" %} checked{% endif %}> run it anyway</label>
+<label class="ce-tick"><input type="radio" name="check-then" value="skip"{% if defaults.check_then == "skip" %} checked{% endif %}> skip it</label></div>
+<small class="ce-hint">The check passes when its command exits with code 0.</small>
+</fieldset>
+
+<fieldset class="ce-part" id="not-yet">
+<legend>Not yet</legend>
+<p><label>These exit codes mean "not yet": <input class="ce-field" id="f-not-yet" placeholder="75" spellcheck="false"></label></p>
+<small class="ce-hint">Separate the codes with commas. A "not yet" is neither a success nor a failure, and the jobs after it do not start.</small>
+</fieldset>
+
+<fieldset class="ce-part" id="if-fails">
+<legend>If it fails</legend>
+<p>It tries again <input class="ce-field ce-short" id="f-tries" value="{{ defaults.tries }}" aria-label="How many more tries" spellcheck="false"> more times,
+<input class="ce-field ce-short" id="f-retry-wait" aria-label="How long between tries" placeholder="5m" spellcheck="false"> apart.</p>
+</fieldset>
+
+<fieldset class="ce-part" id="too-long">
+<legend>Too long</legend>
+<p><label>It is stopped when it has run for <input class="ce-field ce-short" id="f-too-long" placeholder="2h" spellcheck="false"></label>. Leave it empty for no limit.</p>
+</fieldset>
+
+<fieldset class="ce-part" id="if-missed">
+<legend>If missed</legend>
+<p><label>A missed run may still start up to <input class="ce-field ce-short" id="f-if-missed" value="{{ defaults.if_missed }}" spellcheck="false"> late.</label></p>
+</fieldset>
+
+<fieldset class="ce-part" id="late-start">
+<legend>Late start</legend>
+<p><label>An alert is sent when it is still waiting <input class="ce-field ce-short" id="f-late-start" value="{{ defaults.late_start }}" spellcheck="false"> after its time</label>, when "it starts late" is ticked under Email me.</p>
+</fieldset>
+
+<fieldset class="ce-part" id="if-interrupted">
+<legend>If interrupted</legend>
+<p>If it is interrupted,
+<label class="ce-tick"><input type="radio" name="if-interrupted" value="leave"{% if defaults.if_interrupted == "leave" %} checked{% endif %}> it is left as it is</label>
+<label class="ce-tick"><input type="radio" name="if-interrupted" value="run_again"{% if defaults.if_interrupted == "run_again" %} checked{% endif %}> it runs again, once</label></p>
+</fieldset>
+
+<fieldset class="ce-part" id="email">
+<legend>Email me</legend>
+<p>Email me when {% for event, words in events %}<label class="ce-tick"><input type="checkbox" name="email" value="{{ event }}"{% if event in defaults.email %} checked{% endif %}> {{ words }}</label> {% endfor %}</p>
+</fieldset>
+
+<fieldset class="ce-part" id="usual-length">
+<legend>Usual length</legend>
+<p><label>Until it has run, assume it takes <input class="ce-field ce-short" id="f-usual-length" placeholder="10m" spellcheck="false"></label>.</p>
+</fieldset>
+
+<div class="ce-buttons ce-form-buttons">
+{% if not new %}<button type="button" class="ce-btn" id="remove">Remove this job</button>{% endif %}
+<span class="ce-sp"></span>
+<a class="ce-btn" href="{{ back }}">Cancel</a>
+<button type="submit" class="ce-btn pri" id="save">Save</button>
+</div>
+</fieldset>
+</form>
+{% endblock %}

@@ -3,7 +3,7 @@ from dataclasses import replace
 import pytest
 
 from cats_eye import alerts, db, forecast, store, today
-from cats_eye.clock import FakeClock
+from cats_eye.clock import FakeClock, to_text
 from cats_eye.model import Check, Run, RunState, State, Try
 from tests.builders import LA, TUE, WED, World, at, job, local
 from tests.cli_helpers import (
@@ -298,3 +298,19 @@ def test_shares_words():
     assert today.shares_words(sharing, {"bi-token": "BI token", "disk": None}) == (
         "shares BI token, disk"
     )
+
+
+def test_the_last_run_is_the_one_that_ended_last_not_the_one_due_last(home):
+    # A run due at 8:00 ran long and ended at 9:30; a later one, due at 9:00, was skipped at 9:00.
+    conn = db.connect(home)
+    with db.transaction(conn):
+        for due, state, ended in (
+            (local(8), "succeeded", local(9, 30)),
+            (local(9), "skipped", local(9)),
+        ):
+            conn.execute(
+                "INSERT INTO runs (job_key, origin, due_at, state, created_at, ended_at)"
+                " VALUES ('build', 'schedule', ?, ?, ?, ?)",
+                (to_text(due), state, to_text(local(7)), to_text(ended)),
+            )
+    assert today.last_words(conn, "build", LA) == "succeeded Tue Dec 8, 9:30 AM"

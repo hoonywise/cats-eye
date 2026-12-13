@@ -396,6 +396,53 @@ def test_the_message_names_the_bad_address(
     assert "oops" in capsys.readouterr().err
 
 
+def test_mail_set_with_no_address_to_send_to(
+    home: Path, fake_keyring: FakeKeyring, capsys: pytest.CaptureFixture[str]
+):
+    args = ["mail", "set", "--server", "s", "--from", "me@example.com", "--to", " , "]
+    assert cli.main(["--home", str(home), *args, "--password-stdin"]) == 2
+    assert capsys.readouterr().err.strip() == "Give at least one address to send to."
+
+
+def test_read_makes_the_settings_the_command_and_the_page_save():
+    assert mail.read(" s.example.com ", 25, None, "me@example.com", "a@example.com, b@x.org") == (
+        mail.Settings(
+            "s.example.com", 25, "me@example.com", "me@example.com", ("a@example.com", "b@x.org")
+        )
+    )
+    assert mail.read("s", 587, "signin", "me@example.com", "a@example.com").user == "signin"
+    assert mail.read("s", 587, "", "me@example.com", "a@example.com").user == "me@example.com"
+
+
+@pytest.mark.parametrize(
+    "server, port, sender, to, sentence",
+    [
+        ("", 587, "me@example.com", "a@example.com", "Give the name of the mail server."),
+        ("s", 0, "me@example.com", "a@example.com", "The port must be a number from 1 to 65535."),
+        (
+            "s",
+            65536,
+            "me@example.com",
+            "a@example.com",
+            "The port must be a number from 1 to 65535.",
+        ),
+        ("s", 587, "me@example.com", " , ", "Give at least one address to send to."),
+        ("s", 587, "me", "a@example.com", "'me' is not an email address, so nothing was changed."),
+        (
+            "s",
+            587,
+            "me@example.com",
+            "a@example.com,b",
+            "'b' is not an email address, so nothing was changed.",
+        ),
+    ],
+)
+def test_read_says_what_is_wrong(server: str, port: int, sender: str, to: str, sentence: str):
+    with pytest.raises(ValueError) as refused:
+        mail.read(server, port, None, sender, to)
+    assert str(refused.value) == sentence
+
+
 @pytest.mark.parametrize("port", ["0", "65536", "-1", "abc"])
 def test_mail_set_refuses_a_bad_port(
     home: Path, fake_keyring: FakeKeyring, port: str, capsys: pytest.CaptureFixture[str]
@@ -436,3 +483,8 @@ def test_mail_set_accepts_the_edges_of_the_port_range(
         "p@example.com",
     ]
     assert cli.main(["--home", str(home), *args, "--password-stdin"]) == 0
+
+
+def test_the_two_sentences_the_command_line_and_the_page_share():
+    assert mail.password_not_saved(ValueError("locked")) == "The password was not saved: locked."
+    assert mail.set_up_words("me@example.org") == "Mail is set up to send from me@example.org."

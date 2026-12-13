@@ -98,7 +98,7 @@ export function update(root, doc, rangeId, nowMs) {
   const made = [];
   const rows = doc.rows.map((row) => {
     const same = kept.get(row.key);
-    if (same !== undefined && same.text === JSON.stringify(row)) return same;
+    if (same !== undefined && JSON.stringify(same.doc) === JSON.stringify(row)) return same;
     const fresh = jobRow(row, range, nowMs, now);
     made.push(fresh);
     return fresh;
@@ -190,7 +190,7 @@ function hours(range) {
 // A row's elements, and for each piece its drawn marks (each with the mark it draws), its label
 // and where the label begins: `gap` pixels after the place `at` (0 to 100) where its last mark
 // ends, or nowhere yet (`at` null) for a piece with no marks. `placeLabels` places the labels once
-// the row is laid out. `text` is the row's part of the document as it was drawn, and `moves`
+// the row is laid out. `doc` is the row's part of the document as it was drawn, and `moves`
 // says something in it is placed at "now".
 function jobRow(row, range, nowMs, now) {
   const name = make("div", "ce-name");
@@ -227,24 +227,26 @@ function jobRow(row, range, nowMs, now) {
       piece.label_at === "now" ||
       piece.marks.some((mark) => mark.start === "now" || mark.end === "now"),
   );
-  return { key: row.key, doc: row, text: JSON.stringify(row), drawn, track, nowLine, pieces, moves };
+  return { key: row.key, doc: row, drawn, track, nowLine, pieces, moves };
 }
 
-// The marks of a piece that are drawn: those inside the hours shown, of a look this page knows.
+// The marks of a piece that are drawn, each with the mark after it in the piece: those inside the
+// hours shown, of a look this page knows.
 function shownMarks(piece, range, nowMs) {
   const first = Date.parse(range.start);
   const last = Date.parse(range.end);
-  return piece.marks.filter((mark) => {
+  const shown = [];
+  piece.marks.forEach((mark, i) => {
     const start = moment(mark.start, nowMs);
     const end = mark.end === null ? start : moment(mark.end, nowMs);
     const known = BARS.has(mark.look) || POINTS.has(mark.look) || mark.look === "wait";
-    return known && end >= first && start <= last;
+    if (known && end >= first && start <= last) shown.push({ mark, next: piece.marks[i + 1] });
   });
+  return shown;
 }
 
 function drawnMarks(piece, range, nowMs) {
-  return shownMarks(piece, range, nowMs).map((mark) => {
-    const next = piece.marks[piece.marks.indexOf(mark) + 1];
+  return shownMarks(piece, range, nowMs).map(({ mark, next }) => {
     const shape = shapeOf(mark, next);
     shape.title = piece.tip;
     placeMark(shape, mark, range, nowMs);
@@ -279,7 +281,7 @@ function placeMark(shape, mark, range, nowMs) {
 function moveMarks(row, range, nowMs) {
   const same = row.pieces.every(({ piece, drawn }) => {
     const shown = shownMarks(piece, range, nowMs);
-    return shown.length === drawn.length && shown.every((mark, i) => mark === drawn[i].mark);
+    return shown.length === drawn.length && shown.every((found, i) => found.mark === drawn[i].mark);
   });
   if (!same) return false;
   for (const label of row.pieces) {

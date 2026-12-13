@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}Settings - cats-eye{% endblock %}
+{% block scripts %}<script type="module" src="{{ url_for('static', filename='settings.js') }}"></script>{% endblock %}
+{% block top %}
+<span class="ce-sum">Settings</span>
+<span class="ce-sp"></span>
+<a class="ce-btn" href="/">Back to the day</a>
+{% endblock %}
+{% block main %}
+<noscript><p class="ce-noscript">This page needs JavaScript. Turn JavaScript on for it, then reload the page.</p></noscript>
+<div class="ce-settings">
+<p class="ce-address">This dashboard is at <a id="address" href="{{ address }}">{{ address }}</a>. Open that address in a browser on this PC.</p>
+<p class="ce-form-error" id="settings-error" role="alert" hidden></p>
+
+<section class="ce-sec ce-set" id="mail" aria-labelledby="mail-title">
+<h2 id="mail-title">Mail</h2>
+<p class="ce-hint">Alerts are sent with these settings.</p>
+<p id="mail-not-set-up" hidden>Mail is not set up.</p>
+<form id="mail-form" novalidate>
+<fieldset class="ce-form-parts" id="mail-parts" disabled>
+<p><label>The mail server is <input class="ce-field ce-wide" id="m-server" autocomplete="off" spellcheck="false" placeholder="smtp.example.com"></label>
+<label>on port <input class="ce-field ce-short" id="m-port" inputmode="numeric" autocomplete="off" placeholder="587"></label></p>
+<p><label>Sign in as <input class="ce-field ce-wide" id="m-user" autocomplete="off" spellcheck="false"></label>
+<small class="ce-hint">Leave it empty to sign in with the address it is sent from.</small></p>
+<p><label>Send from <input class="ce-field ce-wide" id="m-from" autocomplete="off" spellcheck="false" placeholder="reports@example.com"></label></p>
+<p><label>Send to <input class="ce-field ce-wide" id="m-to" autocomplete="off" spellcheck="false" placeholder="pat@example.com, sam@example.com"></label>
+<small class="ce-hint">One or more addresses, separated by commas.</small></p>
+<p><label>Password <input class="ce-field" type="password" id="m-password" autocomplete="new-password"></label>
+<span class="ce-pill" id="m-password-state"></span>
+<small class="ce-hint">It is kept in this PC's password store and never shown. Leave it empty to keep the one stored.</small></p>
+<div class="ce-buttons ce-form-buttons">
+<small class="ce-hint">Send a test uses the saved settings.</small>
+<span class="ce-sp"></span>
+<button type="button" class="ce-btn" id="mail-test">Send a test</button>
+<button type="submit" class="ce-btn pri" id="mail-save">Save</button>
+</div>
+</fieldset>
+</form>
+<p class="ce-waiting" id="mail-waiting" hidden>Sending…</p>
+<ul class="ce-lines ce-said" id="mail-said" hidden></ul>
+<p class="ce-form-error" id="mail-error" role="alert" hidden></p>
+</section>
+
+<section class="ce-sec ce-set" id="shared" aria-labelledby="shared-title">
+<h2 id="shared-title">Shared things</h2>
+<p class="ce-hint">Jobs that share a thing never run at the same time. A thing a job shares cannot be removed until no job shares it.</p>
+<table class="ce-list ce-shared" id="shared-list" data-unused="No job uses it." data-name-of="Name of" hidden>
+<thead>
+<tr><th scope="col">Key</th><th scope="col">Name</th><th scope="col">Used by</th><th scope="col"><span class="ce-sr">Change</span></th></tr>
+</thead>
+<tbody></tbody>
+</table>
+<p id="shared-none" hidden>There are no shared things.</p>
+<form class="ce-add" id="shared-add" novalidate>
+<fieldset class="ce-form-parts" id="shared-parts" disabled>
+<label>A new shared thing with the key <input class="ce-field" id="s-key" autocomplete="off" spellcheck="false" placeholder="bi-token"></label>
+<label>called <input class="ce-field" id="s-name" autocomplete="off" placeholder="BI token"></label>
+<button type="submit" class="ce-btn" id="shared-add-button">Add</button>
+<small class="ce-hint">A key uses lowercase letters, digits and hyphens. The name is shown in its place, and may be left empty.</small>
+</fieldset>
+</form>
+<template id="shared-row-buttons"><button type="button" class="ce-btn" data-act="rename">Rename</button> <button type="button" class="ce-btn" data-act="remove">Remove</button></template>
+</section>
+
+<section class="ce-sec ce-set" id="theme" aria-labelledby="theme-title">
+<h2 id="theme-title">Theme</h2>
+<span class="ce-seg" role="group" aria-label="Theme">
+<button type="button" data-theme-choice="system">System</button>
+<button type="button" data-theme-choice="light">Light</button>
+<button type="button" data-theme-choice="dark">Dark</button>
+</span>
+<small class="ce-hint">System follows this PC's light or dark setting. The choice is kept in this browser.</small>
+</section>
+
+<section class="ce-sec ce-set" id="checks" aria-labelledby="checks-title">
+<h2 id="checks-title">Checks</h2>
+<p class="ce-hint">The checks of <code>python -m cats_eye doctor</code>. They put a test value in the password store and sign in to the mail server; no email is sent.</p>
+<button type="button" class="ce-btn" id="checks-run">Run the checks</button>
+<p class="ce-waiting" id="checks-waiting" hidden>Running the checks…</p>
+<p class="ce-form-error" id="checks-error" role="alert" hidden></p>
+<ul class="ce-checks" id="checks-list"{% for level, word in labels.items() %} data-word-{{ level }}="{{ word }}"{% endfor %}></ul>
+</section>
+</div>
+{% endblock %}

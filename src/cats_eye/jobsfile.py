@@ -104,6 +104,16 @@ def job_from_dict(key: str, data: Mapping[str, Any]) -> Job:
     return job
 
 
+def shared_from_dict(raw: object) -> dict[str, str | None]:
+    """The shared things of a `[shared]` table, each key with its name or None, read as
+    `from_dict` reads them; their problems are named with their keys."""
+    problems: list[str] = []
+    shared = _read_shared(raw, problems)
+    if problems:
+        raise Problems(problems)
+    return shared
+
+
 def _read_shared(raw: Any, problems: list[str]) -> dict[str, str | None]:
     shared: dict[str, str | None] = {}
     if not isinstance(raw, Mapping):

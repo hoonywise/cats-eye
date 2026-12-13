@@ -12,15 +12,29 @@ import hmac
 import sqlite3
 from datetime import date, tzinfo
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from flask import Flask, Response, abort, render_template, request
 from flask.typing import ResponseReturnValue
 from werkzeug.exceptions import HTTPException
 
-from cats_eye import ask, db, logs, said, store, today, whatif
+from cats_eye import (
+    ask,
+    db,
+    doctor,
+    jobsfile,
+    logs,
+    mail,
+    rules,
+    said,
+    secrets,
+    store,
+    today,
+    whatif,
+)
 from cats_eye.clock import Clock, show
-from cats_eye.dashboard import HOST, day, pane
-from cats_eye.model import WORDS, Request, RunState
+from cats_eye.dashboard import HOST, address, day, forms, pane
+from cats_eye.model import WORDS, Job, Request, RunState
 
 TOKEN_HEADER = "X-Cats-Eye-Token"
 FAILED = "Something went wrong. The dashboard log has details."
@@ -34,16 +48,29 @@ OUTPUT_EMPTY = (
 OUTPUT_NONE = "No output is kept for this try."
 OUTPUT_UNREADABLE = "The output of this try could not be read."
 OUTPUT_NOT_YET = "Nothing printed yet."  # the try running now: its file is empty or not made yet
-# The page's six controls; Run again is Run now with the jobs after it.
-PAGE_KINDS = frozenset({"run_now", "skip", "move", "stop", "on", "off"})
+# The page's six controls (Run again is Run now with the jobs after it), the job form's Save and
+# Remove, and the settings page's shared things.
+PAGE_KINDS = frozenset(
+    {"run_now", "skip", "move", "stop", "on", "off", "save_job", "remove_job", "set_shared"}
+)
 PAGE_WAIT_S = 5.0  # how long a control waits for a running scheduler to answer
 NOT_A_REQUEST = 'The request must be an object with "kind", "job" and "args".'
 # The arguments each control may send, with the type of each.
 _PAGE_ARGS: dict[str, dict[str, type]] = {
     "run_now": {"with_followers": bool},
     "move": {"to": str, "from": str},
+    "save_job": {"job": dict, "new": bool, "was": dict},
+    "remove_job": {},
+    "set_shared": {"things": dict},
 }
+# How each type of argument is said in the sentence that refuses another type.
+_KEPT_AS = {bool: "true or false", dict: "an object", str: "a time written as HH:MM"}
 _PAGE_BODY = frozenset({"kind", "job", "args"})
+NOT_MAIL_SETTINGS = (
+    'The mail settings must be an object with "server", "port", "user", "from", "to" and '
+    '"password".'
+)
+_MAIL_BODY = frozenset({"server", "port", "user", "from", "to", "password"})
 _EVERY_ANSWER = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
@@ -86,14 +113,90 @@ def _page_request(body: object) -> Request | str:
         if name not in allowed:
             return f'{kind} takes no argument "{name}".'
         if not isinstance(value, allowed[name]):
-            kept = "true or false" if allowed[name] is bool else "a time written as HH:MM"
-            return f"{name} must be {kept}."
+            return f"{name} must be {_KEPT_AS[allowed[name]]}."
     return Request(kind, job, dict(args))
+
+
+def _mail_form(body: object) -> tuple[mail.Settings, str] | str:
+    """The mail settings the settings page sends, read as `mail set` reads them, and the password
+    ("" when none was given); or the sentence that refuses them. "user" and "password" may be
+    null or left out."""
+    if not isinstance(body, dict) or not body.keys() <= _MAIL_BODY:
+        return NOT_MAIL_SETTINGS
+    server, sender, to = body.get("server"), body.get("from"), body.get("to")
+    user, password = body.get("user"), body.get("password")
+    if not (isinstance(server, str) and isinstance(sender, str) and isinstance(to, str)):
+        return NOT_MAIL_SETTINGS
+    if not (isinstance(user, str | None) and isinstance(password, str | None)):
+        return NOT_MAIL_SETTINGS
+    port = body.get("port")
+    if not isinstance(port, int) or isinstance(port, bool):
+        return mail.BAD_PORT
+    try:
+        return mail.read(server, port, user, sender, to), password or ""
+    except ValueError as refused:  # its text is a sentence made to be shown
+        return str(refused)
+
+
+def _mail_document(settings: mail.Settings) -> dict[str, Any]:
+    """The saved mail settings as the settings page shows them: the password only as whether one
+    is stored. The sign-in name is empty when it is the sender's address, so the field keeps
+    following "Send from" (`mail.read` fills it in again)."""
+    return {
+        "server": settings.server,
+        "port": settings.port,
+        "user": "" if settings.user == settings.sender else settings.user,
+        "from": settings.sender,
+        "to": ", ".join(settings.to),
+        "password": mail.password_words(),
+    }
+
+
+def _shared_document(things: dict[str, str | None], jobs: dict[str, Job]) -> list[dict[str, Any]]:
+    """Each shared thing with its name (or null) and the names of the jobs that share it."""
+    return [
+        {
+            "key": key,
+            "name": name,
+            "used_by": [job.name for job in jobs.values() if key in job.shares],
+        }
+        for key, name in things.items()
+    ]
 
 
 def _name(conn: sqlite3.Connection, key: str) -> str:
     job = store.get_job(conn, key)
     return key if job is None else job.name
+
+
+def _form_reads(conn: sqlite3.Connection) -> tuple[dict[str, Job], list[str]]:
+    """The jobs that are not removed, and the keys of the shared things, read at one moment."""
+    with store.one_reading(conn):
+        return store.jobs(conn), list(store.shared(conn))
+
+
+def _entry_document(conn: sqlite3.Connection, key: str) -> dict[str, Any] | None:
+    """What the job form is filled from: the job's entry, the names of the other jobs (for
+    "after another job") and the keys of the shared things. None for a key that is no job, or a
+    removed one: it cannot be changed."""
+    jobs, shared = _form_reads(conn)
+    job = jobs.get(key)
+    if job is None:
+        return None
+    names = {other: found.name for other, found in jobs.items() if other != key}
+    return {"key": key, "entry": forms.entry_of(job), "names": names, "shared": shared}
+
+
+def _new_entry_document(conn: sqlite3.Connection, name: str) -> dict[str, Any]:
+    """The same for a new job: an empty entry, every job's name, and the key made from `name`
+    (none without a name). The key made is none a job has ever had: a removed job's runs are
+    kept under its key, and a new job given it would take them over."""
+    with store.one_reading(conn):
+        jobs, shared = _form_reads(conn)
+        taken = store.job_keys(conn)
+    made = forms.key_from_name(name, taken) if name.strip() else ""
+    names = {key: job.name for key, job in jobs.items()}
+    return {"key": made, "entry": {}, "names": names, "shared": shared}
 
 
 def _saved_output(home: Path, kept: str) -> tuple[str, bool] | None:
@@ -132,6 +235,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
     log = logs.setup(home, "dashboard")
     app = Flask(__name__)
     app.debug = False  # never on, whatever FLASK_DEBUG says
+    app.config["CHECKS"] = doctor.checks  # a test puts a stand-in here
     hosts = {_named(name, port) for name in (HOST, "localhost")}
     origins = {f"http://{host}" for host in hosts}
 
@@ -269,10 +373,62 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             return {"error": NO_SUCH_JOB}, 404
         return found
 
+    def job_form(key: str | None, name: str | None) -> str:
+        return render_template(
+            "job_form.html",
+            new=key is None,
+            key=key or "",
+            name=name,
+            defaults=forms.defaults(),
+            days=jobsfile.DAY_NAMES,
+            events=forms.EMAIL_EVENTS,
+        )
+
+    @app.get("/jobs/new")
+    def new_job_form() -> str:
+        """The job form for a new job: a shell `form.js` fills."""
+        return job_form(None, None)
+
+    @app.get("/jobs/<key>/edit")
+    def job_edit_form(key: str) -> ResponseReturnValue:
+        """The job form for the job `key`; 404 for a key that is no job, or a removed one."""
+        conn = db.connect(home)
+        try:
+            job = store.jobs(conn).get(key)
+        finally:
+            conn.close()
+        if job is None:
+            return render_template("error.html", message=NO_SUCH_JOB), 404
+        return job_form(key, job.name)
+
+    @app.get("/api/new-job")
+    def new_job_entry() -> ResponseReturnValue:
+        """A new job's form document, at a path no job's key can take (`/api/jobs/new/entry` is
+        the entry of a job whose key is "new"); `?name=` gives the key made from that name."""
+        conn = db.connect(home)
+        try:
+            return _new_entry_document(conn, request.args.get("name", ""))
+        finally:
+            conn.close()
+
+    @app.get("/api/jobs/<key>/entry")
+    def job_entry(key: str) -> ResponseReturnValue:
+        """The job form's document for the job `key`; 404 for a key that is no job, or a removed
+        one."""
+        conn = db.connect(home)
+        try:
+            found = _entry_document(conn, key)
+        finally:
+            conn.close()
+        if found is None:
+            return {"error": NO_SUCH_JOB}, 404
+        return found
+
     @app.post("/api/preview")
     def preview() -> ResponseReturnValue:
-        """What a control would do if it were sent now (`whatif.preview`): the rules' refusal, or
-        the lines. Nothing is written."""
+        """What a control would do if it were sent now (`whatif.preview`): the rules' refusal with
+        the mistakes it names, one a line (`rules.mistakes_of`), or the lines. Nothing is written.
+        A job to save also has a `warning` (`forms.folder_warning`), null when there is none."""
         asked = _page_request(request.get_json(silent=True))
         if isinstance(asked, str):
             return {"error": asked}, 400
@@ -282,7 +438,14 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             found = whatif.preview(conn, asked, now, tz, live=ask.scheduler_is_live(conn, now))
         finally:
             conn.close()
-        return {"refusal": found.refusal, "lines": list(found.lines)}
+        answer: dict[str, Any] = {
+            "refusal": found.refusal,
+            "mistakes": rules.mistakes_of(found.refusal),
+            "lines": list(found.lines),
+        }
+        if asked.kind == "save_job":
+            answer["warning"] = forms.folder_warning(asked.args.get("job", {}))
+        return answer
 
     @app.post("/api/requests")
     def send_request() -> ResponseReturnValue:
@@ -304,5 +467,82 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         finally:
             conn.close()
         return {"outcome": outcome, "lines": lines}
+
+    # ------------------------------------------------------------ settings
+    # The mail password never leaves the server: no answer, page or log line holds it, and the
+    # mail routes log nothing from the request. A failure of the password store or the mail server
+    # is answered and logged only by its safe sentence.
+
+    @app.get("/settings")
+    def settings_page() -> str:
+        """The settings page: a shell `settings.js` fills from the settings document."""
+        return render_template("settings.html", address=address(port), labels=doctor.LABELS)
+
+    @app.get("/api/settings")
+    def settings_document() -> ResponseReturnValue:
+        """The saved mail settings (null when mail is not set up), the shared things and who uses
+        them, and the dashboard's address."""
+        conn = db.connect(home)
+        try:
+            with store.one_reading(conn):
+                saved = mail.load(conn)
+                things, jobs = store.shared(conn), store.jobs(conn)
+        finally:
+            conn.close()
+        return {
+            "mail": None if saved is None else _mail_document(saved),
+            "shared": _shared_document(things, jobs),
+            "address": address(port),
+        }
+
+    @app.post("/api/settings/mail")
+    def save_mail() -> ResponseReturnValue:
+        """Save the mail settings, as `mail set` does: a password given is put in the password
+        store first; with none given, the one stored is kept, and there must be one. A refusal
+        is a 400 with its sentence, and nothing is saved."""
+        form = _mail_form(request.get_json(silent=True))
+        if isinstance(form, str):
+            return {"error": form}, 400
+        settings, password = form
+        if password:
+            try:
+                secrets.put(mail.PASSWORD_NAME, password)
+            except secrets.Unavailable as error:
+                log.error("mail settings: the password was not saved (%s)", error)
+                return {"error": mail.password_not_saved(error)}, 400
+        else:
+            try:
+                stored = secrets.get(mail.PASSWORD_NAME)
+            except secrets.Unavailable as error:
+                log.error("mail settings: the stored password cannot be checked (%s)", error)
+                why = f"The stored password cannot be checked ({error}), so nothing was changed."
+                return {"error": why}, 400
+            if not stored:
+                return {"error": mail.NO_PASSWORD}, 400
+        conn = db.connect(home)
+        try:
+            mail.save(conn, settings)
+        finally:
+            conn.close()
+        return {"ok": True, "lines": [mail.set_up_words(settings.sender)]}
+
+    @app.post("/api/settings/mail/test")
+    def test_mail() -> ResponseReturnValue:
+        """Send the test email with the saved settings, as `mail test` does."""
+        conn = db.connect(home)
+        try:
+            sent, sentence = mail.send_test(conn)
+        finally:
+            conn.close()
+        if not sent:
+            log.warning("mail test: %s", sentence)
+        return {"ok": sent, "lines": [sentence]}
+
+    @app.post("/api/settings/checks")
+    def run_checks() -> ResponseReturnValue:
+        """doctor's checks, each with its level and its text as doctor words it. A POST: they
+        write a probe to the password store and sign in to the mail server."""
+        found = app.config["CHECKS"](home, clock)
+        return {"checks": [{"level": result.level, "text": result.text} for result in found]}
 
     return app

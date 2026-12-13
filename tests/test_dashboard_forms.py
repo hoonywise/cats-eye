@@ -1,0 +1,431 @@
+"""The job form: a job as the entry a jobs file holds, the routes that give it, and saving or
+removing a job from the page."""
+
+import os
+import re
+from contextlib import closing
+from dataclasses import replace
+
+from cats_eye import db, jobsfile, paths, store
+from cats_eye.dashboard import app, forms, pane
+from cats_eye.proc import Lock
+from tests.builders import LA, local
+from tests.cli_helpers import morning_in_the_database
+from tests.dash_helpers import client_for, post
+from tests.test_jobsfile import EXAMPLE
+
+NAMES = {
+    "build": "Build",
+    "download": "Download",
+    "load": "Load",
+    "publish": "Publish",
+    "refresh": "Refresh",
+    "report": "Report",
+}
+
+
+def save(entry, *, key="report", new=False, **more):
+    """The body of a save_job; `more` adds arguments (`was`)."""
+    return {"kind": "save_job", "job": key, "args": {"job": entry, "new": new, **more}}
+
+
+# ---------------------------------------------------------------- from the brief
+
+
+def test_a_key_from_a_name():
+    assert forms.key_from_name("Dashboard refresh", ()) == "dashboard-refresh"
+    assert forms.key_from_name("  Año 2026: Q1!  ", ()) == "a-o-2026-q1"
+    assert forms.key_from_name("!!!", ()) == "job"
+    assert forms.key_from_name("Build", ("build", "build-2")) == "build-3"
+
+
+def test_the_entry_of_a_job_reads_back_as_the_same_job():
+    refresh = jobsfile.parse(EXAMPLE).jobs["dashboard-refresh"]
+    entry = forms.entry_of(replace(refresh, on=False))
+    assert "on" not in entry
+    assert jobsfile.job_from_dict("dashboard-refresh", entry) == refresh
+
+
+def test_saving_a_job_from_the_page(home, tmp_path):
+    morning_in_the_database(home)
+    client = client_for(home)
+    entry = {
+        "name": "Report",
+        "command": "true",
+        "folder": str(tmp_path),
+        "start": {"at": ["11:00"]},
+    }
+    body = {"kind": "save_job", "job": "report", "args": {"job": entry, "new": False}}
+    asked = post(client, "/api/preview", body).get_json()
+    assert asked["refusal"] is None and asked["warning"] is None
+    assert asked["lines"][0] == "Report will be saved."
+    assert post(client, "/api/requests", body).get_json() == {
+        "outcome": "done",
+        "lines": ["Report is saved."],
+    }
+
+
+def test_a_form_opened_before_the_job_changed_cannot_save_over_the_change(home):
+    """The form sends the entry it was filled from as `was`; the rules refuse it once the job
+    has changed since, and accept it from a form filled after."""
+    morning_in_the_database(home)
+    client = client_for(home)
+    opened = client.get("/api/jobs/report/entry").get_json()["entry"]
+    elsewhere = {**opened, "command": "python report2.py"}  # another tab
+    assert post(client, "/api/requests", save(elsewhere)).get_json()["outcome"] == "done"
+    stale = save({**opened, "start": {"at": ["11:00"]}}, was=opened)
+    stale_said = "Report was changed since this form was opened. Open it again to see the change"
+    assert post(client, "/api/preview", stale).get_json()["refusal"] == stale_said
+    assert post(client, "/api/requests", stale).get_json() == {
+        "outcome": "refused",
+        "lines": [f"Not done: {stale_said}."],
+    }
+    with closing(db.connect(home)) as conn:
+        found = store.get_job(conn, "report")
+    assert found is not None and found.command == "python report2.py"
+    fresh = client.get("/api/jobs/report/entry").get_json()["entry"]
+    again = save({**fresh, "start": {"at": ["11:00"]}}, was=fresh)
+    assert post(client, "/api/requests", again).get_json() == {
+        "outcome": "done",
+        "lines": ["Report is saved."],
+    }
+    not_an_entry = post(client, "/api/preview", save(fresh, was=["report"]))
+    assert not_an_entry.status_code == 400
+    assert not_an_entry.get_json() == {"error": "was must be an object."}
+
+
+def test_a_save_no_scheduler_answers_in_time_is_not_done(home, monkeypatch):
+    """Cancelled, not "saved": carried out later, its refusal would be seen by no one."""
+    morning_in_the_database(home).close()
+    client = client_for(home)
+    monkeypatch.setattr(app, "PAGE_WAIT_S", 0.2)
+    lock = Lock.acquire(paths.lock_file(home))  # a scheduler that never answers
+    assert lock is not None
+    entry = {"name": "Report", "command": "true", "folder": ".", "start": {"at": ["11:00"]}}
+    try:
+        answer = post(client, "/api/requests", save(entry))
+    finally:
+        lock.release()
+    assert answer.get_json() == {
+        "outcome": "cancelled",
+        "lines": ["Not done: the scheduler did not answer."],
+    }
+    with closing(db.connect(home)) as conn:
+        rows = conn.execute("SELECT kind, state FROM requests").fetchall()
+        assert [tuple(row) for row in rows] == [("save_job", "cancelled")]
+        report = store.get_job(conn, "report")
+    assert report is not None and report.start != jobsfile.job_from_dict("report", entry).start
+
+
+def test_a_folder_that_does_not_exist_is_a_warning_not_a_refusal(home, tmp_path):
+    conn = morning_in_the_database(home)
+    client = client_for(home)
+    nowhere = str(tmp_path / "nowhere")
+    entry = {"name": "Report", "command": "true", "folder": nowhere}
+    asked = post(client, "/api/preview", save(entry)).get_json()
+    assert asked["refusal"] is None
+    assert asked["warning"] == f"The folder does not exist on this PC: {nowhere}"
+    assert asked["lines"][0] == "Report will be saved."
+    assert post(client, "/api/requests", save(entry)).get_json()["outcome"] == "done"
+    saved_job = store.get_job(conn, "report")
+    assert saved_job is not None and saved_job.folder == nowhere
+
+
+def test_a_folder_that_cannot_be_looked_at_is_a_warning_not_an_error(home, tmp_path, monkeypatch):
+    """A folder the dashboard cannot look at (no permission, a name too long) is not known to
+    exist: it is warned about like a missing one, and the job can still be saved."""
+    morning_in_the_database(home)
+    client = client_for(home)
+    locked = str(tmp_path / "locked" / "work")
+    looking = os.stat
+
+    def stat(path, *args, **kwargs):
+        if os.fspath(path) == locked:
+            raise PermissionError(13, "Permission denied", locked)
+        return looking(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    too_long = str(tmp_path / ("x" * 300))  # a name longer than any file system allows
+    for folder in (locked, too_long):
+        entry = {"name": "Report", "command": "true", "folder": folder}
+        answer = post(client, "/api/preview", save(entry))
+        assert answer.status_code == 200, folder
+        asked = answer.get_json()
+        assert asked["refusal"] is None
+        assert asked["warning"] == f"The folder does not exist on this PC: {folder}"
+        assert asked["lines"][0] == "Report will be saved."
+
+
+def test_a_mistake_in_the_form_is_the_refusal(home, tmp_path):
+    conn = morning_in_the_database(home)
+    client = client_for(home)
+    entry = {
+        "name": "Report",
+        "command": "true",
+        "folder": str(tmp_path),
+        "start": {"at": ["25:00"]},
+    }
+    asked = post(client, "/api/preview", save(entry)).get_json()
+    assert asked["refusal"].startswith("report: ")
+    assert asked["refusal"] == 'report: "25:00" is not a time; use HH:MM from 00:00 to 23:59'
+    assert asked["lines"] == []
+    assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+
+
+def test_the_entry_route(home):
+    conn = morning_in_the_database(home)
+    store.replace_shared(conn, {"bi-token": "BI token", "spare": None})
+    client = client_for(home)
+    found = client.get("/api/jobs/publish/entry")
+    assert found.status_code == 200
+    assert found.get_json() == {
+        "key": "publish",
+        "entry": {
+            "name": "Publish",
+            "command": "true",
+            "folder": ".",
+            "start": {"at": ["09:00"]},
+            "shares": ["bi-token"],
+            "usual_length": "2m",
+        },
+        "names": {key: name for key, name in NAMES.items() if key != "publish"},
+        "shared": ["bi-token", "spare"],
+    }
+    missing = client.get("/api/jobs/nothing/entry")
+    assert missing.status_code == 404
+    assert missing.get_json() == {"error": "There is no such job."}
+
+
+def test_a_new_jobs_entry_is_empty_and_its_key_is_made_from_its_name(home):
+    conn = morning_in_the_database(home)
+    store.replace_shared(conn, {"bi-token": None})
+    client = client_for(home)
+    assert client.get("/api/new-job").get_json() == {
+        "key": "",
+        "entry": {},
+        "names": NAMES,
+        "shared": ["bi-token"],
+    }
+    named = client.get("/api/new-job", query_string={"name": "Weekly extract"})
+    assert named.get_json()["key"] == "weekly-extract"
+    taken = client.get("/api/new-job", query_string={"name": "Build"})
+    assert taken.get_json()["key"] == "build-2"
+    assert client.get("/api/new-job?name=New").get_json()["key"] == "new"
+
+
+def test_a_key_made_from_a_name_is_never_a_removed_jobs(home):
+    """A removed job's runs stay under its key: a new job given it would take them over. A key
+    typed by hand may still bring a removed job's key back, on purpose."""
+    morning_in_the_database(home).close()
+    client = client_for(home)
+    for key in ("load", "download"):  # Load starts after Download
+        removed = post(client, "/api/requests", {"kind": "remove_job", "job": key, "args": {}})
+        assert removed.get_json()["outcome"] == "done"
+    assert client.get("/api/new-job?name=Download").get_json()["key"] == "download-2"
+    entry = {"name": "Download", "command": "true", "folder": "."}
+    typed = post(client, "/api/requests", save(entry, key="download", new=True))
+    assert typed.get_json()["outcome"] == "done"
+
+
+def test_a_job_keyed_new_is_changed_like_any_other(home):
+    """A new job's empty entry is at a path no job's key can take, so a job whose key is "new"
+    gets its own entry and its own form."""
+    conn = morning_in_the_database(home)
+    client = client_for(home)
+    entry = {"name": "New", "command": "python new.py", "folder": "."}
+    body = {"kind": "save_job", "job": "new", "args": {"job": entry, "new": True}}
+    assert post(client, "/api/requests", body).get_json()["outcome"] == "done"
+    found = client.get("/api/jobs/new/entry")
+    assert found.status_code == 200
+    assert found.get_json() == {
+        "key": "new",
+        "entry": entry,
+        "names": NAMES,
+        "shared": [],
+    }
+    form = client.get("/jobs/new/edit").get_data(as_text=True)
+    assert 'data-key="new"' in form and 'data-new="false"' in form
+    assert 'data-new="true"' in client.get("/jobs/new").get_data(as_text=True)
+    assert client.get("/api/new-job?name=New").get_json()["key"] == "new-2"
+    assert conn.execute("SELECT COUNT(*) FROM jobs WHERE key = 'new'").fetchone()[0] == 1
+
+
+def test_the_form_pages(home):
+    morning_in_the_database(home)
+    client = client_for(home)
+    added = client.get("/jobs/new")
+    assert added.status_code == 200
+    body = added.get_data(as_text=True)
+    assert '<script type="module" src="/static/form.js"></script>' in body
+    assert 'data-new="true"' in body
+    changed = client.get("/jobs/build/edit")
+    assert changed.status_code == 200
+    body = changed.get_data(as_text=True)
+    assert 'data-key="build"' in body and 'data-new="false"' in body
+    assert "Remove this job" in body
+    assert client.get("/jobs/nothing/edit").status_code == 404
+
+
+def test_the_two_day_pickers_are_told_apart(home):
+    """A screen reader names each group: the days of "at these times" and those of "every"."""
+    morning_in_the_database(home).close()
+    form = client_for(home).get("/jobs/new").get_data(as_text=True)
+    labels = re.findall(r'role="group" aria-label="(On these days[^"]*)"', form)
+    assert labels == ["On these days, at these times", "On these days, every"]
+
+
+def test_removing_a_job_from_the_page(home):
+    morning_in_the_database(home)
+    client = client_for(home)
+    body = {"kind": "remove_job", "job": "report", "args": {}}
+    asked = post(client, "/api/preview", body).get_json()
+    assert asked["refusal"] is None
+    assert asked["lines"][0] == "Report will be removed. Its past runs are kept."
+    assert "warning" not in asked  # only a saved job has a folder to look at
+    assert post(client, "/api/requests", body).get_json() == {
+        "outcome": "done",
+        "lines": ["Report is removed."],
+    }
+    # A removed job cannot be changed on the page, and its pane offers no change.
+    assert client.get("/jobs/report/edit").status_code == 404
+    assert client.get("/api/jobs/report/entry").status_code == 404
+    doc = client.get("/api/jobs/report").get_json()
+    assert doc["rules"] and all("edit" not in line for line in doc["rules"])
+
+
+def test_a_job_another_starts_after_cannot_be_removed(home):
+    morning_in_the_database(home)
+    client = client_for(home)
+    body = {"kind": "remove_job", "job": "download", "args": {}}
+    assert post(client, "/api/preview", body).get_json() == {
+        "refusal": "Load starts after it; change or remove it first",
+        "mistakes": ["Load starts after it; change or remove it first"],  # one sentence, one line
+        "lines": [],
+    }
+
+
+# ---------------------------------------------------------------- a refusal's mistakes, one a line
+
+
+def test_a_refusal_comes_with_each_of_its_mistakes(home):
+    """The page shows a refusal one mistake a line, and the dashboard gives the lines: the jobs
+    file's own sentences hold "; ", so the refusal's text cannot be split into them."""
+    morning_in_the_database(home)
+    client = client_for(home)
+    entry = {"name": "Report", "command": "true", "folder": ".", "start": {"at": ["25:00"]}}
+    asked = post(client, "/api/preview", save(entry)).get_json()
+    assert asked["mistakes"] == ['report: "25:00" is not a time; use HH:MM from 00:00 to 23:59']
+    fine = post(client, "/api/preview", save({**entry, "start": {"at": ["11:00"]}})).get_json()
+    assert fine["refusal"] is None and fine["mistakes"] == []
+
+
+def test_a_value_typed_with_a_semicolon_stays_in_one_mistake(home):
+    morning_in_the_database(home)
+    entry = {"name": "Report", "command": "true", "folder": ".", "start": {"at": ["9; 10"]}}
+    asked = post(client_for(home), "/api/preview", save(entry)).get_json()
+    assert asked["mistakes"] == ['report: "9; 10" is not a time; use HH:MM from 00:00 to 23:59']
+
+
+def test_two_mistakes_are_two_lines(home):
+    morning_in_the_database(home)
+    entry = {
+        "name": "Report",
+        "command": "true",
+        "folder": ".",
+        "start": {"at": ["25:00"]},
+        "too_long": "2x",
+    }
+    asked = post(client_for(home), "/api/preview", save(entry)).get_json()
+    assert asked["mistakes"] == [
+        'report: "25:00" is not a time; use HH:MM from 00:00 to 23:59',
+        "report: too_long: '2x' is not a duration; write it like 90s, 5m, 2h or 1d",
+    ]
+
+
+def test_a_name_and_a_command_with_a_semicolon(home):
+    """Both are saved as typed; a mistake that quotes such a name is still one line."""
+    conn = morning_in_the_database(home)
+    client = client_for(home)
+    entry = {"name": "Nightly; full", "command": "echo one; echo two", "folder": "."}
+    assert post(client, "/api/requests", save(entry, key="nightly", new=True)).get_json() == {
+        "outcome": "done",
+        "lines": ["Nightly; full is saved."],
+    }
+    nightly = store.get_job(conn, "nightly")
+    assert nightly is not None
+    assert (nightly.name, nightly.command) == ("Nightly; full", "echo one; echo two")
+    again = post(client, "/api/preview", save(entry, key="nightly-2", new=True)).get_json()
+    assert again["mistakes"] == ['"Nightly; full" is the name of two jobs: nightly, nightly-2']
+
+
+# ---------------------------------------------------------------- the page's links and fields
+
+
+def test_each_rule_line_links_to_its_part_of_the_form(home):
+    conn = morning_in_the_database(home)
+    doc = pane.document(conn, "download", local(9, 30), LA, live=True)
+    assert doc is not None
+    form = client_for(home).get("/jobs/download/edit").get_data(as_text=True)
+    edits = {line["label"]: line["edit"] for line in doc["rules"]}
+    assert edits["When"] == "/jobs/download/edit#when"
+    assert edits["Not yet"] == "/jobs/download/edit#not-yet"
+    for label, link in edits.items():
+        path, part = link.split("#")
+        assert path == "/jobs/download/edit", label
+        assert f'id="{part}"' in form, label
+
+
+def test_the_form_page_has_no_inline_script_or_style(home):
+    morning_in_the_database(home)
+    for path in ("/jobs/new", "/jobs/build/edit"):
+        body = client_for(home).get(path).get_data(as_text=True)
+        assert [tag for tag in re.findall(r"<script\b[^>]*>", body) if "src=" not in tag] == []
+        assert "<style" not in body and 'style="' not in body and "onclick=" not in body
+
+
+def test_the_form_starts_at_each_settings_default(home):
+    """The fields hold the jobs file's defaults, so the script leaves out a setting left at its
+    default."""
+    morning_in_the_database(home)
+    body = client_for(home).get("/jobs/new").get_data(as_text=True)
+    assert re.search(r'id="f-if-missed"[^>]*value="4h"', body)
+    assert re.search(r'id="f-late-start"[^>]*value="1h"', body)
+    assert re.search(r'id="f-check-every"[^>]*value="5m"', body)
+    assert re.search(r'id="f-check-up-to"[^>]*value="45m"', body)
+    for day in jobsfile.DAY_NAMES:
+        assert f'name="at-days" value="{day}" checked' in body
+    for event in jobsfile.EVENT_NAMES:
+        assert f'name="email" value="{event}" checked' in body
+
+
+def test_the_page_kinds_take_only_their_own_args(home):
+    conn = morning_in_the_database(home)
+    client = client_for(home)
+    for body, error in (
+        (save("an entry"), "job must be an object."),
+        ({**save({}), "args": {"job": {}, "new": "yes"}}, "new must be true or false."),
+        (
+            {**save({}), "args": {"job": {}, "new": False, "on": True}},
+            'save_job takes no argument "on".',
+        ),
+        (
+            {"kind": "remove_job", "job": "report", "args": {"new": True}},
+            'remove_job takes no argument "new".',
+        ),
+    ):
+        for path in ("/api/preview", "/api/requests"):
+            answer = post(client, path, body)
+            assert (answer.status_code, answer.get_json()) == (400, {"error": error}), body
+    assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+
+
+def test_a_job_with_no_key_is_refused_plainly(home):
+    morning_in_the_database(home)
+    entry = {"name": "Extract", "command": "true", "folder": "."}
+    asked = post(client_for(home), "/api/preview", save(entry, key="", new=True)).get_json()
+    assert asked["refusal"] == "the job needs a key"
+
+
+def test_the_home_page_offers_to_add_a_job(home):
+    body = client_for(home).get("/").get_data(as_text=True)
+    assert re.search(r'<a [^>]*href="/jobs/new"[^>]*>\+ Add job</a>', body)

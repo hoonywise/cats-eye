@@ -1,6 +1,7 @@
 // The job pane: one job, chosen in the address as #job=<key>, shown in place of the job list and
 // drawn from its pane document (GET /api/jobs/<key>). Each control opens the dialog that says
-// what its request would do before it is sent. Every word and time comes from the document or
+// what its request would do before it is sent, and each rule line of a job that can be changed
+// links to its part of the job form. Every word and time comes from the document or
 // the page; a part of the pane is drawn again only when its part of the document changed, and
 // the fields are never made again, so what is being typed in stays.
 import { get } from "./api.js";
@@ -173,14 +174,22 @@ function drawToday(lines) {
   byId("pane-today-box").hidden = lines.length === 0;
 }
 
+// Each rule in a line; "Change" (the page's word) opens the form at the rule's part, when the
+// job can be changed.
 function drawRules(rules) {
-  byId("pane-rules").replaceChildren(
+  const box = byId("pane-rules");
+  box.replaceChildren(
     ...rules.map((rule) => {
       const line = make("div", "ce-rule");
       const said = make("span");
       said.append(make("span", "ce-rule-text", rule.text));
       if (rule.more !== undefined) said.append(make("small", "ce-rule-more", rule.more));
       line.append(make("span", "ce-rule-label", rule.label), said);
+      if (rule.edit !== undefined) {
+        const change = make("a", "ce-rule-edit", box.dataset.change);
+        change.href = rule.edit;
+        line.append(change);
+      }
       return line;
     }),
   );

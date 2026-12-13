@@ -10,7 +10,7 @@ pass changes nothing. New runs and changes get negative ids; the store gives the
 
 import itertools
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Set
 from dataclasses import replace
 from datetime import datetime, time, timedelta, tzinfo
 from typing import Any
@@ -643,6 +643,34 @@ def check_result(state: State, run_id: int, passed: bool, now: datetime) -> Stat
 # ---------------------------------------------------------------- requests
 
 
+class Refusal(str):
+    """A refusal that names several mistakes, as a jobs file's reading names them. Its text is
+    them joined with "; ", as any refusal is said; `mistakes` keeps each one whole, for a page to
+    show one a line. The text cannot be split back: the jobs file's own sentences, and what was
+    typed, can hold "; " too."""
+
+    mistakes: tuple[str, ...]
+
+    def __new__(cls, mistakes: Iterable[str]) -> "Refusal":
+        kept = tuple(mistakes)
+        made = super().__new__(cls, "; ".join(kept))
+        made.mistakes = kept
+        return made
+
+    def __reduce__(self) -> tuple[type["Refusal"], tuple[tuple[str, ...]]]:
+        return Refusal, (self.mistakes,)  # a copy is made from the mistakes, not from the text
+
+
+def mistakes_of(refusal: str | None) -> list[str]:
+    """The mistakes a refusal names, one a line: a `Refusal`'s own, else the refusal as one;
+    none when there is no refusal."""
+    if refusal is None:
+        return []
+    if isinstance(refusal, Refusal):
+        return list(refusal.mistakes)
+    return [refusal]
+
+
 def request(
     state: State, req: Request, now: datetime, tz: tzinfo, *, live: bool
 ) -> tuple[State, str | None]:
@@ -859,39 +887,199 @@ def _off(
 def _load_jobs(
     state: State, req: Request, now: datetime, tz: tzinfo, live: bool
 ) -> tuple[State, str | None]:
-    """The jobs file replaces every job, or a mistake in it refuses the request.
+    """The jobs file replaces every job (`_take_jobs`), or a mistake in it refuses the request.
 
-    A job is on or off as the file says; a job already there whose entry does not say stays as it
-    was, so a reload does not turn back on a job the owner or a watcher's success turned off. A
-    job's times count from now when it is new, its start rule changed or it goes from off to on.
-    Unused changes made for a rule that is gone are dropped. The waiting runs of a removed job
-    end as phase 1 ends them; those of a job that goes from on to off are skipped as `off` skips
-    them. Running runs go on to their end.
+    Unless the request says `replace`, it is refused too when it would undo a change made to a
+    job on the page, or bring back a job removed there (`_undone`). That guards the jobs only:
+    the shared things set on the settings page are replaced by the file's `[shared]` table, as
+    the scheduler saves it. A load that is carried out leaves no job changed and no job removed
+    on the page: from then on, the file is the master copy.
     """
     file = req.args.get("file")
     if not isinstance(file, Mapping):
         return state, "the request has no jobs file"
+    anyway = req.args.get("replace", False)
+    if not isinstance(anyway, bool):
+        return state, "replace must be true or false"
     try:
         loaded = jobsfile.from_dict(file)
     except jobsfile.Problems as error:
-        return state, "; ".join(error.problems)
+        return state, Refusal(error.problems)
     entries: Mapping[str, Mapping[str, Any]] = file.get("jobs", {})  # from_dict checked them
-    jobs: dict[str, Job] = {}
-    for key, new in loaded.jobs.items():
+    says_on = {key for key, entry in entries.items() if "on" in entry}
+    undone = [] if anyway else _undone(state, loaded.jobs, says_on)
+    if undone:
+        return state, (
+            "these jobs were last changed on the page, and this file would undo that: "
+            f"{', '.join(undone)}. To keep a copy of the jobs as they are now, run jobs save "
+            "first; to load this file anyway, add --replace"
+        )
+    state = _take_jobs(state, loaded.jobs, says_on, now)  # a file's jobs are not changed_on_page
+    return replace(state, removed_on_page=frozenset()), None
+
+
+def _undone(state: State, jobs: Mapping[str, Job], says_on: Set[str]) -> list[str]:
+    """The names of the jobs whose change on the page these jobs would undo: each job changed on
+    the page that they remove or change (on or off as `_take_jobs` would leave it, when its entry
+    does not say), then each job removed on the page that they bring back."""
+    names: list[str] = []
+    for key, old in state.jobs.items():
+        if not old.changed_on_page:
+            continue
+        new = jobs.get(key)
+        if new is not None and key not in says_on:
+            new = replace(new, on=old.on)
+        if new is None or replace(new, on_since=old.on_since, changed_on_page=True) != old:
+            names.append(old.name)
+    names += (job.name for key, job in jobs.items() if key in state.removed_on_page)
+    return names
+
+
+def _take_jobs(state: State, jobs: Mapping[str, Job], says_on: Set[str], now: datetime) -> State:
+    """The state with these jobs, as a jobs file that holds them makes it. Loading a file and the
+    page's requests for one job all come here, so a job saved on the page behaves as that job
+    changed in a loaded file.
+
+    A job is on or off as given when its key is in `says_on` (its entry says); a job already
+    there whose entry does not say stays as it was, so a reload does not turn back on a job the
+    owner or a watcher's success turned off. A job's times count from now when it is new, its
+    start rule changed or it goes from off to on. Unused changes made for a rule that is gone are
+    dropped. The waiting runs of a removed job end as phase 1 ends them; those of a job that goes
+    from on to off are skipped as `off` skips them. Running runs go on to their end.
+    """
+    taken: dict[str, Job] = {}
+    for key, new in jobs.items():
         old = state.jobs.get(key)
-        if old is not None and "on" not in entries[key]:
+        if old is not None and key not in says_on:
             new = replace(new, on=old.on)
         if old is None or old.start != new.start or (new.on and not old.on):
-            jobs[key] = replace(new, on_since=now)
+            taken[key] = replace(new, on_since=now)
         else:
-            jobs[key] = replace(new, on_since=old.on_since)
-    old_rule = (state.jobs.keys() - jobs.keys()) | {
-        k for k, j in jobs.items() if k in state.jobs and state.jobs[k].start != j.start
+            taken[key] = replace(new, on_since=old.on_since)
+    old_rule = (state.jobs.keys() - taken.keys()) | {
+        k for k, j in taken.items() if k in state.jobs and state.jobs[k].start != j.start
     }
-    turned_off = {k for k, j in jobs.items() if k in state.jobs and state.jobs[k].on and not j.on}
+    turned_off = {k for k, j in taken.items() if k in state.jobs and state.jobs[k].on and not j.on}
     changes = tuple(c for c in state.changes if c.used or c.job_key not in old_rule)
-    state = _end_removed(replace(state, jobs=jobs, changes=changes), now)
-    return _skip_waiting(state, turned_off, TURNED_OFF, now), None
+    state = _end_removed(replace(state, jobs=taken, changes=changes), now)
+    return _skip_waiting(state, turned_off, TURNED_OFF, now)
+
+
+def _save_job(
+    state: State, req: Request, now: datetime, tz: tzinfo, live: bool
+) -> tuple[State, str | None]:
+    """One job, new or changed on the page. Its entry is read as a jobs file reads it, in a file
+    of the jobs in their order with this one in its place (at the end when it is new) that
+    declares every shared thing they name: the file's mistakes are the refusal. The job then
+    comes in as it would from that file (`_take_jobs`), changed on the page. The page lets the
+    person type a new job's key, so a missing one is said plainly; one with other characters is
+    the file's mistake.
+
+    The page's form also sends `was`, the entry it was filled from (as `entry_of` gives it): a
+    change to the job since then (a jobs file loaded, another tab) refuses it, so the form does
+    not put back what it had. The command line never sends it, and a new job has none."""
+    key = req.job_key or ""
+    if not key:
+        return state, "the job needs a key"
+    entry = req.args.get("job")
+    if not isinstance(entry, Mapping):
+        return state, "the request has no job"
+    new = req.args.get("new")
+    if not isinstance(new, bool):
+        return state, "new must be true or false"
+    was = req.args.get("was")
+    if "was" in req.args and not isinstance(was, Mapping):
+        return state, "was must be a job's entry"
+    if new and key in state.jobs:
+        return state, f'there is already a job with the key "{key}"'
+    if not new and key not in state.jobs:
+        return state, _no_such_job(req)
+    if not new and was is not None and entry_of(state.jobs[key]) != dict(was):
+        return state, (
+            f"{state.jobs[key].name} was changed since this form was opened. Open it again to "
+            "see the change"
+        )
+    entries: dict[str, Mapping[str, Any]] = {
+        k: jobsfile.job_to_dict(j) for k, j in state.jobs.items()
+    }
+    entries[key] = entry
+    try:
+        loaded = jobsfile.from_dict({"shared": _declared(entries.values()), "jobs": entries})
+    except jobsfile.Problems as error:
+        return state, Refusal(error.problems)
+    jobs = dict(state.jobs)
+    jobs[key] = replace(loaded.jobs[key], changed_on_page=True)
+    state = _take_jobs(state, jobs, {key} if "on" in entry else set(), now)
+    return replace(state, removed_on_page=state.removed_on_page - {key}), None
+
+
+def entry_of(job: Job) -> dict[str, Any]:
+    """The job's entry as a jobs file holds it, without "on": the page's form does not turn a job
+    on or off, so a saved entry leaves that as it is, and turning the job on or off is no change
+    to its entry."""
+    entry = jobsfile.job_to_dict(job)
+    entry.pop("on", None)
+    return entry
+
+
+def _declared(entries: Iterable[Mapping[str, Any]]) -> dict[str, dict[str, str]]:
+    """A `[shared]` table that declares each thing the entries share, with no name. A `shares`
+    that is not a list of text is left for the file's reading to name."""
+    things: dict[str, dict[str, str]] = {}
+    for entry in entries:
+        shares = entry.get("shares")
+        if isinstance(shares, list):
+            things.update((thing, {}) for thing in shares if isinstance(thing, str))
+    return things
+
+
+def _remove_job(
+    state: State, req: Request, now: datetime, tz: tzinfo, live: bool
+) -> tuple[State, str | None]:
+    """The job is removed as a loaded file without it would remove it (`_take_jobs`), and its
+    key is kept as removed on the page. Refused while another job, on or off, starts after it:
+    the jobs would no longer make a jobs file."""
+    job = state.jobs.get(req.job_key or "")
+    if job is None:
+        return state, _no_such_job(req)
+    after_it = [
+        j.name for j in state.jobs.values() if isinstance(j.start, After) and j.start.job == job.key
+    ]
+    if len(after_it) == 1:
+        return state, f"{after_it[0]} starts after it; change or remove it first"
+    if after_it:
+        return state, f"{', '.join(after_it)} start after it; change or remove them first"
+    jobs = {k: j for k, j in state.jobs.items() if k != job.key}
+    state = _take_jobs(state, jobs, set(), now)
+    return replace(state, removed_on_page=state.removed_on_page | {job.key}), None
+
+
+def _set_shared(
+    state: State, req: Request, now: datetime, tz: tzinfo, live: bool
+) -> tuple[State, str | None]:
+    """Accepted with no change to the state: the scheduler saves the shared things. Each key
+    must be one a jobs file allows, with a name or none, and each thing a job shares must
+    stay."""
+    things = req.args.get("things")
+    if not isinstance(things, Mapping):
+        return state, "the request has no shared things"
+    table = {key: {} if name is None else {"name": name} for key, name in things.items()}
+    problems: list[str] = []
+    try:
+        jobsfile.shared_from_dict(table)
+    except jobsfile.Problems as error:
+        problems += error.problems
+    users: dict[str, list[str]] = {}
+    for job in state.jobs.values():
+        for thing in dict.fromkeys(job.shares):  # each once, in order
+            if thing not in things:
+                users.setdefault(thing, []).append(job.name)
+    for thing, names in users.items():
+        if len(names) == 1:
+            problems.append(f'"{thing}" is shared by {names[0]}; change that job first')
+        else:
+            problems.append(f'"{thing}" is shared by {", ".join(names)}; change those jobs first')
+    return state, "; ".join(problems) or None
 
 
 def _shutdown(
@@ -913,6 +1101,9 @@ _REQUESTS: dict[str, Handler] = {
     "on": _on,
     "off": _off,
     "load_jobs": _load_jobs,
+    "save_job": _save_job,
+    "remove_job": _remove_job,
+    "set_shared": _set_shared,
     "shutdown": _shutdown,
 }
 

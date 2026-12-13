@@ -1,7 +1,6 @@
 import argparse
 import getpass
 import os
-import re
 import sqlite3
 import sys
 import time
@@ -21,6 +20,7 @@ from cats_eye import (
     keeper,
     mail,
     paths,
+    rules,
     runner,
     said,
     scheduler,
@@ -73,13 +73,9 @@ def _doctor(args: argparse.Namespace) -> int:
         results = [doctor.folder_cannot_be_made(paths.chosen_home(override), error)]
     else:
         results = doctor.checks(home, args.clock)
-    labels = {"ok": "ok", "warn": "WARN", "fail": "FAIL"}
     for result in results:
-        print(f"{labels[result.level]:<4}  {result.text}")
+        print(f"{doctor.LABELS[result.level]:<4}  {result.text}")
     return 1 if any(result.level == "fail" for result in results) else 0
-
-
-_ADDRESS = re.compile(r"[^@\s]+@[^@\s]+")
 
 
 def _port(text: str) -> int:
@@ -125,35 +121,29 @@ def _where_the_dashboard_is(conn: sqlite3.Connection, now: datetime) -> str:
 
 def _mail_set(args: argparse.Namespace) -> int:
     home = paths.home(str(args.home) if args.home else None)
-    recipients = tuple(part.strip() for part in args.to.split(",") if part.strip())
-    if not recipients:
-        print("Give at least one address after --to.", file=sys.stderr)
+    try:
+        settings = mail.read(args.server, args.port, args.user, args.sender, args.to)
+    except ValueError as refused:
+        print(refused, file=sys.stderr)
         return 2
-    for address in (args.sender, *recipients):
-        if not _ADDRESS.fullmatch(address):
-            print(f"{address!r} is not an email address, so nothing was changed.", file=sys.stderr)
-            return 2
     if args.password_stdin:
         password = sys.stdin.readline().rstrip("\r\n")
     else:
         password = getpass.getpass("Mail password: ")
     if not password:
-        print("No password was given, so nothing was changed.", file=sys.stderr)
+        print(mail.NO_PASSWORD, file=sys.stderr)
         return 1
-    settings = mail.Settings(
-        args.server, args.port, args.user or args.sender, args.sender, recipients
-    )
     try:
         secrets.put(mail.PASSWORD_NAME, password)
     except secrets.Unavailable as error:
-        print(f"The password was not saved: {error}.", file=sys.stderr)
+        print(mail.password_not_saved(error), file=sys.stderr)
         return 1
     conn = db.connect(home)
     try:
         mail.save(conn, settings)
     finally:
         conn.close()
-    print(f"Mail is set up to send from {settings.sender}.")
+    print(mail.set_up_words(settings.sender))
     return 0
 
 
@@ -167,10 +157,7 @@ def _mail_show(args: argparse.Namespace) -> int:
     if settings is None:
         print("Mail is not set up.")
         return 1
-    try:
-        stored = "stored" if secrets.get(mail.PASSWORD_NAME) else "not stored"
-    except secrets.Unavailable as error:
-        stored = f"cannot be checked ({error})"
+    stored = mail.password_words()
     print(f"server: {settings.server}")
     print(f"port: {settings.port}")
     print(f"user: {settings.user}")
@@ -184,17 +171,11 @@ def _mail_test(args: argparse.Namespace) -> int:
     home = paths.home(str(args.home) if args.home else None)
     conn = db.connect(home)
     try:
-        settings = mail.load(conn)
-        mail.send_now(conn, "cats-eye: test", "This is a test from cats-eye.")
-    except Exception as error:
-        safe = (mail.SendFailed, mail.NotSetUp, secrets.Unavailable)
-        print(f"Not sent: {error if isinstance(error, safe) else type(error).__name__}.")
-        return 1
+        sent, sentence = mail.send_test(conn)
     finally:
         conn.close()
-    recipients = ", ".join(settings.to) if settings else ""
-    print(f"Sent a test email to {recipients}.")
-    return 0
+    print(sentence)
+    return 0 if sent else 1
 
 
 # ---------------------------------------------------------------- jobs, today, runs, controls
@@ -272,8 +253,20 @@ def _jobs_load(args: argparse.Namespace) -> int:
             print(f"Warning: the folder of {job.name} does not exist: {job.folder}")
     # The file as it was read, not `jobsfile.to_dict(parsed)`: that drops defaults, and a reload
     # turns a job back on only when the file says `on = true`.
-    request = Request("load_jobs", None, {"file": tomllib.loads(text)})
+    request = Request("load_jobs", None, {"file": tomllib.loads(text), "replace": args.replace})
     with _database(args) as conn:
+        # Only the rules know whether the file would undo a change made on the page; ask them now,
+        # so a file they refuse is refused in their words even when the scheduler does not answer.
+        now = args.clock.now()
+        _state, reason = rules.request(
+            store.load_state(conn, now),
+            request,
+            now,
+            _zone(args),
+            live=ask.scheduler_is_live(conn, now),
+        )
+        if reason is not None:
+            return _not_done(request, "refused", reason)
         return _carry_out(
             args,
             conn,
@@ -626,6 +619,11 @@ def build_parser() -> argparse.ArgumentParser:
     load.add_argument("file", type=Path)
     load.add_argument(
         "--allow-empty", action="store_true", help="load a file with no jobs, removing every job"
+    )
+    load.add_argument(
+        "--replace",
+        action="store_true",
+        help="load the file even if it undoes changes made on the page",
     )
     load.set_defaults(func=_jobs_load)
     save = jobs_commands.add_parser("save", help="write the jobs to a jobs file")

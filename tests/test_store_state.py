@@ -1,8 +1,9 @@
+import json
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
-from cats_eye import db, paths, store
+from cats_eye import db, jobsfile, paths, store
 from cats_eye.clock import from_text, to_text
 from cats_eye.model import Change, Request, Run, RunState, State
 from tests.builders import WED, after, at, job, local
@@ -289,6 +290,63 @@ def test_jobs_come_in_order_of_name_without_the_removed_ones(home):
     assert store.get_job(conn, "nobody") is None
 
 
+def test_changed_on_page_and_removed_on_page_survive_a_save_and_a_load(home):
+    conn = db.connect(home)
+    jobs = {
+        "build": replace(job("build"), on_since=NOW, changed_on_page=True),
+        "load": replace(job("load"), on_since=NOW),
+        "mail": replace(job("mail"), on_since=NOW, changed_on_page=True),
+    }
+    with db.transaction(conn):
+        store.save_state(conn, EMPTY, replace(EMPTY, jobs=jobs), NOW)
+    loaded = store.load_state(conn, NOW)
+    assert loaded.jobs == jobs and loaded.removed_on_page == frozenset()
+
+    # load is removed by a file, mail on the page: only mail's key is kept as removed on the page.
+    removed = replace(loaded, jobs={"build": jobs["build"]}, removed_on_page=frozenset({"mail"}))
+    with db.transaction(conn):
+        store.save_state(conn, loaded, removed, NOW)
+    loaded = store.load_state(conn, NOW)
+    assert loaded.jobs == {"build": jobs["build"]} and loaded.removed_on_page == {"mail"}
+
+    # A key that leaves the set is cleared on its removed row; build is saved as changed by a file.
+    by_file = replace(jobs["build"], changed_on_page=False)
+    cleared = replace(loaded, jobs={"build": by_file}, removed_on_page=frozenset())
+    with db.transaction(conn):
+        store.save_state(conn, loaded, cleared, NOW)
+    loaded = store.load_state(conn, NOW)
+    assert loaded.jobs == {"build": by_file} and loaded.removed_on_page == frozenset()
+
+    # A job saved again on the page comes back from its removed row and leaves the set.
+    removed_again = replace(loaded, jobs={}, removed_on_page=frozenset({"build"}))
+    with db.transaction(conn):
+        store.save_state(conn, loaded, removed_again, NOW)
+    loaded = store.load_state(conn, NOW)
+    assert loaded.jobs == {} and loaded.removed_on_page == {"build"}
+    back = replace(loaded, jobs={"build": jobs["build"]}, removed_on_page=frozenset())
+    with db.transaction(conn):
+        store.save_state(conn, loaded, back, NOW)
+    loaded = store.load_state(conn, NOW)
+    assert loaded.jobs == {"build": jobs["build"]} and loaded.removed_on_page == frozenset()
+
+
+def test_a_jobs_file_never_holds_changed_on_page(home):
+    build = replace(job("build", start=at("08:45")), on_since=NOW, changed_on_page=True)
+    assert "changed_on_page" not in jobsfile.job_to_dict(build)
+    conn = db.connect(home)
+    with db.transaction(conn):
+        store.save_state(conn, EMPTY, replace(EMPTY, jobs={"build": build}), NOW)
+    (spec,) = conn.execute("SELECT spec FROM jobs").fetchone()
+    assert json.loads(spec) == jobsfile.job_to_dict(build)
+
+
+def test_shared_things_are_added_with_no_name_and_those_there_are_kept(home):
+    conn = db.connect(home)
+    store.replace_shared(conn, {"bi-token": "The token"})
+    store.add_shared(conn, ["bi-token", "t", "t"])
+    assert store.shared(conn) == {"bi-token": "The token", "t": None}
+
+
 def test_the_shared_things_are_replaced_as_a_whole(home):
     conn = db.connect(home)
     assert store.shared(conn) == {}
@@ -499,3 +557,25 @@ def test_a_beat_for_a_try_the_run_has_moved_on_from_writes_nothing(home):
         conn.execute("UPDATE runs SET state = 'interrupted' WHERE id = ?", (rid,))
     assert store.beat_run(conn, rid, local(9, 3), only_if_try=2) is False
     assert beat_of(conn, rid) == local(9, 2)
+
+
+def test_tries_of_gives_each_runs_tries_in_order_in_one_query(home):
+    conn = db.connect(home)
+    first_run = save_one(conn, a_run(slot=local(8)))
+    second_run = save_one(conn, a_run(slot=local(9)))
+    empty_run = save_one(conn, a_run(slot=local(10)))
+    store.add_try(conn, first_run, 2, local(8, 10), "")
+    store.add_try(conn, first_run, 1, local(8, 0), "")
+    store.add_try(conn, second_run, 1, local(9, 0), "")
+    got = store.tries_of(conn, [first_run, second_run, empty_run])
+    assert {run_id: [t.number for t in tries] for run_id, tries in got.items()} == {
+        first_run: [1, 2],
+        second_run: [1],
+        empty_run: [],
+    }
+    assert got[first_run] == store.tries(conn, first_run)
+    assert store.tries_of(conn, []) == {}
+    seen: list[str] = []
+    conn.set_trace_callback(seen.append)
+    store.tries_of(conn, [first_run, second_run])
+    assert len([q for q in seen if q.lstrip().upper().startswith("SELECT")]) == 1

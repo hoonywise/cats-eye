@@ -1,8 +1,10 @@
-from cats_eye import forecast, rules, today, whatif
+from cats_eye import forecast, rules, store, today, whatif
 from cats_eye.model import Request
 from tests.builders import LA, World, after, at, job, local
 from tests.cli_helpers import morning_in_the_database, saved
 from tests.test_forecast import USUAL, morning
+
+REPORT = {"name": "Report", "command": "true", "folder": "."}
 
 
 def lines(conn, kind, key, now, *, live=True, **args):
@@ -86,6 +88,157 @@ def test_a_request_that_changes_nothing_says_so(home):
     assert lines(conn, "on", "build", local(9, 30)) == (whatif.NOTHING,)
 
 
+def test_saving_the_shared_things_is_said_though_the_state_does_not_change(home):
+    """The rules only check the shared things; the scheduler saves them outside the state. What
+    the table changes is said by comparing it with the one stored (none here)."""
+    conn = morning_in_the_database(home)
+    things = {"bi-token": "BI token", "spare": None}
+    found = whatif.preview(
+        conn, Request("set_shared", None, {"things": things}), local(9, 30), LA, live=True
+    )
+    assert found.refusal is None and found.lines == (
+        "The shared things will be saved.",
+        "bi-token will be added, named BI token.",
+        "spare will be added.",
+    )
+
+
+def shared_lines(home, stored, things):
+    """The lines for set_shared with `things`, in the morning with `stored` as the shared things."""
+    conn = morning_in_the_database(home)
+    store.replace_shared(conn, stored)
+    return lines(conn, "set_shared", None, local(9, 30), things=things)
+
+
+def test_shared_things_that_change_nothing_say_so(home):
+    """A Rename with the name as it was, or an Add of a key with its name: nothing changes."""
+    table = {"bi-token": "BI token", "spare": None}
+    assert shared_lines(home, table, dict(table)) == (whatif.NOTHING,)
+
+
+def test_shared_things_say_each_change_in_key_order(home):
+    stored = {"bi-token": "BI token", "db-a": "Database A", "old": None, "spare": "Spare"}
+    things = {
+        "bi-token": "BI token",
+        "spare": None,
+        "printer": "Printer",
+        "new": None,
+        "db-a": "Database B",
+    }
+    assert shared_lines(home, stored, things) == (
+        "The shared things will be saved.",
+        "db-a will be renamed Database B.",
+        "new will be added.",
+        "old will be removed.",
+        "printer will be added, named Printer.",
+        "spare will lose its name.",
+    )
+
+
+def test_a_table_from_an_older_page_says_the_thing_it_drops(home):
+    # The page was filled when there were a and b; c was added since. Its Rename of a sends the
+    # table it has, which has no c.
+    stored = {"a": None, "b": None, "bi-token": None, "c": None}
+    things = {"a": "Renamed A", "b": None, "bi-token": None}
+    assert shared_lines(home, stored, things) == (
+        "The shared things will be saved.",
+        "a will be renamed Renamed A.",
+        "c will be removed.",
+    )
+
+
+def test_an_add_of_a_key_there_already_is_said_to_rename_it(home):
+    stored = {"bi-token": None, "db-a": "Database A"}
+    assert shared_lines(home, stored, {"bi-token": None, "db-a": "Database Z"}) == (
+        "The shared things will be saved.",
+        "db-a will be renamed Database Z.",
+    )
+
+
+def test_an_add_of_a_key_there_already_with_no_name_is_said_to_lose_its_name(home):
+    stored = {"bi-token": None, "db-a": "Database A"}
+    assert shared_lines(home, stored, {"bi-token": None, "db-a": None}) == (
+        "The shared things will be saved.",
+        "db-a will lose its name.",
+    )
+
+
+def test_saving_a_new_time_says_what_moves(home):
+    # A changed time is a new slot: the job's own runs to come are matched in order, so the run
+    # at 10:00 is said to move to 11:00 rather than to go and come back.
+    w = World(job("a", start=at("10:00")), job("b", start=after("a")), start=local(9))
+    conn = saved(home, w, {"a": 600, "b": 60})
+    entry = {
+        "name": "A",
+        "command": "true",
+        "folder": ".",
+        "start": {"at": ["11:00"]},
+        "usual_length": "10m",
+    }
+    assert lines(conn, "save_job", "a", local(9), job=entry, new=False) == (
+        "A will be saved.",
+        "A moves from about 10:00 AM to about 11:00 AM.",
+        "B moves from about 10:10 AM to about 11:10 AM.",
+    )
+
+
+def test_a_new_time_that_will_be_skipped_too_is_said(home):
+    # The run that started at 8:00 is expected to run to noon, so the 10:00 run will be skipped.
+    # Its time changed to 11:00, it will be skipped too: the two skipped runs are matched across
+    # slots, and the new time, which will not run, is said.
+    w = World(job("a", start=at("08:00", "10:00")), start=local(7))
+    w.to(local(9))
+    conn = saved(home, w, {"a": 4 * 3600})
+    entry = {
+        "name": "A",
+        "command": "true",
+        "folder": ".",
+        "start": {"at": ["08:00", "11:00"]},
+        "usual_length": "4h",
+    }
+    assert lines(conn, "save_job", "a", local(9), job=entry, new=False) == (
+        "A will be saved.",
+        "A's 11:00 AM run will be skipped: its earlier run had not finished.",
+        "Its run going now is not stopped.",
+    )
+
+
+def test_saving_a_job_with_one_time_fewer_says_which_run_goes(home):
+    w = World(job("a", start=at("10:00", "14:00")), start=local(9))
+    conn = saved(home, w, {"a": 600})
+    entry = {
+        "name": "A",
+        "command": "true",
+        "folder": ".",
+        "start": {"at": ["14:00"]},
+        "usual_length": "10m",
+    }
+    assert lines(conn, "save_job", "a", local(9), job=entry, new=False) == (
+        "A will be saved.",
+        "A's 10:00 AM run is no longer planned.",
+    )
+
+
+def test_saving_a_new_job_says_when_it_starts(home):
+    w = World(job("a", start=at("10:00")), start=local(9))
+    conn = saved(home, w, {"a": 600})
+    entry = {"name": "Report", "command": "true", "folder": ".", "start": {"at": ["12:00"]}}
+    assert lines(conn, "save_job", "report", local(9), job=entry, new=True) == (
+        "Report will be saved.",
+        "Report starts about 12:00 PM, with no estimate yet for when it ends.",
+    )
+
+
+def test_removing_a_job_says_which_runs_go(home):
+    w = World(job("a", start=at("10:00", "14:00")), job("b", start=at("12:00")), start=local(9))
+    conn = saved(home, w, {"a": 600, "b": 60})
+    assert lines(conn, "remove_job", "a", local(9)) == (
+        "A will be removed. Its past runs are kept.",
+        "A's 10:00 AM run is no longer planned.",
+        "A's 2:00 PM run is no longer planned.",
+    )
+
+
 def test_stopping_a_run_names_the_jobs_after_it(home):
     w = World(job("a", start=at("08:00")), job("b", start=after("a")), start=local(7))
     w.to(local(8, 10))
@@ -116,6 +269,11 @@ def test_a_preview_writes_nothing(home):
         Request("move", "download", {"to": "13:00"}),
         Request("on", "build"),
         Request("off", "refresh"),
+        Request(
+            "save_job", "report", {"job": {**REPORT, "start": {"at": ["11:00"]}}, "new": False}
+        ),
+        Request("save_job", "extract", {"job": {**REPORT, "name": "Extract"}, "new": True}),
+        Request("remove_job", "report"),
     ]
     for request in asked:
         found = whatif.preview(conn, request, local(9, 30), LA, live=True)

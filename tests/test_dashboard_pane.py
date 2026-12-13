@@ -18,6 +18,11 @@ def requests_made(conn):
     return conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
 
 
+def without_edit(lines):
+    """The rule lines without the link to the form's part for each."""
+    return [{name: value for name, value in line.items() if name != "edit"} for line in lines]
+
+
 # ---------------------------------------------------------------- from the brief
 
 
@@ -34,8 +39,16 @@ def test_the_pane_of_a_job_that_waits_its_turn(home):
         "stop": None,
         "off": None,
     }
-    assert doc["rules"][0] == {"label": "When", "text": "at 9:00 AM"}
-    assert doc["rules"][1] == {"label": "Shares", "text": "bi-token: one job at a time"}
+    assert doc["rules"][0] == {
+        "label": "When",
+        "text": "at 9:00 AM",
+        "edit": "/jobs/publish/edit#when",
+    }
+    assert doc["rules"][1] == {
+        "label": "Shares",
+        "text": "bi-token: one job at a time",
+        "edit": "/jobs/publish/edit#shares",
+    }
 
 
 def test_run_now_is_switched_off_while_the_scheduler_is_not_running(home):
@@ -51,6 +64,7 @@ def test_a_control_asks_first_and_then_acts(home):
     asked = post(client, "/api/preview", body).get_json()
     assert asked == {
         "refusal": None,
+        "mistakes": [],
         "lines": ["The next run of Publish will be skipped (Wed Dec 9, 9:00 AM)."],
     }
     assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
@@ -127,7 +141,7 @@ def test_each_rule_line(home):
     full = pane.document(conn, "publish", local(8), LA, live=True)
     bare = pane.document(conn, "plain", local(8), LA, live=True)
     assert full is not None and bare is not None
-    assert full["rules"] == [
+    assert without_edit(full["rules"]) == [
         {"label": "When", "text": "at 9:00 AM"},
         {"label": "Shares", "text": "bi-token: one job at a time"},
         {
@@ -147,7 +161,24 @@ def test_each_rule_line(home):
         {"label": "Runs", "text": "python publish.py", "more": "in work"},
         {"label": "Usual length", "text": "20m, your estimate"},
     ]
-    assert bare["rules"] == [
+    assert [line["edit"] for line in full["rules"]] == [
+        f"/jobs/publish/edit#{part}"
+        for part in (
+            "when",
+            "shares",
+            "check",
+            "if-fails",
+            "too-long",
+            "if-missed",
+            "late-start",
+            "if-interrupted",
+            "not-yet",
+            "email",
+            "runs",
+            "usual-length",
+        )
+    ]
+    assert without_edit(bare["rules"]) == [
         {"label": "When", "text": "by hand"},
         {"label": "Shares", "text": "nothing"},
         {"label": "Waits for", "text": "nothing"},
@@ -208,7 +239,7 @@ def test_the_usual_length_says_where_it_comes_from(home):
     def usual(key):
         doc = pane.document(conn, key, local(9, 30), LA, live=True)
         assert doc is not None
-        return doc["usual"], doc["rules"][-1]
+        return doc["usual"], without_edit(doc["rules"])[-1]
 
     assert usual("build") == (
         "42m",
@@ -395,6 +426,7 @@ def test_a_removed_job_still_has_its_pane(home):
     assert doc["state"] == "● running, no estimate yet"  # as its row on the timeline says
     assert doc["controls"]["stop"] == {"shown": True, "off": None}
     assert doc["controls"]["run_now"]["off"] == 'there is no job called "build"'
+    assert doc["rules"] and all("edit" not in line for line in doc["rules"])  # nothing to change
 
 
 # ---------------------------------------------------------------- the routes
@@ -417,6 +449,7 @@ def test_the_routes_know_whether_the_scheduler_runs(home):
     assert client.get("/api/jobs/build").get_json()["controls"]["run_now"]["off"] == rules.NOT_LIVE
     assert post(client, "/api/preview", run_now).get_json() == {
         "refusal": rules.NOT_LIVE,
+        "mistakes": [rules.NOT_LIVE],
         "lines": [],
     }
     store.beat(conn, "scheduler", 1, local(9, 29, 30))

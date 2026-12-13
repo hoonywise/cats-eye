@@ -49,6 +49,9 @@ _STEPS: tuple[str, ...] = (
     _SCHEMA_V1,
     # 2: the shared things a running run holds (a JSON list).
     "ALTER TABLE runs ADD COLUMN holds TEXT NOT NULL DEFAULT '[]';",
+    # 3: whether a job was last changed on the page (1) or by a jobs file (0); on a removed job's
+    # row, whether it was removed on the page.
+    "ALTER TABLE jobs ADD COLUMN changed_on_page INTEGER NOT NULL DEFAULT 0;",
 )
 SCHEMA_VERSION = len(_STEPS)
 

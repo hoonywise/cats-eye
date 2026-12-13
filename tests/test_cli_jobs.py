@@ -1,5 +1,6 @@
 import json
 import threading
+from contextlib import closing
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
@@ -8,8 +9,8 @@ import pytest
 
 from cats_eye import ask, db, jobsfile, paths, proc, store
 from cats_eye.clock import FakeClock
-from cats_eye.model import Run, RunState
-from tests.builders import World, at, job, local
+from cats_eye.model import Request, Run, RunState
+from tests.builders import LA, World, at, job, local
 from tests.cli_helpers import (
     a_scheduler,
     file_with_folder,
@@ -211,6 +212,81 @@ def test_a_reload_that_says_on_turns_a_job_back_on_and_one_that_does_not_leaves_
     source.write_text(says_on)
     assert run_cli(home, "jobs", "load", str(source))[0] == 0
     assert store.jobs(db.connect(home))["warehouse-build"].on is True
+
+
+def test_load_refuses_to_undo_the_page_and_replace_goes_on(home: Path, tmp_path: Path):
+    clk = FakeClock(local(8))
+    source = loaded(home, tmp_path, clk=clk)
+    conn = db.connect(home)
+    build = jobsfile.job_to_dict(store.jobs(conn)["warehouse-build"])
+    entry = {**build, "command": "python build_warehouse.py --full"}
+    on_the_page = Request("save_job", "warehouse-build", {"job": entry, "new": False})
+    assert ask.send(conn, home, on_the_page, clk, LA) == ("done", None)
+    assert run_cli(home, "jobs", "load", str(source), clk=clk) == (
+        1,
+        "Not done: these jobs were last changed on the page, and this file would undo that: "
+        "Warehouse build. To keep a copy of the jobs as they are now, run jobs save first; "
+        "to load this file anyway, add --replace.\n",
+    )
+    assert store.jobs(conn)["warehouse-build"].command == "python build_warehouse.py --full"
+    assert run_cli(home, "jobs", "load", str(source), "--replace", clk=clk) == (
+        0,
+        "4 jobs loaded.\n",
+    )
+    build_now = store.jobs(conn)["warehouse-build"]
+    assert build_now.command == "python build_warehouse.py" and not build_now.changed_on_page
+    conn.close()
+
+
+def test_load_that_the_rules_would_refuse_is_not_saved_while_the_scheduler_does_not_answer(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    clk = FakeClock(local(8))
+    source = loaded(home, tmp_path, clk=clk)
+    conn = db.connect(home)
+    build = jobsfile.job_to_dict(store.jobs(conn)["warehouse-build"])
+    entry = {**build, "command": "python build_warehouse.py --full"}
+    on_the_page = Request("save_job", "warehouse-build", {"job": entry, "new": False})
+    assert ask.send(conn, home, on_the_page, clk, LA) == ("done", None)
+    monkeypatch.setattr(ask, "ANSWER_WAIT_S", 0.3)
+    held = proc.Lock.acquire(paths.lock_file(home))
+    assert held is not None
+    try:
+        code, out = run_cli(home, "jobs", "load", str(source), clk=clk)
+        assert code == 1
+        assert out.startswith("Not done: these jobs were last changed on the page, ")
+        kinds = [r["kind"] for r in conn.execute("SELECT kind FROM requests ORDER BY id")]
+        assert "load_jobs" not in kinds[2:]  # the first load_jobs is from `loaded`
+        assert run_cli(home, "jobs", "load", str(source), "--replace", clk=clk) == (
+            1,
+            "Not done: the scheduler did not answer.\n",
+        )
+        rows = conn.execute("SELECT kind, state FROM requests ORDER BY id").fetchall()
+        assert [tuple(row) for row in rows][2:] == [("load_jobs", "cancelled")]
+    finally:
+        held.release()
+        conn.close()
+
+
+def test_a_load_no_scheduler_answers_in_time_is_not_done(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Cancelled, not "saved": carried out later, its refusal would be seen by no one."""
+    clk = FakeClock(local(8))
+    source = loaded(home, tmp_path, clk=clk)
+    monkeypatch.setattr(ask, "ANSWER_WAIT_S", 0.3)
+    held = proc.Lock.acquire(paths.lock_file(home))
+    assert held is not None
+    try:
+        assert run_cli(home, "jobs", "load", str(source), clk=clk) == (
+            1,
+            "Not done: the scheduler did not answer.\n",
+        )
+    finally:
+        held.release()
+    with closing(db.connect(home)) as conn:
+        rows = conn.execute("SELECT kind, state FROM requests ORDER BY id").fetchall()
+    assert [tuple(row) for row in rows] == [("load_jobs", "done"), ("load_jobs", "cancelled")]
 
 
 def test_saving_does_not_overwrite_a_file_without_force(home: Path, tmp_path: Path):

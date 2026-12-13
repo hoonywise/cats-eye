@@ -41,6 +41,9 @@ _ISO_LIMIT = re.compile(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$")
 type Level = Literal["ok", "warn", "fail"]
 type Run = Callable[[Sequence[str]], tuple[int, bytes]]
 
+# Each level as a word, before a result's text: the command's and the settings page's.
+LABELS: dict[Level, str] = {"ok": "ok", "warn": "WARN", "fail": "FAIL"}
+
 
 @dataclass(frozen=True)
 class Result:
