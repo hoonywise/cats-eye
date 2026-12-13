@@ -82,7 +82,7 @@ After pull request A's fixes 3 (the page)
 - The last hour of a range is always labelled. A request that has no answer after 10 seconds is given up as `The dashboard is not answering.`, and the page asks again at its usual pace.
 
 For later tasks (found by the review of pull request A; no code yet):
-- Tasks 11, 16 and 18: a request the rules accept that leaves the state as it was (`set_shared`) must not be previewed as "Nothing would change."; its preview shows the sentences `said.will` gives for it.
+- Tasks 11, 16 and 18: a request the rules accept that leaves the state as it was (`set_shared`) must not be previewed as "Nothing would change."; its preview shows the sentences `said.will` gives for it. (Done in pull request C: a `set_shared` preview lists what the table changes, and says "Nothing would change." only for a table equal to the stored one.)
 - Task 20: the refusals of a retime ("it has no run at that time", "it already has a run at that time", the repeat refusal, "that time has already passed") and the earliest time a drag may choose are schedule rules. They go in `rules.py` and are called from `forms.py` and `day.py`, as `rules.move_refusal` is.
 - The task that adds the first request that changes something: each dashboard process makes a new token, so a page left open across `restart dashboard` holds an old one. The document's `boot` is there so the page can reload itself, or say so, in place of reporting that the dashboard is not answering.
 
@@ -99,7 +99,7 @@ Found by the review of pull request A and left for later:
 This part was written when pull request B was merged (pull request #7). Where it differs from Tasks 11 to 14 below, it is what the code does.
 
 What a request would do (`whatif.py`), after Task 11 and the review's fixes
-- `whatif.preview(conn, request, now, tz, *, live) -> Preview(refusal, lines, after)`, all read in one `store.one_reading`. `whatif.NOTHING` ("Nothing would change.") is decided in one place: the rules accept and `after == before`.
+- `whatif.preview(conn, request, now, tz, *, live) -> Preview(refusal, lines, after)`, all read in one `store.one_reading`. `whatif.NOTHING` ("Nothing would change.") is decided in one place: the rules accept and `after == before` (from pull request C, a `set_shared` instead compares its table with the stored one).
 - The lines: the request's own sentence (`said.will`) first, and for `off` its warnings; then what differs between `today.plan_of` made from the state before and from the state after, the request's own job first, then by time and name; then the jobs still planned after a run that goes now. When either plan cannot be made, the own lines and `today.PLAN_FAILED` are all that is said.
 - Plan items are matched by run id first; the rest by job and slot, and inside a group with no slot, the same start first, then in order. A waiting run that has ended in the state after is said from the state: `<name>'s run will be <words>.` For a move, the moved run gets a line when, in the plan after, it does not start at the time its sentence names (skipped because the earlier run is still busy, or it waits its turn).
 - `today.plan_of(conn, state, now, tz)`: the plan to the end of the local day, made as `today.shown` makes it.
@@ -129,7 +129,7 @@ The page (`static/*.js`, `templates/base.html`), after Task 13 and the review's 
 Found by the review of pull request B (#7) and left for later (minor):
 - A "Do it" whose answer takes longer than `PAGE_WAIT_S` but less than the scheduler's 10 s give-up says "not answering" though the request may be carried out; a second press is refused harmlessly.
 - `today.last_words` (the jobs list's "last") picks the latest ended run by due time, not by when it ended. Fixed in pull request C.
-- Tests: the 0.5 s window in the refresh test; the log rotation test proves nothing on macOS; the Tab loop is copied in two browser tests.
+- Tests: the 0.5 s window in the refresh test (fixed in pull request C: a long poll pace in that test, so only the ask made at once can satisfy it); the log rotation test proves nothing on macOS; the Tab loop is copied in two browser tests.
 - Reads: `plan_of` reads the state twice per preview; the pane makes one tries query per recent run (fixed in pull request C); `timeline.js` keeps each row's data twice (fixed in pull request C).
 
 ## Global Constraints
