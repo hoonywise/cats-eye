@@ -3,8 +3,9 @@ the defaults the form's fields start at, and where each setting the pane shows i
 Also the requests a drag on the timeline becomes: a move of today's run, or the job saved with
 the dragged time changed from now on.
 
-Nothing here decides whether a job can be saved: the rules read the entry as a jobs file reads
-it, and their refusal names every mistake.
+Whether a job can be saved is the rules' answer: they read the entry as a jobs file reads it, and
+their refusal names every mistake. One check comes before them, as the rules do not know the
+stored secrets: a job saved from the page may name only secrets set up here (`unknown_secrets`).
 """
 
 import os
@@ -17,7 +18,7 @@ from cats_eye import durations, rules, times
 from cats_eye.model import Check, Job, Request, State
 
 FOLDER_MISSING = "The folder does not exist on this PC: {folder}"
-SECRET_UNKNOWN = '"{name}" is not a stored secret here; add it on the settings page first'
+SECRET_UNKNOWN = '"{name}" is not set up here; add it on the settings page first'
 ONLY_TODAY = "it can only be moved within today"
 TWICE_TODAY = "that time comes twice today, and a drag can only choose the first"
 

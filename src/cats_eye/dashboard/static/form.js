@@ -189,7 +189,7 @@ function entryOf() {
   const env = box === envFilled ? (doc.entry.env ?? null) : envOf(box);
   if (env !== null) entry.env = env;
   const secretsBox = byId("f-secrets").value;
-  const secrets = secretsBox === secretsFilled ? (doc.entry.secrets ?? null) : envOf(secretsBox);
+  const secrets = secretsBox === secretsFilled ? (doc.entry.secrets ?? null) : secretsOf(secretsBox);
   if (secrets !== null) entry.secrets = secrets;
   const start = startOf();
   if (start !== null) entry.start = start;
@@ -216,8 +216,7 @@ function entryOf() {
   return entry;
 }
 
-// One NAME=value a line (the secrets box too: NAME=secret). A line with no "=" is given no value,
-// for the jobs file's reading to name.
+// One NAME=value a line. A line with no "=" is given no value, for the jobs file's reading to name.
 function envOf(text) {
   const lines = text.split("\n").filter((line) => line.trim() !== "");
   if (lines.length === 0) return null;
@@ -228,6 +227,25 @@ function envOf(text) {
     else env[line.slice(0, at).trim()] = line.slice(at + 1);
   }
   return env;
+}
+
+// One NAME=secret a line, read as the values box is, but each secret's name without the spaces
+// around it and without one pair of double quotes around it, as a jobs file writes it: a secret's
+// name never holds either, and a value may.
+function secretsOf(text) {
+  const env = envOf(text);
+  if (env === null) return null;
+  const secrets = {};
+  for (const [name, secret] of Object.entries(env)) {
+    if (secret === null) {
+      secrets[name] = null;
+      continue;
+    }
+    const trimmed = secret.trim();
+    const quoted = trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"');
+    secrets[name] = quoted ? trimmed.slice(1, -1) : trimmed;
+  }
+  return secrets;
 }
 
 function startOf() {

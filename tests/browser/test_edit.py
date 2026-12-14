@@ -372,6 +372,27 @@ def test_a_jobs_secrets_are_filled_and_saved_from_the_form(served, page):
     expect(page.locator("#f-secrets")).to_have_value("REPORT_TOKEN=report-token")
 
 
+@pytest.mark.parametrize(
+    "typed",
+    ["REPORT_TOKEN = report-token", 'REPORT_TOKEN = "report-token" ', "REPORT_TOKEN=report-token "],
+)
+def test_a_secrets_box_written_loosely_or_as_a_jobs_file_is_saved(served, page, typed):
+    """Spaces around the names, and quotes around the secret's name as a jobs file writes it."""
+    url, _, home = served
+    with closing(db.connect(home)) as conn:
+        stored_secrets.change(
+            conn, stored_secrets.Act("set", "report-token", "tok-123", None, None)
+        )
+    page.goto(f"{url}/jobs/publish/edit")
+    expect(page.locator("#f-command")).not_to_have_value("")
+    page.locator("#f-secrets").fill(typed)
+    page.get_by_role("button", name="Save").click()
+    saved_from_the_dialog(page, "Publish will be saved.", "Publish is saved.")
+    with closing(db.connect(home)) as conn:
+        job = store.get_job(conn, "publish")
+    assert job is not None and dict(job.secrets) == {"REPORT_TOKEN": "report-token"}
+
+
 def test_a_secret_not_set_up_is_refused_on_the_form(served, page):
     url, _, home = served
     page.goto(f"{url}/jobs/publish/edit")
@@ -381,7 +402,7 @@ def test_a_secret_not_set_up_is_refused_on_the_form(served, page):
     page.locator("#f-secrets").fill("REPORT_TOKEN=report-token")
     page.get_by_role("button", name="Save").click()
     expect(page.locator("#form-mistakes")).to_have_text(
-        '"report-token" is not a stored secret here; add it on the settings page first'
+        '"report-token" is not set up here; add it on the settings page first'
     )
     with closing(db.connect(home)) as conn:
         job = store.get_job(conn, "publish")
