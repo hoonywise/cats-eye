@@ -80,13 +80,31 @@ def _run(
         _finish(conn, run_id, number, try_id, clock, sleep, log, Outcome(None, False, True))
         return 0
     # Its stored secrets: a value that cannot be found is never a reason not to start (spec 5.4).
-    values, given = stored_secrets.give(job.secrets, store.stored_secrets(conn))
+    try:
+        defined = store.stored_secrets(conn)
+    except sqlite3.Error as error:
+        # Read as none set up here: each is not given, and its inherited name is taken out.
+        log.warning(
+            "run %s try %s: the stored secrets could not be read (%s); none is given",
+            run_id,
+            number,
+            type(error).__name__,
+        )
+        defined = {}
+    values, given = stored_secrets.give(job.secrets, defined)
+    # A running job is worth more than the record of where its values came from.
     try:
         store.record_secret_uses(conn, job.key, given, started, run_id)
     except sqlite3.OperationalError as busy:
-        # A running job is worth more than the record of where its values came from.
         log.warning(
             "run %s try %s: the database is busy (%s); no secret record", run_id, number, busy
+        )
+    except sqlite3.Error as error:
+        log.warning(
+            "run %s try %s: the database failed (%s); no secret record",
+            run_id,
+            number,
+            type(error).__name__,
         )
     not_given = [name for name in job.secrets if name not in values]
     try:

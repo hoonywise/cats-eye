@@ -238,6 +238,41 @@ def test_an_inherited_value_of_the_same_name_is_not_passed_on(
     assert uses_of(home)[0].source == "unknown"
 
 
+def test_stored_secrets_that_cannot_be_read_are_not_given_and_the_job_starts(
+    home, fake_keyring: FakeKeyring, monkeypatch
+):
+    """A database error reading what the stored secrets are is read as none set up here: each
+    is not given, its inherited name is taken out, and the job starts (spec 5.4). The error is
+    logged by its kind."""
+    monkeypatch.setenv("REPORT_TOKEN", "other-tool")
+
+    def broken(conn):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(store, "stored_secrets", broken)
+    run = ran(home, token_job())
+    (one,) = tries_of(home, run.id)
+    assert run.state == "succeeded" and (one.exit_code, one.result) == (0, "succeeded")
+    assert output_of(home, run).splitlines() == [
+        b'cats-eye: REPORT_TOKEN was not given: there is no stored secret "report-token" here.',
+        b"(not set)",
+    ]
+    assert "the stored secrets could not be read (OperationalError)" in runner_log(home)
+
+
+def test_any_database_error_writing_the_secret_record_lets_the_job_run(
+    home, fake_keyring: FakeKeyring, monkeypatch
+):
+    def broken(*args, **kwargs):
+        raise sqlite3.DatabaseError("file is not a database")
+
+    monkeypatch.setattr(store, "record_secret_uses", broken)
+    run = ran(home, token_job())
+    (one,) = tries_of(home, run.id)
+    assert run.state == "succeeded" and (one.exit_code, one.result) == (0, "succeeded")
+    assert "the database failed (DatabaseError); no secret record" in runner_log(home)
+
+
 def test_a_job_without_secrets_writes_no_secret_lines(home, fake_keyring: FakeKeyring):
     run = ran(home, job("a", command=script("print_env.py", "REPORT_TOKEN")))
     assert not output_of(home, run).startswith(b"cats-eye:")
