@@ -11,12 +11,12 @@ import logging
 import os
 import shutil
 import sqlite3
-from collections.abc import Callable, Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cats_eye import db, jobsfile, paths
 from cats_eye.clock import from_text, to_text
@@ -30,6 +30,9 @@ from cats_eye.model import (
     State,
     Try,
 )
+
+if TYPE_CHECKING:  # stored_secrets imports this module, so `Secret` is imported where it is used
+    from cats_eye.stored_secrets import Given, Secret
 
 _log = logging.getLogger("cats_eye.scheduler")  # clean_up runs in the scheduler, so its log
 
@@ -162,6 +165,88 @@ def add_shared(conn: sqlite3.Connection, keys: Iterable[str]) -> None:
             "INSERT INTO shared (key, name) VALUES (?, NULL) ON CONFLICT(key) DO NOTHING",
             [(key,) for key in keys],
         )
+
+
+# ---------------------------------------------------------------- stored secrets
+
+
+def stored_secrets(conn: sqlite3.Connection) -> "dict[str, Secret]":
+    """The stored secrets, in order of name. A value is never in the database: only whether a copy
+    is kept in the password store, and the file and key to read."""
+    from cats_eye.stored_secrets import Secret
+
+    rows = conn.execute("SELECT * FROM stored_secrets ORDER BY name").fetchall()
+    return {
+        row["name"]: Secret(row["name"], bool(row["keep"]), row["file"], row["file_key"])
+        for row in rows
+    }
+
+
+def put_stored_secret(conn: sqlite3.Connection, secret: "Secret") -> None:
+    """Add the stored secret, or replace the one of that name."""
+    with db.transaction(conn):
+        conn.execute(
+            "INSERT INTO stored_secrets (name, keep, file, file_key) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET keep = excluded.keep, file = excluded.file, "
+            "file_key = excluded.file_key",
+            (secret.name, int(secret.keep), secret.file, secret.file_key),
+        )
+
+
+def delete_stored_secret(conn: sqlite3.Connection, name: str) -> None:
+    with db.transaction(conn):
+        conn.execute("DELETE FROM stored_secrets WHERE name = ?", (name,))
+
+
+@dataclass(frozen=True)
+class Use:
+    """Where one entry of a job's secrets came from at its latest start: names, the source word
+    (`stored_secrets.KEPT`, `FILE`, `NONE` or `UNKNOWN`) and the reason a source gave nothing.
+    Never a value."""
+
+    env_name: str
+    secret: str
+    source: str
+    reason: str | None
+    at: datetime
+    run_id: int | None
+
+
+def record_secret_uses(
+    conn: sqlite3.Connection,
+    job_key: str,
+    given: "Sequence[Given]",
+    at: datetime,
+    run_id: int | None,
+) -> None:
+    """Replace the job's record with what this start gave, in one transaction."""
+    with db.transaction(conn):
+        conn.execute("DELETE FROM secret_uses WHERE job_key = ?", (job_key,))
+        conn.executemany(
+            "INSERT INTO secret_uses (job_key, env_name, secret, source, reason, at, run_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (job_key, one.env_name, one.secret, one.source, one.reason, to_text(at), run_id)
+                for one in given
+            ],
+        )
+
+
+def secret_uses(conn: sqlite3.Connection) -> dict[str, list[Use]]:
+    """Each job's record, by job key, in the order its secrets were given."""
+    uses: dict[str, list[Use]] = {}
+    for row in conn.execute("SELECT * FROM secret_uses ORDER BY job_key, rowid"):
+        uses.setdefault(row["job_key"], []).append(
+            Use(
+                row["env_name"],
+                row["secret"],
+                row["source"],
+                row["reason"],
+                from_text(row["at"]),
+                row["run_id"],
+            )
+        )
+    return uses
 
 
 # ---------------------------------------------------------------- runs

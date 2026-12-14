@@ -8,12 +8,12 @@ import logging
 import os
 import sqlite3
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
-from cats_eye import db, logs, paths, proc, rules, store
+from cats_eye import db, logs, paths, proc, rules, store, stored_secrets
 from cats_eye.clock import Clock
 from cats_eye.model import RunState
 
@@ -65,7 +65,6 @@ def _run(
         number = the_run.tries_used
         output = paths.output_dir(home, run_id) / f"try-{number}.log"
         started = clock.now()
-        began = monotonic()  # the time limit counts from here
         try:
             try_id = store.add_try(
                 conn, run_id, number, started, output.relative_to(home).as_posix()
@@ -79,8 +78,25 @@ def _run(
         log.info("run %s try %s was asked to stop before it started", run_id, number)
         _finish(conn, run_id, number, try_id, clock, sleep, log, Outcome(None, False, True))
         return 0
+    # Its stored secrets, if it names any: a value that cannot be found is never a reason not to
+    # start (spec 5.4). Looking them up can take a while (a file on a share that does not
+    # answer), so meanwhile the heartbeat goes on and a stop request is looked for.
+    found = stored_secrets.NOTHING
+    if job.secrets:
+        waiting = _Waiting(conn, run_id, number, clock, beat_every, log)
+        looked = stored_secrets.look_up_while(home, job.secrets, waiting.go_on, every_s=poll_every)
+        if looked is None:
+            log.info("run %s try %s: %s before it started", run_id, number, waiting.why)
+            _finish(conn, run_id, number, try_id, clock, sleep, log, waiting.outcome)
+            return 0
+        found = looked
+        if found.trouble is not None:
+            log.warning("run %s try %s: %s", run_id, number, found.trouble)
+        _record(conn, job.key, found, started, run_id, number, log)
     try:
-        child = _start(job.command, job.folder, job.env, output)
+        _begin_output(output, stored_secrets.output_lines(found.given))
+        began = monotonic()  # the time limit counts from the command's start
+        child = _start(job.command, job.folder, {**job.env, **found.values}, found.drop, output)
     except _NotStarted as problem:
         # The try is recorded, so it must end: as a command that could not start, whose job's
         # tries then apply.
@@ -119,21 +135,111 @@ def _run(
     return 0
 
 
+class _Waiting:
+    """What a runner does while its job's stored secrets are looked up, at each `go_on`: look for
+    a stop request, and write a heartbeat every `beat_every` seconds, the first at once. Once it
+    says not to go on, `why` says why and `outcome` is the try's end: stopped, or None when the
+    run has moved on (a heartbeat was refused)."""
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        run_id: int,
+        number: int,
+        clock: Clock,
+        beat_every: float,
+        log: logging.Logger,
+    ) -> None:
+        self._conn, self._run_id, self._number = conn, run_id, number
+        self._clock, self._beat_every, self._log = clock, beat_every, log
+        self._last_beat: datetime | None = None  # None: the next step beats
+        self.why = ""
+        self.outcome: Outcome | None = None
+
+    def go_on(self) -> bool:
+        try:
+            asked = store.stop_requested(self._conn, self._run_id)
+        except sqlite3.OperationalError as busy:
+            self._log.warning(
+                "run %s try %s: the database is busy (%s); not asked",
+                self._run_id,
+                self._number,
+                busy,
+            )
+            asked = False
+        if asked:
+            self.why, self.outcome = "it was asked to stop", Outcome(None, False, True)
+            return False
+        now = self._clock.now()
+        last = self._last_beat
+        if last is None or (now - last).total_seconds() >= self._beat_every:
+            beat = _beat(self._conn, self._run_id, self._number, now, self._log)
+            if beat is False:
+                self.why, self.outcome = "the run had moved on", None
+                return False
+            if beat:
+                self._last_beat = now
+        return True
+
+
+def _record(
+    conn: sqlite3.Connection,
+    job_key: str,
+    found: stored_secrets.Found,
+    started: datetime,
+    run_id: int,
+    number: int,
+    log: logging.Logger,
+) -> None:
+    """Record where each value came from. A running job is worth more than that record: a
+    database error is logged, and the job goes on."""
+    try:
+        store.record_secret_uses(conn, job_key, found.given, started, run_id)
+    except sqlite3.OperationalError as busy:
+        log.warning(
+            "run %s try %s: the database is busy (%s); no secret record", run_id, number, busy
+        )
+    except sqlite3.Error as error:
+        log.warning(
+            "run %s try %s: the database failed (%s); no secret record",
+            run_id,
+            number,
+            type(error).__name__,
+        )
+
+
 class _NotStarted(Exception):
     """The command was not started; the message says why in plain words that are safe to keep."""
 
 
-def _start(command: str, folder: str, env: Mapping[str, str], output: Path) -> proc.Child:
-    """Make the output folder and start the command. Any failure raises _NotStarted, worded
-    from what failed and the error's class: an error's own text could hold a secret, and only
-    proc.CannotStart's is built to be safe."""
+def _begin_output(output: Path, lines: bytes) -> None:
+    """Make the output folder and write the lines that come before the command's own output.
+    Any failure raises _NotStarted, worded from what failed and the error's class."""
     try:
         output.parent.mkdir(parents=True, exist_ok=True)
     except OSError as error:
         why = f"the output folder could not be made: {output.parent} ({type(error).__name__})"
         raise _NotStarted(why) from error
+    if not lines:
+        return
     try:
-        return proc.Child.start(command, cwd=folder, env={**os.environ, **env}, output=output)
+        with open(output, "ab") as out:
+            out.write(lines)
+    except OSError as error:
+        why = f"the output could not be written: {output} ({type(error).__name__})"
+        raise _NotStarted(why) from error
+
+
+def _start(
+    command: str, folder: str, env: Mapping[str, str], drop: Collection[str], output: Path
+) -> proc.Child:
+    """Start the command with `env` added to this process's environment and the names in `drop`,
+    the stored secrets that were not given, taken out of it. Any failure raises _NotStarted,
+    worded from what failed and the error's class: an error's own text could hold a secret, and
+    only proc.CannotStart's is built to be safe."""
+    environment = stored_secrets.environment(os.environ, env, drop)
+    try:
+        return proc.Child.start(command, cwd=folder, env=environment, output=output)
     except proc.CannotStart as error:
         raise _NotStarted(str(error)) from error
     except Exception as error:

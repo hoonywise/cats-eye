@@ -11,7 +11,7 @@ from cats_eye import db, paths
 def test_creates_the_tables_once(home):
     a = db.connect(home)
     b = db.connect(home)
-    assert a.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert a.execute("PRAGMA user_version").fetchone()[0] == 4
     assert a.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert b.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     tables = {r[0] for r in a.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -25,6 +25,8 @@ def test_creates_the_tables_once(home):
         "heartbeats",
         "alerts",
         "settings",
+        "stored_secrets",
+        "secret_uses",
     }
 
 
@@ -159,6 +161,10 @@ def _columns(conn: sqlite3.Connection, table: str) -> list[str]:
     return [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
 
 
+def _tables(conn: sqlite3.Connection) -> set[str]:
+    return {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+
 def _part_1_database(home: Path) -> None:
     """A database as part 1 left it: version 1 (its runs table without `holds`), one run."""
     conn = sqlite3.connect(paths.db_file(home))
@@ -184,16 +190,17 @@ def test_version_1_is_the_schema_part_1_shipped():
 
 def test_a_new_database_is_at_the_latest_version_with_every_column(home):
     conn = db.connect(home)
-    assert db.SCHEMA_VERSION == 3
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert db.SCHEMA_VERSION == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
     assert _columns(conn, "runs")[-1] == "holds"
     assert _columns(conn, "jobs")[-1] == "changed_on_page"
+    assert _columns(conn, "stored_secrets") == ["name", "keep", "file", "file_key"]
 
 
 def test_a_version_1_database_is_brought_up_to_date_and_keeps_its_runs(home):
     _part_1_database(home)
     conn = db.connect(home)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
     rows = conn.execute("SELECT job_key, state, tries_used, holds FROM runs").fetchall()
     assert [tuple(row) for row in rows] == [("j", "succeeded", 1, "[]")]
 
@@ -202,7 +209,8 @@ def test_an_upgraded_database_matches_a_new_one(home, tmp_path):
     _part_1_database(home)
     upgraded = db.connect(home)
     new = db.connect(tmp_path / "new")
-    for table in ("jobs", "shared", "runs", "tries", "changes", "requests", "heartbeats"):
+    tables = ("jobs", "shared", "runs", "tries", "changes", "requests", "heartbeats")
+    for table in (*tables, "stored_secrets", "secret_uses"):
         assert _columns(upgraded, table) == _columns(new, table), table
 
 
@@ -210,7 +218,7 @@ def test_connecting_again_changes_nothing(home):
     _part_1_database(home)
     db.connect(home).close()
     conn = db.connect(home)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
     assert _columns(conn, "runs").count("holds") == 1
     assert _columns(conn, "jobs").count("changed_on_page") == 1
     assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
@@ -219,19 +227,20 @@ def test_connecting_again_changes_nothing(home):
 def test_a_step_that_fails_leaves_the_database_at_its_old_version(home, monkeypatch):
     _part_1_database(home)
     monkeypatch.setattr(db, "_STEPS", (*db._STEPS, "ALTER TABLE nowhere ADD COLUMN x TEXT"))
-    monkeypatch.setattr(db, "SCHEMA_VERSION", 4)
+    monkeypatch.setattr(db, "SCHEMA_VERSION", 5)
     with pytest.raises(sqlite3.OperationalError):
         db.connect(home)
     conn = sqlite3.connect(paths.db_file(home))
-    # The steps to 2 and 3 were taken and kept; the failed step to 4 left nothing behind.
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    # The steps to 2, 3 and 4 were taken and kept; the failed step to 5 left nothing behind.
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
     assert "holds" in _columns(conn, "runs")
     assert "changed_on_page" in _columns(conn, "jobs")
+    assert _columns(conn, "stored_secrets")
 
 
-def test_a_version_4_database_is_refused(home):
-    db.connect(home).execute("PRAGMA user_version = 4")
-    with pytest.raises(db.NewerDatabase, match="version 4"):
+def test_a_version_5_database_is_refused(home):
+    db.connect(home).execute("PRAGMA user_version = 5")
+    with pytest.raises(db.NewerDatabase, match="version 5"):
         db.connect(home)
 
 
@@ -250,6 +259,37 @@ def test_a_version_2_database_gains_the_column(home):
     conn.commit()
     conn.close()
     upgraded = db.connect(home)
-    assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 4
     rows = upgraded.execute("SELECT key, name, changed_on_page FROM jobs").fetchall()
     assert [tuple(row) for row in rows] == [("build", "Build", 0)]
+
+
+def test_a_version_3_database_gains_the_secrets_tables(home):
+    """A database as the second stage left it: version 3, one job. Opening it adds the two
+    tables, empty, and the job is kept."""
+    conn = sqlite3.connect(paths.db_file(home))
+    for step in db._STEPS[:3]:
+        conn.executescript(step)
+    assert "stored_secrets" not in _tables(conn)
+    conn.execute(
+        "INSERT INTO jobs (key, name, enabled, on_since, spec, changed_on_page)"
+        " VALUES ('build', 'Build', 1, 't', '{}', 1)"
+    )
+    conn.execute("PRAGMA user_version = 3")
+    conn.commit()
+    conn.close()
+    upgraded = db.connect(home)
+    assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert _columns(upgraded, "stored_secrets") == ["name", "keep", "file", "file_key"]
+    assert _columns(upgraded, "secret_uses") == [
+        "job_key",
+        "env_name",
+        "secret",
+        "source",
+        "reason",
+        "at",
+        "run_id",
+    ]
+    assert upgraded.execute("SELECT count(*) FROM stored_secrets").fetchone()[0] == 0
+    rows = upgraded.execute("SELECT key, name, changed_on_page FROM jobs").fetchall()
+    assert [tuple(row) for row in rows] == [("build", "Build", 1)]

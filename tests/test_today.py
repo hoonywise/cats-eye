@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from cats_eye import alerts, db, forecast, store, today
+from cats_eye import alerts, db, forecast, store, stored_secrets, today
 from cats_eye.clock import FakeClock, to_text
 from cats_eye.model import Check, Run, RunState, State, Try
 from tests.builders import LA, TUE, WED, World, at, job, local
@@ -314,3 +314,56 @@ def test_the_last_run_is_the_one_that_ended_last_not_the_one_due_last(home):
                 (to_text(due), state, to_text(local(7)), to_text(ended)),
             )
     assert today.last_words(conn, "build", LA) == "succeeded Tue Dec 8, 9:30 AM"
+
+
+def refresh_with_a_secret(home):
+    """Report refresh names report-token as REPORT_TOKEN; the secret keeps a copy, and a file."""
+    w = World(
+        job("report", name="Report refresh", secrets={"REPORT_TOKEN": "report-token"}),
+        start=local(7),
+    )
+    conn = saved(home, w)
+    store.put_stored_secret(
+        conn,
+        stored_secrets.Secret("report-token", True, r"C:\work\reports\.env", "REPORT_TOKEN"),
+    )
+    return conn
+
+
+def record(conn, source, reason, when):
+    one = stored_secrets.Given("REPORT_TOKEN", "report-token", source, reason, "line")
+    store.record_secret_uses(conn, "report", [one], when, None)
+
+
+def test_a_secret_that_fell_back_is_a_notice(home):
+    conn = refresh_with_a_secret(home)
+    record(conn, stored_secrets.FILE, "it has no kept copy here", local(8, 45))
+    assert today.header(conn, local(9), LA)[-1] == (
+        "Report refresh did not get the kept copy of report-token when it last started "
+        "(Tue Dec 8, 8:45 AM); it used the file."
+    )
+    assert today.secret_notices(conn, LA)[0][0] == "report"
+
+
+def test_a_secret_given_no_value_is_a_notice_with_its_reason(home):
+    conn = refresh_with_a_secret(home)
+    record(conn, stored_secrets.NONE, "the file is missing", local(8, 45))
+    assert today.header(conn, local(9), LA)[-1] == (
+        "Report refresh was not given REPORT_TOKEN when it last started "
+        "(Tue Dec 8, 8:45 AM): the file is missing."
+    )
+
+
+def test_a_secret_from_its_usual_source_is_no_notice(home):
+    conn = refresh_with_a_secret(home)
+    record(conn, stored_secrets.KEPT, None, local(8, 45))
+    assert today.secret_notices(conn, LA) == []
+    assert today.header(conn, local(9), LA)[1:] == ["The scheduler is not running."]
+
+
+def test_the_notice_goes_at_the_next_start_from_the_usual_source(home):
+    conn = refresh_with_a_secret(home)
+    record(conn, stored_secrets.FILE, "it has no kept copy here", local(8, 45))
+    assert today.secret_notices(conn, LA)
+    record(conn, stored_secrets.KEPT, None, local(8, 50))
+    assert today.secret_notices(conn, LA) == []

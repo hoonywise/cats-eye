@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from cats_eye import ask, db, jobsfile, paths, proc, store
+from cats_eye import ask, cli, db, jobsfile, paths, proc, store
 from cats_eye.clock import FakeClock
 from cats_eye.model import Request, Run, RunState
 from tests.builders import LA, World, at, job, local
@@ -87,6 +87,36 @@ def test_a_missing_folder_is_a_warning_when_loading(home: Path, tmp_path: Path):
     assert code == 0
     assert "Warning: the folder of Warehouse build does not exist: /nowhere/at/all" in out
     assert out.count("Warning:") == 4 and out.endswith("4 jobs loaded.\n")
+
+
+def test_loading_a_job_whose_secret_is_not_set_up_warns_and_loads(home: Path, tmp_path: Path):
+    file = tmp_path / "jobs.toml"
+    file.write_text(
+        "[jobs.report-refresh]\n"
+        'name = "Report refresh"\n'
+        'command = "python -m refresh"\n'
+        f"folder = '{tmp_path}'\n"
+        'secrets = { REPORT_TOKEN = "report-token" }\n'
+    )
+    code, out = run_cli(home, "jobs", "load", str(file))
+    assert (code, out) == (
+        0,
+        'Warning: Report refresh refers to the stored secret "report-token", '
+        "which is not set up here.\n1 job loaded.\n",
+    )
+
+
+def test_loading_opens_the_database_once(home: Path, tmp_path: Path, monkeypatch):
+    real = cli._database
+    opened: list[bool] = []
+
+    def counted(args):
+        opened.append(True)
+        return real(args)
+
+    monkeypatch.setattr(cli, "_database", counted)
+    loaded(home, tmp_path)
+    assert len(opened) == 1
 
 
 def test_with_no_scheduler_running_changes_still_take_effect(home: Path, tmp_path: Path):

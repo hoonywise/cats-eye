@@ -5,14 +5,15 @@ it raises, so one run of a command shows them all. The dict shape is the one `to
 the file (same keys, durations as text, times as "HH:MM", days as names), so it survives JSON.
 """
 
+import os
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import time
 from typing import Any
 
 from cats_eye import durations
-from cats_eye.model import ALL_DAYS, EVENTS, After, At, Check, Every, Job, JobsFile
+from cats_eye.model import ALL_DAYS, EVENTS, SECRET_NAME, After, At, Check, Every, Job, JobsFile
 
 DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 EVENT_NAMES = ("failed", "interrupted", "late", "check")
@@ -25,6 +26,7 @@ _JOB_SETTINGS = (
     "folder",
     "on",
     "env",
+    "secrets",
     "start",
     "shares",
     "waits_for",
@@ -136,6 +138,31 @@ def _read_shared(raw: Any, problems: list[str]) -> dict[str, str | None]:
     return shared
 
 
+def in_env_and_secrets(
+    env: Iterable[str], secrets: Iterable[str], *, any_case: bool = os.name == "nt"
+) -> list[str]:
+    """The names in `env` that `secrets` names too, in order of name. With `any_case`, as on
+    Windows, a name is the same whatever its case."""
+    if any_case:
+        given = {name.upper() for name in secrets}
+        return sorted(name for name in env if name.upper() in given)
+    return sorted(set(env) & set(secrets))
+
+
+def case_twins(names: Iterable[str], *, any_case: bool = os.name == "nt") -> list[tuple[str, str]]:
+    """With `any_case`, as on Windows, each name met that differs only in case from one met
+    before it, paired with that one, in order: there they are one variable. Else none."""
+    if not any_case:
+        return []
+    first: dict[str, str] = {}
+    twins: list[tuple[str, str]] = []
+    for name in names:
+        met = first.setdefault(name.upper(), name)
+        if met != name:
+            twins.append((met, name))
+    return twins
+
+
 def _read_job(key: str, data: Any, problems: list[str]) -> Job:
     if not isinstance(data, Mapping):
         problems.append(f"{key}: a job is a table, like [jobs.{key}]")
@@ -162,13 +189,20 @@ class _Reader:
                 self.bad(f'"{setting}" is not a setting')
         d = _DEFAULTS
         tries, retry_wait_s = self.if_fails(data["if_fails"]) if "if_fails" in data else (0, 0)
+        env = self.env(data["env"]) if "env" in data else {}
+        secrets = self.secrets(data["secrets"]) if "secrets" in data else {}
+        for name in in_env_and_secrets(env, secrets):
+            self.bad(f'"{name}" is both in env and in secrets')
+        for met, name in [*case_twins(env), *case_twins(secrets)]:
+            self.bad(f'"{met}" and "{name}" differ only in case')
         return Job(
             key=self.key,
             name=self.required_text(data, "name"),
             command=self.required_text(data, "command"),
             folder=self.required_text(data, "folder"),
             on=self.boolean(data["on"]) if "on" in data else d.on,
-            env=self.env(data["env"]) if "env" in data else {},
+            env=env,
+            secrets=secrets,
             start=self.start(data["start"]) if "start" in data else None,
             shares=self.shares(data["shares"]) if "shares" in data else (),
             waits_for=self.waits_for(data["waits_for"]) if "waits_for" in data else None,
@@ -247,6 +281,20 @@ class _Reader:
             else:
                 env[name] = text
         return env
+
+    def secrets(self, value: Any) -> dict[str, str]:
+        if not isinstance(value, Mapping):
+            self.bad('secrets must be a table like { NAME = "report-token" }')
+            return {}
+        secrets: dict[str, str] = {}
+        for name, secret in value.items():
+            if not name or "=" in name:
+                self.bad(f'secrets name "{name}" cannot be empty or contain =')
+            elif not isinstance(secret, str) or not SECRET_NAME.fullmatch(secret):
+                self.bad(f'secrets "{name}" must name a stored secret, like report-token')
+            else:
+                secrets[name] = secret
+        return secrets
 
     def shares(self, value: Any) -> tuple[str, ...]:
         return tuple(self.text_list("shares", value))
@@ -457,6 +505,8 @@ def job_to_dict(job: Job) -> dict[str, Any]:
         out["on"] = job.on
     if job.env:
         out["env"] = dict(job.env)
+    if job.secrets:
+        out["secrets"] = dict(job.secrets)
     if job.start is not None:
         out["start"] = _start_to_dict(job.start)
     if job.shares:
@@ -529,7 +579,7 @@ def dump(file: JobsFile) -> str:
     return "\n".join(blocks)
 
 
-_INLINE = ("env", "start", "waits_for", "if_fails")
+_INLINE = ("env", "secrets", "start", "waits_for", "if_fails")
 
 
 def _table(header: str, body: Mapping[str, Any]) -> str:

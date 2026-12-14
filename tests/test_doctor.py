@@ -8,9 +8,22 @@ from zoneinfo import ZoneInfo
 import keyring
 import pytest
 
-from cats_eye import alerts, cli, dashboard, db, doctor, keeper, mail, scheduler, secrets, store
+from cats_eye import (
+    alerts,
+    cli,
+    dashboard,
+    db,
+    doctor,
+    keeper,
+    mail,
+    scheduler,
+    secrets,
+    store,
+    stored_secrets,
+)
 from cats_eye.clock import FakeClock, utc
-from tests.builders import after, job, local
+from tests.builders import World, after, job, local
+from tests.cli_helpers import saved
 from tests.conftest import FakeKeyring, RaisingKeyring
 from tests.helpers import FakeSMTP
 from tests.test_mail import GMAIL
@@ -605,3 +618,64 @@ def test_an_unreadable_password_store_is_said_in_plain_words_for_mail(
     results = doctor.checks(home, FakeClock(NOW), smtp=FakeSMTP().factory)
     (only,) = [r for r in results if r.text.startswith("Mail:")]
     assert only.level == "fail" and "password store cannot be read" in only.text
+
+
+def secret_lines(home: Path) -> list[doctor.Result]:
+    results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
+    return [r for r in results if r.text.startswith("Stored secret ")]
+
+
+def test_each_stored_secret_a_job_uses_has_a_line(
+    home: Path, fake_keyring: FakeKeyring, tmp_path: Path
+) -> None:
+    env = tmp_path / ".env"
+    env.write_text("REPORT_TOKEN=abc-not-shown\n")
+    named = {"A": "kept-one", "B": "fell-back", "C": "empty", "D": "ghost", "E": "from-file"}
+    w = World(
+        job("report", name="Report refresh", secrets=named),
+        job("load", name="Load data", secrets={"D": "ghost"}),
+        start=local(7),
+    )
+    conn = saved(home, w)
+    for secret in (
+        stored_secrets.Secret("kept-one", True),
+        stored_secrets.Secret("fell-back", True, str(env), "REPORT_TOKEN"),
+        stored_secrets.Secret("empty", True),
+        stored_secrets.Secret("from-file", False, str(env), "REPORT_TOKEN"),
+    ):
+        store.put_stored_secret(conn, secret)
+    fake_keyring.stored[("cats-eye", "secret:kept-one")] = "kept-not-shown"
+    lines = secret_lines(home)
+    no_copy = 'the stored secret "{}" has no kept copy here'
+    assert lines == [
+        doctor.Result(
+            "warn", f"Stored secret empty: nothing gives a value ({no_copy.format('empty')})"
+        ),
+        doctor.Result(
+            "warn",
+            f"Stored secret fell-back: jobs get it from its file ({no_copy.format('fell-back')})",
+        ),
+        doctor.Result("ok", "Stored secret from-file: its file gives the value"),
+        doctor.Result(
+            "warn",
+            "Stored secret ghost: Load data, Report refresh refer to it, but it is not set up here",
+        ),
+        doctor.Result("ok", "Stored secret kept-one: the kept copy can be read"),
+    ]
+    assert not any("not-shown" in r.text for r in lines)
+
+
+def test_a_secret_one_job_names_that_is_not_set_up_reads_right(
+    home: Path, fake_keyring: FakeKeyring
+) -> None:
+    w = World(job("report", name="Report refresh", secrets={"D": "ghost"}), start=local(7))
+    saved(home, w).close()
+    assert secret_lines(home) == [
+        doctor.Result(
+            "warn", "Stored secret ghost: Report refresh refers to it, but it is not set up here"
+        )
+    ]
+
+
+def test_no_secret_line_when_no_job_names_one(home: Path, fake_keyring: FakeKeyring) -> None:
+    assert secret_lines(home) == []

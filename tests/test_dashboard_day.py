@@ -6,7 +6,7 @@ from datetime import date, datetime, tzinfo
 
 import pytest
 
-from cats_eye import db, forecast, rules, store, today
+from cats_eye import db, forecast, rules, store, stored_secrets, today
 from cats_eye.clock import to_text
 from cats_eye.dashboard import day
 from cats_eye.model import Check, Request, Run, RunState, State
@@ -945,3 +945,20 @@ def test_a_time_that_passed_with_no_scheduler_ticking_cannot_be_moved(home):
         None,
         "Its time has passed, so it cannot be moved.",
     )
+
+
+def test_the_secret_notice_is_on_the_home_page(home):
+    w = World(
+        job("report", name="Report refresh", secrets={"REPORT_TOKEN": "report-token"}),
+        start=local(7),
+    )
+    conn = saved(home, w)
+    secret = stored_secrets.Secret("report-token", True, r"C:\work\.env", "REPORT_TOKEN")
+    store.put_stored_secret(conn, secret)
+    one = stored_secrets.Given("REPORT_TOKEN", "report-token", stored_secrets.FILE, "no copy", "x")
+    store.record_secret_uses(conn, "report", [one], local(8, 45), None)
+    doc = day.document(conn, local(9), LA, boot="test")
+    assert (
+        "Report refresh did not get the kept copy of report-token when it last started "
+        "(Tue Dec 8, 8:45 AM); it used the file."
+    ) in doc["notices"]

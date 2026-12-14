@@ -174,6 +174,29 @@ def test_defaults_are_not_written():
             "vendor-load: it cannot start after itself",
         ),
         (('too_long = "2h"', 'too_long = "soon"'), None),
+        (
+            ('too_long = "2h"', 'secrets = "report-token"'),
+            'warehouse-build: secrets must be a table like { NAME = "report-token" }',
+        ),
+        (
+            ('too_long = "2h"', 'secrets = { "A=B" = "report-token" }'),
+            'warehouse-build: secrets name "A=B" cannot be empty or contain =',
+        ),
+        (
+            ('too_long = "2h"', "secrets = { REPORT_TOKEN = 5 }"),
+            'warehouse-build: secrets "REPORT_TOKEN" must name a stored secret, like report-token',
+        ),
+        (
+            ('too_long = "2h"', 'secrets = { REPORT_TOKEN = "Report Token" }'),
+            'warehouse-build: secrets "REPORT_TOKEN" must name a stored secret, like report-token',
+        ),
+        (
+            (
+                'too_long = "2h"',
+                'env = { REPORT_TOKEN = "x" }\nsecrets = { REPORT_TOKEN = "report-token" }',
+            ),
+            'warehouse-build: "REPORT_TOKEN" is both in env and in secrets',
+        ),
     ],
 )
 def test_a_mistake_is_named(change, problem):
@@ -185,6 +208,47 @@ def test_a_mistake_is_named(change, problem):
         )
     else:
         assert problem in found.value.problems
+
+
+def test_a_name_in_env_and_in_secrets_is_the_same_in_any_case_on_windows():
+    env = {"REPORT_TOKEN": "x", "MODE": "full", "Region": "west"}
+    secrets = {"report_token": "report-token", "REGION": "region-key", "OTHER": "other-key"}
+    assert jobsfile.in_env_and_secrets(env, secrets, any_case=True) == ["REPORT_TOKEN", "Region"]
+    assert jobsfile.in_env_and_secrets(env, secrets, any_case=False) == []
+    assert jobsfile.in_env_and_secrets({"B": "1", "A": "2"}, {"A": "a", "B": "b"}) == ["A", "B"]
+
+
+def test_names_of_one_table_that_differ_only_in_case_are_twins_on_windows():
+    names = ["Token", "OTHER", "TOKEN", "token"]
+    assert jobsfile.case_twins(names, any_case=True) == [("Token", "TOKEN"), ("Token", "token")]
+    assert jobsfile.case_twins(names, any_case=False) == []
+
+
+def test_a_job_whose_names_differ_only_in_case_is_refused_on_windows(monkeypatch):
+    """Windows has one variable for both spellings, so a job could not be given both."""
+    real = jobsfile.case_twins
+    monkeypatch.setattr(jobsfile, "case_twins", lambda names: real(names, any_case=True))
+    tables = (
+        'env = { Region = "w", REGION = "e" }\nsecrets = { Token = "a-token", TOKEN = "b-token" }'
+    )
+    with pytest.raises(jobsfile.Problems) as found:
+        jobsfile.parse(EXAMPLE.replace('too_long = "2h"', f'too_long = "2h"\n{tables}'))
+    assert 'warehouse-build: "Region" and "REGION" differ only in case' in found.value.problems
+    assert 'warehouse-build: "Token" and "TOKEN" differ only in case' in found.value.problems
+
+
+def test_a_jobs_secrets_are_read_and_written_inline():
+    text = EXAMPLE.replace(
+        'too_long = "2h"',
+        'too_long = "2h"\nenv = { REGION = "west" }\nsecrets = { REPORT_TOKEN = "report-token" }',
+    )
+    parsed = jobsfile.parse(text)
+    assert parsed.jobs["warehouse-build"].secrets == {"REPORT_TOKEN": "report-token"}
+    assert (
+        "env = { REGION = 'west' }\nsecrets = { REPORT_TOKEN = 'report-token' }\n"
+        in jobsfile.dump(parsed)
+    )
+    assert jobsfile.parse(jobsfile.dump(parsed)) == parsed
 
 
 def test_every_problem_is_reported_at_once():
