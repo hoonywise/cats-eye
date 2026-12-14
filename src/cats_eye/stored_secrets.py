@@ -17,7 +17,9 @@ from dataclasses import dataclass, replace
 from cats_eye import db, secrets, store
 
 NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")  # used with fullmatch
-MAX_BYTES = 2560  # the most a value may hold, in UTF-8 bytes
+# The most a value may hold, in bytes as Windows Credential Manager keeps it: UTF-16, two bytes a
+# letter (four beyond U+FFFF), so 1,280 plain letters.
+MAX_BYTES = 2560
 
 _KINDS = ("set", "forget", "unfile", "remove")
 _BAD_NAME = (
@@ -25,7 +27,7 @@ _BAD_NAME = (
 )
 _NO_SOURCE = "give a value to keep, or a file and the key to read in it"
 _NO_VALUE = "no value was given"
-_TOO_LONG = "the value is longer than the password store can keep (2,560 bytes)"
+_TOO_LONG = f"the value is longer than the password store can keep ({MAX_BYTES:,} bytes)"
 _NO_KEY = "a file needs the key to read in it"
 _NOT_FULL = "the file must be given as a full path"
 _NOTHING_LEFT = "it would have nothing left to give; remove it instead"
@@ -206,7 +208,7 @@ def _value(typed: str) -> str:
     value = typed.strip(" \t\r\n")
     if not value:
         raise Refused(_NO_VALUE)
-    if len(value.encode("utf-8", "surrogatepass")) > MAX_BYTES:
+    if len(value.encode("utf-16-le", "surrogatepass")) > MAX_BYTES:
         raise Refused(_TOO_LONG)
     return value
 

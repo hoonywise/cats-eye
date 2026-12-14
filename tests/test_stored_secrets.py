@@ -8,7 +8,7 @@ import pytest
 from cats_eye import db, store
 from cats_eye.clock import utc
 from cats_eye.model import Job, State
-from cats_eye.stored_secrets import MAX_BYTES, Act, Refused, Secret, change, item, preview
+from cats_eye.stored_secrets import Act, Refused, Secret, change, item, preview
 from tests.builders import job
 from tests.conftest import FakeKeyring, RaisingKeyring
 
@@ -267,17 +267,19 @@ _REFUSALS = [
     pytest.param(
         _nothing, Act("set", "report-token", value="   "), "no value was given", id="empty value"
     ),
+    # Credential Manager keeps 2,560 bytes of UTF-16: two bytes a letter, four for one beyond
+    # U+FFFF.
     pytest.param(
         _nothing,
-        Act("set", "report-token", value="x" * (MAX_BYTES + 1)),
+        Act("set", "report-token", value="x" * 1281),
         "the value is longer than the password store can keep (2,560 bytes)",
         id="too long",
     ),
     pytest.param(
         _nothing,
-        Act("set", "report-token", value="é" * (MAX_BYTES // 2 + 1)),
+        Act("set", "report-token", value="\U0001d431" * 641),
         "the value is longer than the password store can keep (2,560 bytes)",
-        id="too long in bytes, not letters",
+        id="too long in UTF-16 bytes, not letters",
     ),
     pytest.param(
         _nothing,
@@ -375,10 +377,11 @@ def test_each_refusal_is_said_and_changes_nothing(
     assert (store.stored_secrets(conn), fake_keyring.stored) == before
 
 
-def test_a_value_of_the_most_bytes_is_kept(home: Path, fake_keyring: FakeKeyring):
+@pytest.mark.parametrize("value", ["x" * 1280, "é" * 1280, "\U0001d431" * 640])
+def test_a_value_of_the_most_bytes_is_kept(home: Path, fake_keyring: FakeKeyring, value: str):
     conn = conn_for(home)
-    change(conn, Act("set", "report-token", value="é" * (MAX_BYTES // 2)))
-    assert fake_keyring.stored[ITEM] == "é" * (MAX_BYTES // 2)
+    change(conn, Act("set", "report-token", value=value))
+    assert fake_keyring.stored[ITEM] == value
 
 
 def test_an_act_of_no_known_kind_is_a_mistake(home: Path, fake_keyring: FakeKeyring):
