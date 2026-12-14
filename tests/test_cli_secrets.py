@@ -50,6 +50,22 @@ def test_keep_asks_twice_and_keeps_the_value(
     assert VALUE not in out
 
 
+def test_keep_refuses_a_bad_name_before_asking_for_the_value(
+    home: Path,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    prompts = _asks(monkeypatch)
+    code, out = run_cli(home, "secrets", "keep", "Report Token")
+    assert (code, out, prompts) == (1, "", [])
+    assert capsys.readouterr().err == (
+        "Not done: a stored secret's name uses lowercase letters, digits and single hyphens, "
+        "like report-token.\n"
+    )
+    assert fake_keyring.stored == {}
+
+
 def test_keep_refuses_two_values_that_differ(
     home: Path,
     fake_keyring: FakeKeyring,

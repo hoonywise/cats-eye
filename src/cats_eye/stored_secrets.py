@@ -39,6 +39,12 @@ def item(name: str) -> str:
     return f"secret:{name}"
 
 
+def check_name(name: str) -> None:
+    """`Refused` when `name` cannot be a stored secret's name."""
+    if not NAME.fullmatch(name):
+        raise Refused(_BAD_NAME)
+
+
 @dataclass(frozen=True)
 class Secret:
     """A stored secret: whether it keeps a copy, and the file and the key to read in it."""
@@ -112,8 +118,7 @@ def _plan(conn: sqlite3.Connection, act: Act) -> _Plan:
     if act.kind not in _KINDS:
         raise ValueError(f"no such act on a stored secret: {act.kind!r}")
     name = act.name
-    if not NAME.fullmatch(name):
-        raise Refused(_BAD_NAME)
+    check_name(name)
     before = store.stored_secrets(conn).get(name)
     if act.kind == "set":
         return _set(act, before)

@@ -162,6 +162,11 @@ def _secrets_do(args: argparse.Namespace, act: stored_secrets.Act) -> int:
 
 
 def _secrets_keep(args: argparse.Namespace) -> int:
+    try:
+        stored_secrets.check_name(args.name)  # before the value is asked for
+    except stored_secrets.Refused as refused:
+        print(f"Not done: {refused}.", file=sys.stderr)
+        return 1
     if args.stdin:
         value = sys.stdin.readline().rstrip("\r\n")
     else:
