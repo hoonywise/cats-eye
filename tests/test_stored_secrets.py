@@ -516,6 +516,116 @@ def test_removing_a_secret_with_no_copy_does_not_need_the_store(
     assert store.stored_secrets(conn) == {}
 
 
+# ---------------------------------------------------------------- a password store that waits
+
+_STORE_ACTS = [
+    pytest.param(_nothing, Act("set", "report-token", value="tok-123"), id="add with a copy"),
+    pytest.param(_kept, Act("set", "report-token", value="tok-456"), id="replace the copy"),
+    pytest.param(_both, Act("forget", "report-token"), id="forget"),
+    pytest.param(_kept, Act("remove", "report-token"), id="remove with a copy"),
+]
+
+
+@pytest.mark.parametrize(("setup", "act"), _STORE_ACTS)
+def test_the_password_store_is_used_with_no_transaction_open(
+    home: Path,
+    fake_keyring: FakeKeyring,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setup: Setup,
+    act: Act,
+):
+    """A password store can wait on the person, as a Keychain dialog does: meanwhile the
+    scheduler and the runners must still be able to write."""
+    conn = conn_for(home)
+    setup(conn, str(_env_file(tmp_path)))
+    other = conn_for(home)
+    other.execute("PRAGMA busy_timeout = 0")
+    seen: list[tuple[bool, bool]] = []  # (a transaction open on conn, another may write)
+
+    def look() -> None:
+        try:
+            other.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError:
+            free = False
+        else:
+            other.execute("ROLLBACK")
+            free = True
+        seen.append((conn.in_transaction, free))
+
+    real_set, real_delete = fake_keyring.set_password, fake_keyring.delete_password
+
+    def set_password(service: str, username: str, password: str) -> None:
+        look()
+        real_set(service, username, password)
+
+    def delete_password(service: str, username: str) -> None:
+        look()
+        real_delete(service, username)
+
+    monkeypatch.setattr(fake_keyring, "set_password", set_password)
+    monkeypatch.setattr(fake_keyring, "delete_password", delete_password)
+    change(conn, act)
+    assert seen == [(False, True)]
+    other.close()
+
+
+@pytest.mark.parametrize(
+    ("setup", "left"),
+    [
+        pytest.param(_nothing, {}, id="a new secret"),
+        pytest.param(_filed, {}, id="one read from a file only"),
+        pytest.param(_kept, {ITEM: "tok-456"}, id="one whose kept copy it replaced"),
+    ],
+)
+def test_a_value_whose_row_cannot_be_written_is_forgotten_again_where_no_copy_was_kept(
+    home: Path,
+    fake_keyring: FakeKeyring,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setup: Setup,
+    left: dict[tuple[str, str], str],
+):
+    """The value is put before the row is written. When the row then cannot be written, a copy
+    the row does not say is kept is forgotten again; one it does say is kept is left, as the row
+    still needs one."""
+    conn = conn_for(home)
+    setup(conn, str(_env_file(tmp_path)))
+    before = store.stored_secrets(conn)
+
+    def busy(*args: object) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "put_stored_secret", busy)
+    with pytest.raises(sqlite3.OperationalError):
+        change(conn, Act("set", "report-token", value="tok-456"))
+    assert fake_keyring.stored == left
+    assert store.stored_secrets(conn) == before
+
+
+def test_a_change_made_while_the_store_was_used_is_seen_before_the_row_is_written(
+    home: Path, fake_keyring: FakeKeyring, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The secret was removed elsewhere while its kept copy was being forgotten: the act is
+    planned again before its row is written, and that plan's refusal is said."""
+    conn = conn_for(home)
+    _both(conn, str(_env_file(tmp_path)))
+    other = conn_for(home)
+    other.execute("PRAGMA busy_timeout = 0")
+    real_delete = fake_keyring.delete_password
+
+    def delete_password(service: str, username: str) -> None:
+        real_delete(service, username)
+        store.delete_stored_secret(other, "report-token")
+
+    monkeypatch.setattr(fake_keyring, "delete_password", delete_password)
+    with pytest.raises(Refused) as caught:
+        change(conn, Act("forget", "report-token"))
+    assert _reason(caught) == 'there is no stored secret "report-token"'
+    assert (store.stored_secrets(conn), fake_keyring.stored) == ({}, {})
+    other.close()
+
+
 # ---------------------------------------------------------------- giving the values at start
 
 WANTED = {"REPORT_TOKEN": "report-token"}

@@ -9,6 +9,7 @@ nor into a refusal: a password store that fails is named by its kind only, in th
 The command line and the page change them only through `change`, and say first what it will do
 with `preview`. When a job or its check starts, `give` resolves the values it is given."""
 
+import contextlib
 import os
 import sqlite3
 from collections.abc import Callable, Collection, Mapping
@@ -74,13 +75,15 @@ class Refused(Exception):
 @dataclass(frozen=True)
 class _Plan:
     """What an act will do: the row afterwards (None: deleted), the value to keep, whether to
-    forget the kept copy, and the lines that say it before and after."""
+    forget the kept copy, the lines that say it before and after, and whether the row kept no
+    copy before, so a value put for it is the only copy there is."""
 
     after: Secret | None
     value: str | None = field(repr=False)
     forget: bool
     will: tuple[str, ...]
     done: tuple[str, ...]
+    first_copy: bool = False
 
 
 def preview(conn: sqlite3.Connection, act: Act) -> list[str]:
@@ -90,28 +93,45 @@ def preview(conn: sqlite3.Connection, act: Act) -> list[str]:
 
 
 def change(conn: sqlite3.Connection, act: Act) -> list[str]:
-    """Do the act and give the lines saying what was done, or raise `Refused` with nothing changed.
+    """Do the act and give the lines saying what was done, or raise `Refused`.
 
-    It is one transaction. A value is put in the password store before the row is written, so a
-    store that fails leaves no row. A kept copy is forgotten after the row is written, so a store
-    that fails takes the row back."""
-    with db.transaction(conn):
+    The password store is used with no transaction open: it can wait on the person, as a
+    Keychain dialog does, and meanwhile the scheduler and the runners must still be able to
+    write. So the act is planned, the store is used, and then the row is written in a short
+    transaction that plans the act again from the row as it is by then. A value is put before
+    the row is written, so a store that fails leaves no row; a kept copy is forgotten before the
+    row is written, so a store that fails leaves the row as it was. A refusal of the first plan
+    changes nothing.
+
+    When the second plan refuses (the secret was changed meanwhile), that refusal is raised. When
+    it refuses or the row cannot be written, a value just put for a row that kept no copy is
+    forgotten again, if the store lets it; a kept copy already forgotten stays forgotten."""
+    with store.one_reading(conn):
         plan = _plan(conn, act)
-        if plan.value is not None:
-            try:
-                secrets.put(item(act.name), plan.value)
-            except secrets.Unavailable as error:
-                raise Refused(f"the value was not kept: {error}") from None
-        if plan.after is None:
-            store.delete_stored_secret(conn, act.name)
-        else:
-            store.put_stored_secret(conn, plan.after)
-        if plan.forget:
-            try:
+    if plan.value is not None:
+        try:
+            secrets.put(item(act.name), plan.value)
+        except secrets.Unavailable as error:
+            raise Refused(f"the value was not kept: {error}") from None
+    if plan.forget:
+        try:
+            secrets.forget(item(act.name))
+        except secrets.Unavailable as error:
+            raise Refused(f"the kept copy was not forgotten: {error}") from None
+    try:
+        with db.transaction(conn):
+            again = _plan(conn, act)
+            if again.after is None:
+                store.delete_stored_secret(conn, act.name)
+            else:
+                store.put_stored_secret(conn, again.after)
+    except (Refused, sqlite3.Error):
+        if plan.value is not None and plan.first_copy:
+            # A copy no row says is kept is never read, so one left behind does no harm.
+            with contextlib.suppress(secrets.Unavailable):
                 secrets.forget(item(act.name))
-            except secrets.Unavailable as error:
-                raise Refused(f"the kept copy was not forgotten: {error}") from None
-    return list(plan.done)
+        raise
+    return list(again.done)
 
 
 def _plan(conn: sqlite3.Connection, act: Act) -> _Plan:
@@ -180,7 +200,7 @@ def _set(act: Act, before: Secret | None) -> _Plan:
             will = (
                 f"{name} will be added, with a kept copy, read from {source} when that is missing."
             )
-        return _Plan(after, value, False, (will,), (f"{name} is added.",))
+        return _Plan(after, value, False, (will,), (f"{name} is added.",), first_copy=True)
 
     wills: list[str] = []
     dones: list[str] = []
@@ -191,7 +211,7 @@ def _set(act: Act, before: Secret | None) -> _Plan:
         when = " when it has no kept copy" if after.keep else ""
         wills.append(f"{name} will be read from {source}{when}.")
         dones.append(f"The file of {name} is saved.")
-    return _Plan(after, value, False, tuple(wills), tuple(dones))
+    return _Plan(after, value, False, tuple(wills), tuple(dones), first_copy=not before.keep)
 
 
 def _refuse_if_used(conn: sqlite3.Connection, name: str) -> None:
