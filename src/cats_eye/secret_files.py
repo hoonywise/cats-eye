@@ -3,6 +3,7 @@
 A problem is named by its kind only (`FileProblem.phrase`). The file's content and the error's own
 text are never copied, since either could hold a secret."""
 
+import codecs
 import json
 import re
 import tomllib
@@ -18,13 +19,22 @@ class FileProblem(Exception):
 
 
 def _text(path: str) -> str:
+    """The file's text, with every line ending made "\\n". UTF-8, with a byte-order mark allowed;
+    or UTF-16 when it starts with one, as Windows PowerShell 5.1's ">" and Notepad's "Unicode"
+    save it."""
     try:
-        with open(path, encoding="utf-8-sig", newline=None) as handle:
-            return handle.read()
+        with open(path, "rb") as handle:
+            data = handle.read()
     except FileNotFoundError:
         raise FileProblem("is not there") from None
-    except (OSError, UnicodeDecodeError):
+    except OSError:
         raise FileProblem("cannot be read") from None
+    utf16 = data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    try:
+        text = data.decode("utf-16" if utf16 else "utf-8-sig")  # each drops its byte-order mark
+    except UnicodeDecodeError:
+        raise FileProblem("cannot be read") from None
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _flatten(table: dict[str, Any], prefix: str = "") -> dict[str, str]:
@@ -44,18 +54,19 @@ _COMMENT = re.compile(r"\s#")
 
 def _env_value(typed: str) -> str:
     """A quoted value is what lies between its quotes, and the rest of the line is let go. An
-    unquoted one ends before a space (or tab) then #, as common .env readers read it."""
-    typed = typed.strip()
-    if typed[:1] in ('"', "'"):
-        end = typed.find(typed[0], 1)
+    unquoted one ends before a space (or tab) then #, as common .env readers read it: the
+    comment is cut before the spaces around the value, so `TOKEN= # set me` is empty."""
+    quoted = typed.strip()
+    if quoted[:1] in ('"', "'"):
+        end = quoted.find(quoted[0], 1)
         if end > 0:
-            return typed[1:end]
+            return quoted[1:end]
     return _COMMENT.split(typed, maxsplit=1)[0].strip()
 
 
 def _env(text: str) -> dict[str, str]:
     found: dict[str, str] = {}
-    for line in text.splitlines():
+    for line in text.split("\n"):  # not splitlines(): it also breaks at \x0b, \x85, U+2028...
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue

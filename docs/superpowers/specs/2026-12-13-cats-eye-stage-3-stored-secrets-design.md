@@ -65,9 +65,9 @@ The kind of file goes by its name (designer's call):
 |---|---|---|
 | ends in `.toml` | TOML (`tomllib`) | every text value, nested ones as a dotted path (`service.token`) |
 | ends in `.json` | JSON | the same |
-| anything else (`.env`, no ending) | `NAME=value` lines: blank lines and `#` lines skipped, an optional `export` and a space in front; a quoted value is what lies between its quotes, the rest of the line let go; an unquoted one ends before a space then `#` (a comment) | each name |
+| anything else (`.env`, no ending) | `NAME=value` lines: blank lines and `#` lines skipped, an optional `export` and a space in front; a quoted value is what lies between its quotes, the rest of the line let go; an unquoted one ends before a space then `#` (a comment), so `TOKEN= # set me` is empty; a line ends only at a line break | each name |
 
-The file is read as UTF-8, with a byte-order mark allowed. A key whose value is empty counts as missing. When the file cannot be read, is not valid for its kind, or lacks the key, the reason is named by its kind only ("the file is not there", "it is not valid TOML", "it has no key PAT"), never with the file's content.
+The file is read as UTF-8, with a byte-order mark allowed, or as UTF-16 when it starts with a UTF-16 byte-order mark, as Windows PowerShell 5.1's `>` and Notepad's "Unicode" save it. A key whose value is empty counts as missing. When the file cannot be read, is not valid for its kind, or lacks the key, the reason is named by its kind only ("the file is not there", "it is not valid TOML", "it has no key PAT"), never with the file's content.
 
 On the settings page the path is pasted, as a job's folder is: a page in a browser cannot learn a file's full path, and a window opened by cats-eye would not show, since cats-eye runs in the background (designer's call). After the path is pasted, "Read its keys" lists the keys the file has, names only, and the owner picks one. The list is made by the dashboard, which answers with names only.
 
