@@ -1,6 +1,6 @@
 # cats-eye stage 3: stored secrets
 
-Date: 2026-12-13. Status: approved 2026-12-13; part A built (PR #12).
+Date: 2026-12-13. Status: approved 2026-12-13; part A built (PR #12); part B built (branch `stage-3-page`).
 
 This note adds to the main design (`2026-12-08-cats-eye-design.md`, section 11) and to the stage 2 note (`2026-12-10-cats-eye-stage-2-dashboard-design.md`). Where they disagree, this note wins. **Owner's decision** marks what the owner chose. **Designer's call** marks what the designer chose; the owner said "go with your recommendation", and section 9 lists every call so it can be checked.
 
@@ -133,7 +133,7 @@ Stored secrets
      [Add]
 ```
 
-- Each row shows the kept copy's state (stored; missing; the password store cannot be read, with the kind of error) and the file's (found; the file is not there; it has no such key; it cannot be read), read when the page loads and again on "Run the checks".
+- Each row shows the kept copy's state (stored; missing; the password store cannot be read, with the kind of error) and the file's (found; the file is not there; it has no such key; it cannot be read), read when the page loads and again on "Run the checks". Reading them never stalls the page: a state not read within 5 seconds is shown as not answering, and a read still waiting is not started again.
 - A value is typed or pasted into a password field. It is sent once, by the dashboard straight to the password store, as the mail password is, and never through the requests table. It is never sent back to the page, not even as dots.
 - "Remove" is refused while a job names the secret, with a sentence naming the jobs; removing a secret also forgets its kept copy. Each change says what it will do before it does it, as every change on the page does, and the page changes only after the answer.
 
