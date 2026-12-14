@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from pathlib import Path
+from typing import NoReturn
 
 import keyring
 import keyring.backend
@@ -90,6 +91,52 @@ class RaisingKeyring(keyring.backend.KeyringBackend):
 
     def delete_password(self, service: str, username: str) -> None:
         raise Exception(1312, "CredDelete", self.SAID)
+
+
+class RealStoreGuard(keyring.backend.KeyringBackend):
+    """Stands in for the machine's own password store for the whole run, so no test reads or
+    writes the real Keychain or Credential Manager. A test that reaches it asked for no fake: the
+    call fails as a store that fails does, and the test fails at its end (`_no_real_store`)."""
+
+    priority = 0  # type: ignore[assignment]
+    SAID = "a test reached the real password store; ask for fake_keyring"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reached: list[str] = []
+
+    def _reach(self, what: str, username: str) -> NoReturn:
+        self.reached.append(f"{what} {username}")
+        raise keyring.errors.KeyringError(self.SAID)
+
+    def get_password(self, service: str, username: str) -> str | None:
+        self._reach("read", username)
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        self._reach("write", username)
+
+    def delete_password(self, service: str, username: str) -> None:
+        self._reach("delete", username)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _real_store_guard() -> RealStoreGuard:
+    """Installed before any test runs. The real store is never looked up (`get_keyring` would
+    set it up), and a fake asked for puts the guard back when it ends."""
+    guard = RealStoreGuard()
+    keyring.set_keyring(guard)
+    return guard
+
+
+@pytest.fixture(autouse=True)
+def _no_real_store(_real_store_guard: RealStoreGuard) -> Iterator[None]:
+    """Fails a test that reached the password store with no fake installed: code that catches the
+    store's failure would otherwise hide it."""
+    _real_store_guard.reached.clear()
+    yield
+    reached = list(_real_store_guard.reached)
+    _real_store_guard.reached.clear()
+    assert reached == [], f"{RealStoreGuard.SAID}: {reached}"
 
 
 def _installed[T: keyring.backend.KeyringBackend](fake: T) -> Iterator[T]:

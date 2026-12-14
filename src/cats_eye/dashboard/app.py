@@ -10,6 +10,7 @@ The rules hold for every answer, the files under /static/ and the errors include
 
 import hmac
 import sqlite3
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta, tzinfo
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -27,8 +28,10 @@ from cats_eye import (
     mail,
     rules,
     said,
+    secret_files,
     secrets,
     store,
+    stored_secrets,
     today,
     whatif,
 )
@@ -95,6 +98,13 @@ NOT_MAIL_SETTINGS = (
     'The mail settings must be an object with "server", "port", "user", "from", "to" and '
     '"password".'
 )
+NOT_A_SECRET_CHANGE = "That is not a stored secret change."
+NO_PATH = "The keys cannot be read: no path was given."
+# How long the settings document waits, in all, for the states of the stored secrets, and the keys
+# route for the keys of a file: a file on a share that does not answer must not hold one of the
+# dashboard's few threads for long.
+SECRET_STATES_WAIT_S = 5.0
+_SECRET_FIELDS = ("value", "file", "key")
 _MAIL_BODY = frozenset({"server", "port", "user", "from", "to", "password"})
 _EVERY_ANSWER = {
     "X-Content-Type-Options": "nosniff",
@@ -275,27 +285,78 @@ def _shared_document(things: dict[str, str | None], jobs: dict[str, Job]) -> lis
     ]
 
 
+def _secrets_document(
+    defined: dict[str, stored_secrets.Secret],
+    states: Mapping[str, tuple[str | None, str | None]],
+    jobs: dict[str, Job],
+) -> list[dict[str, Any]]:
+    """Each stored secret with the state of its kept copy and of its file (`states`, each read on
+    its own: a kept copy never hides the file's state), and the names of the jobs that use it. No
+    value."""
+    return [
+        {
+            "name": name,
+            "kept": states[name][0],
+            "file": secret.file,
+            "key": secret.file_key,
+            "found": states[name][1],
+            "used_by": [job.name for job in jobs.values() if name in job.secrets.values()],
+        }
+        for name, secret in defined.items()
+    ]
+
+
+def _secret_act(body: object, *, preview: bool) -> stored_secrets.Act | None:
+    """The act a stored secret's body asks for, or None when it is not one. A preview never
+    carries a value: it says `has_value` instead, and is read as if one were given."""
+    if not isinstance(body, dict) or not isinstance(body.get("name"), str):
+        return None
+    kind = body.get("act")
+    if kind not in ("set", "forget", "unfile", "remove"):
+        return None
+    if any(not isinstance(body.get(field), str | None) for field in _SECRET_FIELDS):
+        return None
+    has_value = body.get("has_value", False)
+    if not isinstance(has_value, bool) or (preview and "value" in body):
+        return None
+    value = "x" if preview and has_value else body.get("value")
+    return stored_secrets.Act(kind, body["name"], value, body.get("file"), body.get("key"))
+
+
 def _name(conn: sqlite3.Connection, key: str) -> str:
     job = store.get_job(conn, key)
     return key if job is None else job.name
 
 
-def _form_reads(conn: sqlite3.Connection) -> tuple[dict[str, Job], list[str]]:
-    """The jobs that are not removed, and the keys of the shared things, read at one moment."""
+def _form_reads(conn: sqlite3.Connection) -> tuple[dict[str, Job], dict[str, list[str]]]:
+    """The jobs that are not removed, and the lists the job form offers: the keys of the shared
+    things and the names of the stored secrets; all read at one moment."""
     with store.one_reading(conn):
-        return store.jobs(conn), list(store.shared(conn))
+        offered = {"shared": list(store.shared(conn)), "secrets": list(store.stored_secrets(conn))}
+        return store.jobs(conn), offered
+
+
+def _unknown_secrets(conn: sqlite3.Connection, asked: Request) -> list[str]:
+    """The mistakes of a job to save that is given a secret not stored here; none for any other
+    request. A drag's retime keeps the job's secrets as they are and is not checked."""
+    if asked.kind != "save_job":
+        return []
+    job = asked.args.get("job")
+    if not isinstance(job, Mapping):
+        return []
+    return forms.unknown_secrets(job, store.stored_secrets(conn))
 
 
 def _entry_document(conn: sqlite3.Connection, key: str) -> dict[str, Any] | None:
     """What the job form is filled from: the job's entry, the names of the other jobs (for
-    "after another job") and the keys of the shared things. None for a key that is no job, or a
-    removed one: it cannot be changed."""
-    jobs, shared = _form_reads(conn)
+    "after another job"), the keys of the shared things and the names of the stored secrets. None
+    for a key that is no job, or a removed one: it cannot be changed."""
+    jobs, offered = _form_reads(conn)
     job = jobs.get(key)
     if job is None:
         return None
     names = {other: found.name for other, found in jobs.items() if other != key}
-    return {"key": key, "entry": forms.entry_of(job), "names": names, "shared": shared}
+    return {"key": key, "entry": forms.entry_of(job), "names": names, **offered}
 
 
 def _new_entry_document(conn: sqlite3.Connection, name: str) -> dict[str, Any]:
@@ -303,11 +364,11 @@ def _new_entry_document(conn: sqlite3.Connection, name: str) -> dict[str, Any]:
     (none without a name). The key made is none a job has ever had: a removed job's runs are
     kept under its key, and a new job given it would take them over."""
     with store.one_reading(conn):
-        jobs, shared = _form_reads(conn)
+        jobs, offered = _form_reads(conn)
         taken = store.job_keys(conn)
     made = forms.key_from_name(name, taken) if name.strip() else ""
     names = {key: job.name for key, job in jobs.items()}
-    return {"key": made, "entry": {}, "names": names, "shared": shared}
+    return {"key": made, "entry": {}, "names": names, **offered}
 
 
 def _saved_output(home: Path, kept: str) -> tuple[str, bool] | None:
@@ -347,6 +408,8 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
     app = Flask(__name__)
     app.debug = False  # never on, whatever FLASK_DEBUG says
     app.config["CHECKS"] = doctor.checks  # a test puts a stand-in here
+    app.config["SECRET_STATES_WAIT_S"] = SECRET_STATES_WAIT_S  # a test makes it short
+    secret_states = stored_secrets.States()  # reads of secrets' states and files' keys under way
     hosts = {_named(name, port) for name in (HOST, "localhost")}
     origins = {f"http://{host}" for host in hosts}
 
@@ -555,6 +618,9 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         conn = db.connect(home)
         try:
             with store.one_reading(conn):
+                unknown = _unknown_secrets(conn, asked)
+                if unknown:
+                    return {"refusal": "; ".join(unknown), "mistakes": unknown, "lines": []}
                 sent = asked
                 state = store.load_state(conn, now) if _made_here(asked) else None
                 if state is not None:
@@ -597,6 +663,12 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             return {"error": asked}, 400
         conn = db.connect(home)
         try:
+            unknown = _unknown_secrets(conn, asked)
+            if unknown:
+                return {
+                    "outcome": "refused",
+                    "lines": [f"Not done: {'; '.join(unknown)}."],
+                }
             before = store.load_state(conn, now)
             # Shared things that are already so are sent all the same, and said to change nothing.
             things = asked.args.get("things")  # the rules refuse a request with none
@@ -637,17 +709,23 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
     @app.get("/api/settings")
     def settings_document() -> ResponseReturnValue:
         """The saved mail settings (null when mail is not set up), the shared things and who uses
-        them, and the dashboard's address."""
+        them, the stored secrets with the states of their kept copies and files and who uses
+        them, and the dashboard's address. The states are read with the database closed, within
+        `SECRET_STATES_WAIT_S` seconds in all (`stored_secrets.States`): one not read by then is
+        said not to have answered, so the page never holds a thread for long."""
         conn = db.connect(home)
         try:
             with store.one_reading(conn):
                 saved = mail.load(conn)
                 things, jobs = store.shared(conn), store.jobs(conn)
+                defined = store.stored_secrets(conn)
         finally:
             conn.close()
+        states = secret_states.of(defined, within_s=app.config["SECRET_STATES_WAIT_S"])
         return {
             "mail": None if saved is None else _mail_document(saved),
             "shared": _shared_document(things, jobs),
+            "secrets": _secrets_document(defined, states, jobs),
             "address": address(port),
         }
 
@@ -693,6 +771,61 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         if not sent:
             log.warning("mail test: %s", sentence)
         return {"ok": sent, "lines": [sentence]}
+
+    @app.post("/api/settings/secrets/preview")
+    def preview_secret() -> ResponseReturnValue:
+        """What a stored secret's change would do, as `change` would do it. The body never holds
+        the value: `has_value` says one will be given. Nothing is written."""
+        act = _secret_act(request.get_json(silent=True), preview=True)
+        if act is None:
+            return {"error": NOT_A_SECRET_CHANGE}, 400
+        conn = db.connect(home)
+        try:
+            return {"refusal": None, "lines": stored_secrets.preview(conn, act)}
+        except stored_secrets.Refused as refused:  # its text is a sentence made to be shown
+            return {"refusal": str(refused), "lines": []}
+        finally:
+            conn.close()
+
+    @app.post("/api/settings/secrets")
+    def change_secret() -> ResponseReturnValue:
+        """Change a stored secret through `stored_secrets.change`. The value goes from the body
+        to the password store and nowhere else: not the requests table, not a log line, not an
+        answer."""
+        act = _secret_act(request.get_json(silent=True), preview=False)
+        if act is None:
+            return {"error": NOT_A_SECRET_CHANGE}, 400
+        conn = db.connect(home)
+        try:
+            lines = stored_secrets.change(conn, act)
+        except stored_secrets.Refused as refused:
+            return {"outcome": "refused", "lines": [f"Not done: {refused}."]}
+        finally:
+            conn.close()
+        return {"outcome": "done", "lines": lines}
+
+    @app.post("/api/settings/secrets/keys")
+    def secret_keys() -> ResponseReturnValue:
+        """The names in a file, never their values, for the page's list of keys to choose from,
+        read within `SECRET_STATES_WAIT_S` seconds (`stored_secrets.States`): a file not read by
+        then is said not to have answered, and asking again while it is read starts no second
+        read."""
+        body = request.get_json(silent=True)
+        path = body.get("path") if isinstance(body, dict) else None
+        if not isinstance(path, str):
+            return {"error": NO_PATH}, 400
+        path = stored_secrets.clean_path(path)
+        if not stored_secrets.is_full(path):
+            reason = stored_secrets.NOT_FULL
+        else:
+            try:
+                within_s = app.config["SECRET_STATES_WAIT_S"]
+                return {"keys": secret_states.keys(path, within_s=within_s)}
+            except secret_files.FileProblem as problem:
+                reason = str(problem)
+            except Exception as error:  # a file can fail in ways of its own; say only the kind
+                reason = type(error).__name__
+        return {"error": f"The keys cannot be read: {reason}."}, 400
 
     @app.post("/api/settings/checks")
     def run_checks() -> ResponseReturnValue:

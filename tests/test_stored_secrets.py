@@ -967,3 +967,48 @@ def test_each_module_imports_first_in_a_fresh_process(module: str):
         text=True,
     )
     assert done.returncode == 0, done.stderr
+
+
+# ---------------------------------------------------------------- the two states, read apart
+
+
+def test_the_kept_state_is_none_when_no_copy_is_kept(fake_keyring: FakeKeyring):
+    assert stored_secrets.kept_state(Secret("report-token", False, ENV_FILE, "TOKEN")) is None
+
+
+def test_the_kept_state_says_stored_or_missing(fake_keyring: FakeKeyring):
+    secret = Secret("report-token", True)
+    assert stored_secrets.kept_state(secret) == "missing"
+    fake_keyring.stored[ITEM] = "tok-123"
+    assert stored_secrets.kept_state(secret) == "stored"
+
+
+def test_the_kept_state_of_a_store_that_fails_is_its_safe_text(failing_keyring):
+    assert stored_secrets.kept_state(Secret("report-token", True)) == (
+        "cannot be read (the password store failed: KeyringError)"
+    )
+
+
+def test_the_file_state_is_none_without_a_file(fake_keyring: FakeKeyring):
+    assert stored_secrets.file_state(Secret("report-token", True)) is None
+
+
+def test_the_file_state_says_found_or_the_problem(tmp_path: Path):
+    path = _env_file(tmp_path)
+    secret = Secret("report-token", False, str(path), "TOKEN")
+    assert str(stored_secrets.file_state(secret)).startswith("the file ")  # not there yet
+    assert stored_secrets.file_state(secret) != "found"
+    path.parent.mkdir()
+    path.write_text("TOKEN=tok-123\n", encoding="utf-8")
+    assert stored_secrets.file_state(secret) == "found"
+    other = Secret("report-token", False, str(path), "OTHER")
+    assert stored_secrets.file_state(other) == "the file has no key OTHER"
+
+
+def test_the_file_state_of_an_unexpected_error_is_its_kind_only(monkeypatch: pytest.MonkeyPatch):
+    def broken(path: str, key: str) -> str:
+        raise RecursionError("tok-123 is deep")
+
+    monkeypatch.setattr(secret_files, "read", broken)
+    state = stored_secrets.file_state(Secret("report-token", False, ENV_FILE, "TOKEN"))
+    assert state == "the file cannot be read: RecursionError"

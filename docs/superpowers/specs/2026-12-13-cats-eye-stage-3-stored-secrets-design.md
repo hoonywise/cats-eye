@@ -1,6 +1,6 @@
 # cats-eye stage 3: stored secrets
 
-Date: 2026-12-13. Status: approved 2026-12-13; part A built (PR #12).
+Date: 2026-12-13. Status: approved 2026-12-13; part A built (PR #12); part B built (branch `stage-3-page`).
 
 This note adds to the main design (`2026-12-08-cats-eye-design.md`, section 11) and to the stage 2 note (`2026-12-10-cats-eye-stage-2-dashboard-design.md`). Where they disagree, this note wins. **Owner's decision** marks what the owner chose. **Designer's call** marks what the designer chose; the owner said "go with your recommendation", and section 9 lists every call so it can be checked.
 
@@ -67,9 +67,9 @@ The kind of file goes by its name (designer's call):
 | ends in `.json` | JSON | the same |
 | anything else (`.env`, no ending) | `NAME=value` lines: blank lines and `#` lines skipped, an optional `export` and a space in front; a quoted value is what lies between its quotes, the rest of the line let go; an unquoted one ends before a space then `#` (a comment), so `TOKEN= # set me` is empty; a line ends only at a line break | each name |
 
-The file is read as UTF-8, with a byte-order mark allowed, or as UTF-16 when it starts with a UTF-16 byte-order mark, as Windows PowerShell 5.1's `>` and Notepad's "Unicode" save it. A key whose value is empty counts as missing. When the file cannot be read, is not valid for its kind, or lacks the key, the reason is named by its kind only ("the file is not there", "it is not valid TOML", "it has no key PAT"), never with the file's content.
+The file is read as UTF-8, with a byte-order mark allowed, or as UTF-16 when it starts with a UTF-16 byte-order mark, as Windows PowerShell 5.1's `>` and Notepad's "Unicode" save it. A key whose value is empty counts as missing. When the file cannot be read, is not valid for its kind, or lacks the key, the reason is named by its kind only ("the file is not there", "it is not valid TOML", "it has no key PAT"), never with the file's content. Only a plain file of at most 1 MB is read: a folder, a device or a named pipe is "not a plain file", and a larger file "is too large to read".
 
-On the settings page the path is pasted, as a job's folder is: a page in a browser cannot learn a file's full path, and a window opened by cats-eye would not show, since cats-eye runs in the background (designer's call). After the path is pasted, "Read its keys" lists the keys the file has, names only, and the owner picks one. The list is made by the dashboard, which answers with names only.
+On the settings page the path is pasted, as a job's folder is: a page in a browser cannot learn a file's full path, and a window opened by cats-eye would not show, since cats-eye runs in the background (designer's call). After the path is pasted, "Read its keys" lists the keys the file has, names only, and the owner picks one. The list is made by the dashboard, which answers with names only, within 5 seconds as the states are read; a read still waiting is not started again, and a list that comes for a path since changed is let go.
 
 ### 5.3 A job's secrets
 
@@ -133,7 +133,7 @@ Stored secrets
      [Add]
 ```
 
-- Each row shows the kept copy's state (stored; missing; the password store cannot be read, with the kind of error) and the file's (found; the file is not there; it has no such key; it cannot be read), read when the page loads and again on "Run the checks".
+- Each row shows the kept copy's state (stored; missing; the password store cannot be read, with the kind of error) and the file's (found; the file is not there; it has no such key; it cannot be read), read when the page loads and again on "Run the checks". Reading them never stalls the page: a state not read within 5 seconds is shown as not answering, and a read still waiting is not started again (a secret pointed at another file is another read).
 - A value is typed or pasted into a password field. It is sent once, by the dashboard straight to the password store, as the mail password is, and never through the requests table. It is never sent back to the page, not even as dots.
 - "Remove" is refused while a job names the secret, with a sentence naming the jobs; removing a secret also forgets its kept copy. Each change says what it will do before it does it, as every change on the page does, and the page changes only after the answer.
 

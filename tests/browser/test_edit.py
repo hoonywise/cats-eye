@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 
 import pytest
 
-from cats_eye import ask, db, doctor, jobsfile, mail, store
+from cats_eye import ask, db, doctor, jobsfile, mail, store, stored_secrets
 from cats_eye.dashboard import forms
 from cats_eye.model import Job, Request
 from tests.builders import LA, after, at, local
@@ -254,8 +254,11 @@ def test_a_value_with_a_line_break_is_kept_when_only_the_time_changes(served, pa
 
 
 def test_a_jobs_secrets_are_kept_when_its_form_is_saved(served, page):
-    """The form has no box for them yet: they go as they came."""
+    """An untouched secrets box sends them as they came."""
     url, _, home = served
+    with closing(db.connect(home)) as conn:
+        for name in ("report-token", "export-key"):
+            stored_secrets.change(conn, stored_secrets.Act("set", name, "tok-123", None, None))
     secrets = {"REPORT_TOKEN": "report-token", "EXPORT_KEY": "export-key"}
     entry = {"name": "Report", "command": "true", "folder": ".", "secrets": secrets}
     stored(home, "report", entry)
@@ -317,6 +320,7 @@ def test_every_setting_comes_back_as_it_was(served, page):
         "command": "python publish.py",
         "folder": ".",
         "env": {"MODE": "full", "LEVEL": "2"},
+        "secrets": {"REPORT_TOKEN": "report-token"},
         "start": {"every": "90m", "from": "06:15", "days": ["mon", "fri"], "until_success": True},
         "shares": ["mail", "bi-token"],
         "waits_for": {"command": "python ready.py", "every": "10m", "up_to": "1h", "then": "skip"},
@@ -331,6 +335,9 @@ def test_every_setting_comes_back_as_it_was(served, page):
     }
     with closing(db.connect(home)) as conn:
         store.replace_shared(conn, {"bi-token": None, "mail": None, "spare": None})
+        stored_secrets.change(
+            conn, stored_secrets.Act("set", "report-token", "tok-123", None, None)
+        )
     before = stored(home, "publish", entry)
     page.goto(f"{url}/jobs/publish/edit")
     expect(page.locator("#f-command")).to_have_value("python publish.py")
@@ -340,7 +347,66 @@ def test_every_setting_comes_back_as_it_was(served, page):
     expect(page.locator("input[name=check][value=command]")).to_be_checked()
     expect(page.locator("input[name=shares][value=spare]")).not_to_be_checked()
     assert sorted(page.locator("#f-env").input_value().splitlines()) == ["LEVEL=2", "MODE=full"]
+    expect(page.locator("#f-secrets")).to_have_value("REPORT_TOKEN=report-token")
+    expect(page.locator("#f-secrets-known")).to_have_text("Stored secrets here: report-token.")
     saved_unchanged(page, home, "publish", before)
+
+
+def test_a_jobs_secrets_are_filled_and_saved_from_the_form(served, page):
+    url, _, home = served
+    with closing(db.connect(home)) as conn:
+        stored_secrets.change(
+            conn, stored_secrets.Act("set", "report-token", "tok-123", None, None)
+        )
+    page.goto(f"{url}/jobs/publish/edit")
+    expect(page.locator("#f-secrets")).to_have_value("")
+    page.locator("#f-secrets").fill("REPORT_TOKEN=report-token")
+    page.get_by_role("button", name="Save").click()
+    dialog = page.locator("dialog[open]")
+    dialog.get_by_role("button", name="Do it").click()
+    expect(dialog.locator(".ce-outcome li")).to_have_text(["Publish is saved."])
+    with closing(db.connect(home)) as conn:
+        job = store.get_job(conn, "publish")
+    assert job is not None and dict(job.secrets) == {"REPORT_TOKEN": "report-token"}
+    page.goto(f"{url}/jobs/publish/edit")
+    expect(page.locator("#f-secrets")).to_have_value("REPORT_TOKEN=report-token")
+
+
+@pytest.mark.parametrize(
+    "typed",
+    ["REPORT_TOKEN = report-token", 'REPORT_TOKEN = "report-token" ', "REPORT_TOKEN=report-token "],
+)
+def test_a_secrets_box_written_loosely_or_as_a_jobs_file_is_saved(served, page, typed):
+    """Spaces around the names, and quotes around the secret's name as a jobs file writes it."""
+    url, _, home = served
+    with closing(db.connect(home)) as conn:
+        stored_secrets.change(
+            conn, stored_secrets.Act("set", "report-token", "tok-123", None, None)
+        )
+    page.goto(f"{url}/jobs/publish/edit")
+    expect(page.locator("#f-command")).not_to_have_value("")
+    page.locator("#f-secrets").fill(typed)
+    page.get_by_role("button", name="Save").click()
+    saved_from_the_dialog(page, "Publish will be saved.", "Publish is saved.")
+    with closing(db.connect(home)) as conn:
+        job = store.get_job(conn, "publish")
+    assert job is not None and dict(job.secrets) == {"REPORT_TOKEN": "report-token"}
+
+
+def test_a_secret_not_set_up_is_refused_on_the_form(served, page):
+    url, _, home = served
+    page.goto(f"{url}/jobs/publish/edit")
+    expect(page.locator("#f-secrets-known")).to_have_text(
+        "There are no stored secrets yet. Add them on the settings page."
+    )
+    page.locator("#f-secrets").fill("REPORT_TOKEN=report-token")
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("#form-mistakes")).to_have_text(
+        '"report-token" is not set up here; add it on the settings page first'
+    )
+    with closing(db.connect(home)) as conn:
+        job = store.get_job(conn, "publish")
+    assert job is not None and not job.secrets
 
 
 def test_an_at_start_on_some_days_comes_back_as_it_was(served, page):
@@ -535,8 +601,8 @@ def test_the_settings_page(settings_served, page):
     page.get_by_role("link", name="Settings").click()
     expect(page).to_have_url(re.compile(r"/settings$"))
     expect(page.locator("#address")).to_have_text(served.url)
-    expect(page.locator("main section")).to_have_count(4)
-    for title in ("Mail", "Shared things", "Theme", "Checks"):
+    expect(page.locator("main section")).to_have_count(5)
+    for title in ("Mail", "Shared things", "Stored secrets", "Theme", "Checks"):
         expect(page.get_by_role("heading", name=title, exact=True)).to_be_visible()
     expect(page.locator("#m-server")).to_have_value("mail.example")
     expect(page.locator("#m-password")).to_have_value("")  # though one is stored
@@ -726,7 +792,7 @@ def test_shared_things_on_the_settings_page(settings_served, page):
     assert requests_made(served.home) == asked
 
     page.fill("#s-key", "printer")
-    page.get_by_role("button", name="Add").click()
+    page.locator("#shared-add-button").click()
     saved_from_the_dialog(page, "The shared things will be saved.", "The shared things are saved.")
     expect(page.locator("#shared-list tr[data-key=printer]")).to_have_count(1)
 
@@ -739,3 +805,318 @@ def test_shared_things_on_the_settings_page(settings_served, page):
 def shared_things(home: Path) -> dict[str, str | None]:
     with closing(db.connect(home)) as conn:
         return store.shared(conn)
+
+
+# ---------------------------------------------------------------- stored secrets on the page
+
+
+def add_secret(page: "Page", name: str, **typed: str) -> None:
+    """The editor filled with `name` and what is typed (value, file) is saved as a new secret."""
+    page.fill("#se-name", name)
+    if "value" in typed:
+        page.fill("#se-value", typed["value"])
+    if "file" in typed:
+        page.fill("#se-file", typed["file"])
+
+
+def test_a_secret_is_kept_from_the_settings_page_and_never_shown(settings_served, page):
+    page.goto(f"{settings_served.url}/settings")
+    expect(page.locator("#secrets-none")).to_be_visible()
+    add_secret(page, "report-token", value="tok-123")
+    page.locator("#se-save").click()
+    saved_from_the_dialog(
+        page, "report-token will be added, with a kept copy.", "report-token is added."
+    )
+    row = page.locator("#secrets-list tr[data-name=report-token]")
+    expect(row.locator(".ce-kept")).to_have_text("kept copy: stored")
+    expect(row.locator(".ce-used-by li")).to_have_text(["No job uses it."])
+    expect(page.locator("#secrets-none")).to_be_hidden()
+    expect(page.locator("#se-value")).to_have_value("")
+    assert "tok-123" not in page.content()
+    with closing(db.connect(settings_served.home)) as conn:
+        assert "tok-123" not in repr(conn.execute("SELECT * FROM requests").fetchall())
+
+
+def test_a_value_is_not_sent_with_the_preview_and_is_emptied_when_cancelled(settings_served, page):
+    page.goto(f"{settings_served.url}/settings")
+    sent: list[tuple[str, str]] = []
+    page.on(
+        "request", lambda r: sent.append((r.url, r.post_data or "")) if r.method == "POST" else 0
+    )
+    add_secret(page, "report-token", value="tok-123")
+    page.locator("#se-save").click()
+    dialog = page.locator("dialog[open]")
+    expect(dialog.locator("#ask-lines li").first).to_be_visible()
+    dialog.get_by_role("button", name="Cancel").click()
+    expect(page.locator("#se-value")).to_have_value("")
+    previews = [data for url, data in sent if url.endswith("/api/settings/secrets/preview")]
+    assert previews and all(
+        "tok-123" not in data and '"has_value":true' in data for data in previews
+    )
+    assert not [1 for url, _ in sent if url.endswith("/api/settings/secrets")]
+
+
+def test_a_secret_read_from_a_file_lists_the_files_keys(settings_served, page, tmp_path):
+    env = tmp_path / "reports.env"
+    env.write_text("A=1\nB=2\n", encoding="utf-8")
+    page.goto(f"{settings_served.url}/settings")
+    add_secret(page, "report-token", file=str(env))
+    page.get_by_role("button", name="Read its keys").click()
+    expect(page.locator("#se-key option")).to_have_text(["A", "B"])
+    page.locator("#se-key").select_option("B")
+    page.locator("#se-save").click()
+    page.locator("dialog[open]").get_by_role("button", name="Do it").click()
+    page.locator("dialog[open]").get_by_role("button", name="Close").click()
+    row = page.locator("#secrets-list tr[data-name=report-token]")
+    expect(row.locator(".ce-file")).to_have_text(f"read from: {env} \u2192 B (found)")
+    expect(row.locator(".ce-kept")).to_have_text("kept copy: none")
+
+
+def test_a_file_that_cannot_be_read_says_why_beside_its_key_list(
+    settings_served, page, page_errors, tmp_path
+):
+    page.goto(f"{settings_served.url}/settings")
+    page.fill("#se-file", str(tmp_path / "missing.env"))
+    page.get_by_role("button", name="Read its keys").click()
+    expect(page.locator("#se-keys-error")).to_contain_text("The keys cannot be read")
+    assert page_errors and all("400" in error for error in page_errors)  # the refusal
+    page_errors.clear()
+
+
+def test_removing_a_secret_a_job_uses_is_refused(settings_served, page):
+    home = settings_served.home
+    with closing(db.connect(home)) as conn:
+        stored_secrets.change(
+            conn, stored_secrets.Act("set", "report-token", "tok-123", None, None)
+        )
+    stored(
+        home,
+        "publish",
+        {
+            "name": "Publish",
+            "command": "true",
+            "folder": ".",
+            "start": {"at": ["08:30"]},
+            "secrets": {"REPORT_TOKEN": "report-token"},
+        },
+    )
+    page.goto(f"{settings_served.url}/settings")
+    row = page.locator("#secrets-list tr[data-name=report-token]")
+    expect(row.locator(".ce-used-by li")).to_have_text(["Publish"])
+    asked = requests_made(home)
+    row.get_by_role("button", name="Remove", exact=True).click()
+    expect(page.locator("dialog[open] #ask-refusal")).to_have_text(
+        'Not possible: "report-token" is used by Publish; change that job first.'
+    )
+    page.locator("dialog[open]").get_by_role("button", name="Close").click()
+    expect(row).to_have_count(1)
+    assert requests_made(home) == asked
+
+
+def test_forgetting_the_only_source_is_refused(settings_served, page):
+    page.goto(f"{settings_served.url}/settings")
+    add_secret(page, "report-token", value="tok-123")
+    page.locator("#se-save").click()
+    saved_from_the_dialog(
+        page, "report-token will be added, with a kept copy.", "report-token is added."
+    )
+    row = page.locator("#secrets-list tr[data-name=report-token]")
+    row.get_by_role("button", name="Forget copy").click()
+    expect(page.locator("dialog[open] #ask-refusal")).to_have_text(
+        "Not possible: it would have nothing left to give; remove it instead."
+    )
+    page.locator("dialog[open]").get_by_role("button", name="Close").click()
+    expect(row.locator(".ce-kept")).to_have_text("kept copy: stored")
+
+
+def test_a_row_opens_the_editor_on_its_name(settings_served, page, tmp_path):
+    page.goto(f"{settings_served.url}/settings")
+    add_secret(page, "report-token", value="tok-123")
+    page.locator("#se-save").click()
+    page.locator("dialog[open]").get_by_role("button", name="Do it").click()
+    page.locator("dialog[open]").get_by_role("button", name="Close").click()
+    row = page.locator("#secrets-list tr[data-name=report-token]")
+    expect(row.get_by_role("button", name="Replace copy")).to_have_count(1)
+    row.get_by_role("button", name="Replace copy").click()
+    expect(page.locator("#se-name")).to_have_value("report-token")
+    expect(page.locator("#se-name")).to_have_attribute("readonly", "")
+    expect(page.locator("#se-value")).to_be_focused()
+    expect(page.locator("#se-save")).to_have_text("Save")
+    page.fill("#se-value", "tok-456")
+    page.locator("#se-save").click()
+    saved_from_the_dialog(
+        page,
+        "The kept copy of report-token will be replaced.",
+        "The kept copy of report-token is saved.",
+    )
+    expect(page.locator("#se-value")).to_have_value("")
+
+
+def test_run_the_checks_reads_the_secrets_again(settings_served, page, tmp_path):
+    env = tmp_path / "reports.env"
+    env.write_text("A=1\n", encoding="utf-8")
+    with closing(db.connect(settings_served.home)) as conn:
+        stored_secrets.change(conn, stored_secrets.Act("set", "report-token", None, str(env), "A"))
+    page.goto(f"{settings_served.url}/settings")
+    file_state = page.locator("#secrets-list tr[data-name=report-token] .ce-file")
+    expect(file_state).to_have_text(f"read from: {env} \u2192 A (found)")
+    env.write_text("B=2\n", encoding="utf-8")
+    page.get_by_role("button", name="Run the checks").click()
+    expect(page.locator("#checks-list li").first).to_be_visible()
+    expect(file_state).not_to_contain_text("(found)")
+    expect(file_state).to_contain_text(str(env))
+
+
+def a_secret_with_a_copy_and_a_file(home: Path, tmp_path: Path) -> Path:
+    """report-token, with a kept copy and the file reports.env → A."""
+    env = tmp_path / "reports.env"
+    env.write_text("A=1\nB=2\n", encoding="utf-8")
+    with closing(db.connect(home)) as conn:
+        stored_secrets.change(
+            conn, stored_secrets.Act("set", "report-token", "tok-123", str(env), "A")
+        )
+    return env
+
+
+def test_replacing_the_copy_of_a_secret_with_a_file_leaves_its_file_alone(
+    settings_served, page, tmp_path
+):
+    env = a_secret_with_a_copy_and_a_file(settings_served.home, tmp_path)
+    page.goto(f"{settings_served.url}/settings")
+    row = page.locator("#secrets-list tr[data-name=report-token]")
+    row.get_by_role("button", name="Replace copy").click()
+    page.fill("#se-value", "tok-456")
+    page.locator("#se-save").click()
+    dialog = page.locator("dialog[open]")
+    expect(dialog.locator("#ask-lines li")).to_have_text(
+        ["The kept copy of report-token will be replaced."]
+    )
+    dialog.get_by_role("button", name="Do it").click()
+    expect(dialog.locator(".ce-outcome li")).to_have_text(
+        ["The kept copy of report-token is saved."]
+    )
+    with closing(db.connect(settings_served.home)) as conn:
+        after = store.stored_secrets(conn)["report-token"]
+    assert (after.keep, after.file, after.file_key) == (True, str(env), "A")
+
+
+def test_a_row_changed_while_the_editor_is_open_on_it_closes_the_editor(
+    settings_served, page, tmp_path
+):
+    """The editor holds the secret as it was drawn: once the secret is removed, a Save would add
+    it again with that file."""
+    a_secret_with_a_copy_and_a_file(settings_served.home, tmp_path)
+    page.goto(f"{settings_served.url}/settings")
+    row = page.locator("#secrets-list tr[data-name=report-token]")
+    row.get_by_role("button", name="Replace copy").click()
+    expect(page.locator("#se-name")).to_have_value("report-token")
+    row.get_by_role("button", name="Remove", exact=True).click()
+    saved_from_the_dialog(
+        page, "report-token will be removed, with its kept copy.", "report-token is removed."
+    )
+    expect(row).to_have_count(0)
+    expect(page.locator("#se-name")).to_have_value("")
+    expect(page.locator("#se-name")).not_to_have_attribute("readonly", "")
+    expect(page.locator("#se-file")).to_have_value("")
+    expect(page.locator("#se-key option")).to_have_count(0)
+    expect(page.locator("#se-save")).to_have_text("Add")
+
+
+def test_a_value_of_only_spaces_is_no_value(settings_served, page):
+    """The preview is not told a value will be kept that "Do it" would refuse as empty."""
+    page.goto(f"{settings_served.url}/settings")
+    sent: list[str] = []
+    page.on(
+        "request",
+        lambda r: sent.append(r.post_data or "") if r.url.endswith("/secrets/preview") else 0,
+    )
+    add_secret(page, "report-token", value="   ")
+    page.locator("#se-save").click()
+    expect(page.locator("dialog[open] #ask-refusal")).to_have_text(
+        "Not possible: give a value to keep, or a file and the key to read in it."
+    )
+    page.locator("dialog[open]").get_by_role("button", name="Close").click()
+    assert sent and all("has_value" not in data for data in sent)
+
+
+def test_a_path_put_back_as_it_was_gets_its_key_back(settings_served, page, tmp_path):
+    env = a_secret_with_a_copy_and_a_file(settings_served.home, tmp_path)
+    page.goto(f"{settings_served.url}/settings")
+    row = page.locator("#secrets-list tr[data-name=report-token]")
+    row.get_by_role("button", name="Change file").click()
+    page.fill("#se-file", f"{env}.bak")
+    expect(page.locator("#se-key option")).to_have_count(0)
+    page.fill("#se-file", str(env))
+    expect(page.locator("#se-key option")).to_have_text(["A"])
+    expect(page.locator("#se-key")).to_have_value("A")
+
+
+def test_keys_read_for_a_path_since_changed_are_not_listed(settings_served, page, let_go, tmp_path):
+    """The answer for the path asked about is no list for the one typed since; and while it is
+    awaited, Read its keys cannot be pressed again."""
+    page.goto(f"{settings_served.url}/settings")
+    held: list[Route] = []
+    page.route("**/api/settings/secrets/keys", lambda route: held.append(route))
+    page.fill("#se-file", str(tmp_path / "old.env"))
+    page.get_by_role("button", name="Read its keys").click()
+    expect(page.locator("#se-read-keys")).to_be_disabled()
+    page.fill("#se-file", str(tmp_path / "new.env"))
+    assert len(held) == 1
+    held[0].fulfill(json={"keys": ["OLD_KEY"]})
+    expect(page.locator("#se-read-keys")).to_be_enabled()
+    expect(page.locator("#se-key option")).to_have_count(0)
+
+
+def test_a_failed_reload_after_the_checks_is_not_said_to_be_the_checks(
+    settings_served, page, page_errors
+):
+    asked: list[int] = []
+
+    def answer(route: "Route") -> None:
+        asked.append(1)
+        if len(asked) == 1:
+            route.continue_()
+        else:
+            route.abort()
+
+    page.route("**/api/settings", answer)
+    page.goto(f"{settings_served.url}/settings")
+    expect(page.locator("#m-server")).to_have_value("mail.example")
+    page.get_by_role("button", name="Run the checks").click()
+    expect(page.locator("#checks-list li").first).to_be_visible()
+    expect(page.locator("#settings-error")).to_have_text("The dashboard is not answering.")
+    expect(page.locator("#checks-error")).to_be_hidden()
+    expect(page.locator("#checks-run")).to_be_enabled()
+    page_errors.clear()  # the browser logs the ask that failed
+
+
+def test_a_changed_path_lets_go_of_the_old_files_key(settings_served, page, page_errors, tmp_path):
+    """The key chosen was read from the file before: a new path cannot be saved with it."""
+    a_secret_with_a_copy_and_a_file(settings_served.home, tmp_path)
+    page.goto(f"{settings_served.url}/settings")
+    row = page.locator("#secrets-list tr[data-name=report-token]")
+    row.get_by_role("button", name="Change file").click()
+    expect(page.locator("#se-key option")).to_have_text(["A"])
+    page.fill("#se-file", str(tmp_path / "missing.env"))
+    expect(page.locator("#se-key option")).to_have_count(0)
+    page.get_by_role("button", name="Read its keys").click()
+    expect(page.locator("#se-keys-error")).to_be_visible()
+    assert page_errors and all("400" in error for error in page_errors)  # the refusal
+    page_errors.clear()
+    page.fill("#se-file", str(tmp_path / "other.env"))
+    expect(page.locator("#se-keys-error")).to_be_hidden()
+    page.locator("#se-save").click()
+    expect(page.locator("dialog[open] #ask-refusal")).to_have_text(
+        "Not possible: a file needs the key to read in it."
+    )
+
+
+def test_a_value_is_emptied_after_a_refused_save(settings_served, page, tmp_path):
+    page.goto(f"{settings_served.url}/settings")
+    add_secret(page, "report-token", value="tok-123", file=str(tmp_path / "reports.env"))
+    page.locator("#se-save").click()
+    expect(page.locator("dialog[open] #ask-refusal")).to_have_text(
+        "Not possible: a file needs the key to read in it."
+    )
+    page.locator("dialog[open]").get_by_role("button", name="Close").click()
+    expect(page.locator("#se-value")).to_have_value("")

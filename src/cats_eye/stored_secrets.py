@@ -8,15 +8,18 @@ nor into a refusal: a password store that fails is named by its kind only, in th
 
 The command line and the page change them only through `change`, and say first what it will do
 with `preview`. When a job starts, `look_up_while` finds the values it is given, and `look_up`
-when its check starts: both on a thread of their own, through `give`'s rules."""
+when its check starts: both on a thread of their own, through `give`'s rules. The settings page
+reads each secret's states through `States`, within a time limit."""
 
 import contextlib
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+import time
+from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import cast
 
 from cats_eye import db, secret_files, secrets, store
 from cats_eye.model import SECRET_NAME
@@ -35,7 +38,7 @@ _NO_VALUE = "no value was given"
 _TOO_LONG = f"the value is longer than the password store can keep ({MAX_BYTES:,} bytes)"
 _NO_KEY = "a file needs the key to read in it"
 _NO_FILE = "a key needs the file to read it in"
-_NOT_FULL = "the file must be given as a full path"
+NOT_FULL = "the file must be given as a full path"
 _NOTHING_LEFT = "it would have nothing left to give; remove it instead"
 
 
@@ -187,14 +190,14 @@ def _set(act: Act, before: Secret | None) -> _Plan:
     if act.value is None and act.file is None:
         raise Refused(_NO_SOURCE)
     value = None if act.value is None else _value(act.value)
-    path = None if act.file is None else _path(act.file)
+    path = None if act.file is None else clean_path(act.file)
     key = None if act.key is None else act.key.strip() or None
     if path is not None and key is None:
         raise Refused(_NO_KEY)
     if path is None and key is not None:
         raise Refused(_NO_FILE)
-    if path is not None and not _full(path):
-        raise Refused(_NOT_FULL)
+    if path is not None and not is_full(path):
+        raise Refused(NOT_FULL)
 
     after = before or Secret(name, False)
     if value is not None:
@@ -246,7 +249,7 @@ def _value(typed: str) -> str:
     return value
 
 
-def _path(typed: str) -> str:
+def clean_path(typed: str) -> str:
     """The path without the spaces around it, then without one pair of surrounding double quotes,
     as Windows' "Copy as path" gives it."""
     path = typed.strip()
@@ -255,10 +258,181 @@ def _path(typed: str) -> str:
     return path
 
 
-def _full(path: str) -> bool:
+def is_full(path: str) -> bool:
     """A full path. On Windows it starts with a drive or a share: `\\reports\\.env` alone would
     be read on whatever drive is current."""
     return os.path.isabs(path) and (os.name != "nt" or bool(os.path.splitdrive(path)[0]))
+
+
+def kept_state(secret: Secret) -> str | None:
+    """The state of a secret's kept copy in words, read from the password store: None when it
+    keeps no copy, else "stored", "missing" or "cannot be read (<the store's safe text>)"."""
+    if not secret.keep:
+        return None
+    try:
+        value = secrets.get(item(secret.name))
+    except secrets.Unavailable as error:
+        return f"cannot be read ({error})"
+    return "stored" if value else "missing"
+
+
+def file_state(secret: Secret) -> str | None:
+    """The state of a secret's file in words, read now and on its own: None when it has no file,
+    else "found", the problem's words, or the kind of error only."""
+    if secret.file is None or secret.file_key is None:
+        return None
+    try:
+        secret_files.read(secret.file, secret.file_key)
+    except secret_files.FileProblem as problem:
+        return str(problem)
+    except Exception as error:
+        return f"the file cannot be read: {type(error).__name__}"
+    return "found"
+
+
+# ---------------------------------------------------------------- the states the page shows
+
+
+class States:
+    """The states of the stored secrets' kept copies and files as the settings page shows them
+    (`kept_state`, `file_state`), and the keys of a file it names (`secret_files.keys`), each read
+    on a thread of its own, so that the page is answered within its time limit: a file on a share
+    that does not answer, or a password store waiting on a dialog, can hold a read for a long time,
+    and the dashboard has only a few threads to answer with.
+
+    At most one read of the same thing is under way at a time: of a secret's kept copy, of a
+    secret's file with its key, of the keys of one file. A page asked again meanwhile waits for
+    that read, or says it did not answer, so asking again and again never starts more. A secret
+    pointed at another file is another read: the read of the old one is left to end on its own.
+    The threads only read; nothing waits for them at shutdown. The command line uses `kept_state`,
+    `file_state` and `secret_files.keys` directly: it may wait."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._reading: dict[Hashable, _Read[object]] = {}  # by what each reads
+
+    def of(
+        self, defined: Mapping[str, Secret], *, within_s: float
+    ) -> dict[str, tuple[str | None, str | None]]:
+        """Each secret's kept state and file state, by name, read within `within_s` seconds in
+        all. A state not read by then is said not to have answered."""
+        deadline = time.monotonic() + within_s
+        reads = {name: (self._kept(secret), self._file(secret)) for name, secret in defined.items()}
+        late = _seconds(within_s)
+        return {
+            name: (
+                _state_by(kept, deadline, f"did not answer within {late}", _kept_failed),
+                _state_by(found, deadline, f"the file did not answer within {late}", _file_failed),
+            )
+            for name, (kept, found) in reads.items()
+        }
+
+    def keys(self, path: str, *, within_s: float) -> list[str]:
+        """The keys in the file at `path`, as `secret_files.keys` gives them, read within
+        `within_s` seconds. `secret_files.FileProblem` when the file cannot give them, as when it
+        did not answer by then; any other error as the read raised it."""
+        read = self._start((KEYS, path), lambda: secret_files.keys(path))
+        if not read.done.wait(within_s):
+            raise secret_files.FileProblem(f"did not answer within {_seconds(within_s)}")
+        return cast(list[str], read.result())
+
+    def _kept(self, secret: Secret) -> "_Read[object] | None":
+        if not secret.keep:
+            return None
+        return self._start((KEPT, secret.name), lambda: kept_state(secret))
+
+    def _file(self, secret: Secret) -> "_Read[object] | None":
+        if secret.file is None or secret.file_key is None:
+            return None
+        return self._start(
+            (FILE, secret.name, secret.file, secret.file_key), lambda: file_state(secret)
+        )
+
+    def _start(self, what: Hashable, work: Callable[[], object]) -> "_Read[object]":
+        """The read of `what` under way, or a new one doing `work`. A read whose thread cannot
+        start (a PC out of threads) ends at once with that error, and is let go: the next ask
+        tries again."""
+        with self._lock:
+            under_way = self._reading.get(what)
+            if under_way is not None:
+                return under_way
+            read = _Read(what, work)
+            self._reading[what] = read
+        try:
+            threading.Thread(
+                target=read.run, args=(self._ended,), name="secret-state", daemon=True
+            ).start()
+        except Exception as error:
+            read.failed(error, self._ended)
+        return read
+
+    def _ended(self, read: "_Read[object]") -> None:
+        with self._lock:
+            if self._reading.get(read.what) is read:
+                del self._reading[read.what]
+
+
+class _Read[T]:
+    """One read of `what`, doing `work`. `done` is set once `result` gives what it gave."""
+
+    def __init__(self, what: Hashable, work: Callable[[], T]) -> None:
+        self.what = what
+        self._work = work
+        self._value: T | None = None
+        self._error: Exception | None = None
+        self.done = threading.Event()
+
+    def run(self, ended: Callable[["_Read[T]"], None]) -> None:
+        try:
+            self._value = self._work()
+        except Exception as error:
+            self._error = error
+        finally:
+            self.done.set()
+            ended(self)
+
+    def failed(self, error: Exception, ended: Callable[["_Read[T]"], None]) -> None:
+        """The read could not be started: it ends with `error`."""
+        self._error = error
+        self.done.set()
+        ended(self)
+
+    def result(self) -> T:
+        """What the work gave, or the error it raised, raised again. Only once `done` is set."""
+        if self._error is not None:
+            raise self._error
+        return cast(T, self._value)
+
+
+KEYS = "keys"  # what `States` reads: the keys of a file
+
+
+def _seconds(within_s: float) -> str:
+    return f"{within_s:g} second{'' if within_s == 1 else 's'}"
+
+
+def _kept_failed(kind: str) -> str:
+    return f"cannot be read ({kind})"
+
+
+def _file_failed(kind: str) -> str:
+    return f"the file cannot be read: {kind}"
+
+
+def _state_by(
+    read: _Read[object] | None, deadline: float, late: str, failed: Callable[[str], str]
+) -> str | None:
+    """The state `read` gives by `deadline` (a `time.monotonic` moment), else `late`; None when
+    there is no read. A read that raised gives `failed` of the error's kind: neither reader
+    raises, nor should a thread fail to start, but should one, only its kind is said."""
+    if read is None:
+        return None
+    if not read.done.wait(max(0.0, deadline - time.monotonic())):
+        return late
+    try:
+        return cast(str | None, read.result())
+    except Exception as error:
+        return failed(type(error).__name__)
 
 
 # ---------------------------------------------------------------- giving the values at start

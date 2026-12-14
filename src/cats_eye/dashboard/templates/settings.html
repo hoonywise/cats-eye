@@ -62,6 +62,35 @@
 <template id="shared-row-buttons"><button type="button" class="ce-btn" data-act="rename">Rename</button> <button type="button" class="ce-btn" data-act="remove">Remove</button></template>
 </section>
 
+<section class="ce-sec ce-set" id="secrets" aria-labelledby="secrets-title">
+<h2 id="secrets-title">Stored secrets</h2>
+<p class="ce-hint">A job is given a stored secret as a value when it starts: its kept copy first, else its file. A value is kept in this PC's password store and never shown again.</p>
+<table class="ce-list ce-secrets" id="secrets-list" data-unused="No job uses it." hidden>
+<thead>
+<tr><th scope="col">Name</th><th scope="col">Where its value comes from</th><th scope="col">Used by</th><th scope="col"><span class="ce-sr">Change</span></th></tr>
+</thead>
+<tbody></tbody>
+</table>
+<p id="secrets-none" hidden>There are no stored secrets.</p>
+<form class="ce-add ce-secret-edit" id="secret-edit" novalidate>
+<fieldset class="ce-form-parts" id="secret-parts" disabled>
+<p><label>The secret's name <input class="ce-field" id="se-name" autocomplete="off" spellcheck="false" placeholder="report-token"></label>
+<small class="ce-hint">A name uses lowercase letters, digits and hyphens.</small></p>
+<p><label>Its value <input class="ce-field" type="password" id="se-value" autocomplete="new-password"></label>
+<small class="ce-hint">Leave it empty to keep no copy, or to leave the copy as it is.</small></p>
+<p><label>The file to read it from <input class="ce-field ce-wide" id="se-file" autocomplete="off" spellcheck="false" placeholder="C:\work\reports\.env"></label>
+<button type="button" class="ce-btn" id="se-read-keys">Read its keys</button>
+<label>the key <select class="ce-field" id="se-key"></select></label></p>
+<p class="ce-form-error" id="se-keys-error" role="alert" hidden></p>
+<div class="ce-buttons ce-form-buttons">
+<span class="ce-sp"></span>
+<button type="button" class="ce-btn" id="se-cancel">Cancel</button>
+<button type="submit" class="ce-btn pri" id="se-save">Add</button>
+</div>
+</fieldset>
+</form>
+</section>
+
 <section class="ce-sec ce-set" id="theme" aria-labelledby="theme-title">
 <h2 id="theme-title">Theme</h2>
 <span class="ce-seg" role="group" aria-label="Theme">

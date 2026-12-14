@@ -3,8 +3,9 @@ the defaults the form's fields start at, and where each setting the pane shows i
 Also the requests a drag on the timeline becomes: a move of today's run, or the job saved with
 the dragged time changed from now on.
 
-Nothing here decides whether a job can be saved: the rules read the entry as a jobs file reads
-it, and their refusal names every mistake.
+Whether a job can be saved is the rules' answer: they read the entry as a jobs file reads it, and
+their refusal names every mistake. One check comes before them, as the rules do not know the
+stored secrets: a job saved from the page may name only secrets set up here (`unknown_secrets`).
 """
 
 import os
@@ -14,9 +15,10 @@ from datetime import datetime, time, tzinfo
 from typing import Any
 
 from cats_eye import durations, rules, times
-from cats_eye.model import Check, Job, Request, State
+from cats_eye.model import SECRET_NAME, Check, Job, Request, State
 
 FOLDER_MISSING = "The folder does not exist on this PC: {folder}"
+SECRET_UNKNOWN = '"{name}" is not set up here; add it on the settings page first'
 ONLY_TODAY = "it can only be moved within today"
 TWICE_TODAY = "that time comes twice today, and a drag can only choose the first"
 
@@ -80,6 +82,20 @@ def folder_warning(entry: Mapping[str, Any]) -> str | None:
     if isinstance(folder, str) and not os.path.isdir(folder):
         return FOLDER_MISSING.format(folder=folder)
     return None
+
+
+def unknown_secrets(entry: Mapping[str, Any], defined: Collection[str]) -> list[str]:
+    """One mistake for each secret name the entry gives the job that is not `defined`, each name
+    once, in order of name. An entry whose secrets are not a mapping has none to check, nor a
+    name no stored secret can have (empty, or `Report_Token`): the rules refuse those, saying
+    what a name must be, where this would send the owner to add one the settings page refuses."""
+    given = entry.get("secrets")
+    if not isinstance(given, Mapping):
+        return []
+    names = sorted(
+        {name for name in given.values() if isinstance(name, str) and SECRET_NAME.fullmatch(name)}
+    )
+    return [SECRET_UNKNOWN.format(name=name) for name in names if name not in defined]
 
 
 def form_link(key: str) -> str:

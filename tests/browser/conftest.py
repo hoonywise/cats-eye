@@ -14,6 +14,7 @@ import pytest
 
 from cats_eye.clock import FakeClock
 from tests.cli_helpers import morning_in_the_database
+from tests.conftest import FakeKeyring
 from tests.dash_helpers import served_from
 
 if TYPE_CHECKING:
@@ -25,6 +26,13 @@ NO_CHROMIUM = (
     "`python -m playwright install chromium`, with PLAYWRIGHT_BROWSERS_PATH set to .browsers."
 )
 WIDTH, HEIGHT = 1280, 900
+
+
+@pytest.fixture(autouse=True)
+def _fake_store(fake_keyring: FakeKeyring) -> FakeKeyring:
+    """Every browser test keeps and reads values in the in-memory password store: the dashboard it
+    serves reads the store for the job form and the settings page."""
+    return fake_keyring
 
 
 @pytest.fixture

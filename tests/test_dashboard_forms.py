@@ -9,12 +9,13 @@ from datetime import UTC, date, datetime, time, timedelta
 
 import pytest
 
-from cats_eye import db, jobsfile, paths, store
+from cats_eye import db, jobsfile, paths, store, stored_secrets
+from cats_eye.clock import FakeClock
 from cats_eye.dashboard import app, forms, pane
 from cats_eye.model import Request
 from cats_eye.proc import Lock
 from tests.builders import LA, WED, World, after, at, every, job, local
-from tests.cli_helpers import morning_in_the_database
+from tests.cli_helpers import morning_in_the_database, saved
 from tests.dash_helpers import client_for, post
 from tests.test_jobsfile import EXAMPLE
 
@@ -176,6 +177,94 @@ def test_a_mistake_in_the_form_is_the_refusal(home, tmp_path):
     assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
 
 
+def test_saving_a_job_with_an_unknown_secret_is_refused_by_name(home, tmp_path, fake_keyring):
+    conn = morning_in_the_database(home)
+    stored_secrets.change(conn, stored_secrets.Act("set", "report-token", "tok-123", None, None))
+    client = client_for(home)
+    entry = {
+        "name": "Report",
+        "command": "true",
+        "folder": str(tmp_path),
+        "secrets": {"REPORT_TOKEN": "report-token", "OTHER": "no-such", "AGAIN": "no-such-2"},
+    }
+    mistakes = [
+        '"no-such" is not set up here; add it on the settings page first',
+        '"no-such-2" is not set up here; add it on the settings page first',
+    ]
+    asked = post(client, "/api/preview", save(entry)).get_json()
+    assert asked == {"refusal": "; ".join(mistakes), "mistakes": mistakes, "lines": []}
+    sent = post(client, "/api/requests", save(entry)).get_json()
+    assert sent == {"outcome": "refused", "lines": [f"Not done: {'; '.join(mistakes)}."]}
+    assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+    del entry["secrets"]["OTHER"], entry["secrets"]["AGAIN"]
+    assert post(client, "/api/preview", save(entry)).get_json()["refusal"] is None
+
+
+def test_a_secret_named_twice_is_one_mistake(home, tmp_path, fake_keyring):
+    morning_in_the_database(home).close()
+    entry = {
+        "name": "Report",
+        "command": "true",
+        "folder": str(tmp_path),
+        "secrets": {"REPORT_TOKEN": "no-such", "OLD_REPORT_TOKEN": "no-such"},
+    }
+    mistake = '"no-such" is not set up here; add it on the settings page first'
+    asked = post(client_for(home), "/api/preview", save(entry)).get_json()
+    assert asked == {"refusal": mistake, "mistakes": [mistake], "lines": []}
+
+
+@pytest.mark.parametrize("typed", ["Report_Token", ""])
+def test_a_secret_name_that_cannot_be_one_is_refused_in_the_rules_words(
+    home, tmp_path, fake_keyring, typed
+):
+    """A name no stored secret can have is not sent to the settings page, which would refuse it
+    too: the rules say what a name must be."""
+    conn = morning_in_the_database(home)
+    stored_secrets.change(conn, stored_secrets.Act("set", "report-token", "tok-123", None, None))
+    conn.close()
+    entry = {
+        "name": "Report",
+        "command": "true",
+        "folder": str(tmp_path),
+        "secrets": {"REPORT_TOKEN": typed},
+    }
+    mistake = 'report: secrets "REPORT_TOKEN" must name a stored secret, like report-token'
+    asked = post(client_for(home), "/api/preview", save(entry)).get_json()
+    assert asked["refusal"] == mistake
+
+
+@pytest.mark.parametrize("path", ["/api/preview", "/api/requests"])
+def test_a_new_time_from_now_on_keeps_a_secret_not_set_up_here(home, fake_keyring, path):
+    """A drag's "From now on" saves the job with only its time changed: a secret the job names
+    that is not set up here (its jobs file came from another PC) does not stop it (ruling R6)."""
+    w = World(job("b", start=at("10:00"), secrets={"REPORT_TOKEN": "report-token"}), start=local(7))
+    w.to(local(8, 10))
+    conn = saved(home, w, {"b": 600})
+    client = client_for(home, FakeClock(local(8, 10)))
+    body = {"kind": "retime", "job": "b", "args": {"from": "10:00", "to": "11:15"}}
+    answer = post(client, path, body).get_json()
+    if path == "/api/preview":
+        assert answer["refusal"] is None and answer["mistakes"] == []
+    else:
+        assert answer == {"outcome": "done", "lines": ["B is saved."]}
+        found = store.load_state(conn, local(8, 10)).jobs["b"]
+        assert found.start == at("11:15")
+        assert dict(found.secrets) == {"REPORT_TOKEN": "report-token"}
+    conn.close()
+
+
+def test_the_form_document_lists_the_stored_secrets(home, fake_keyring):
+    conn = morning_in_the_database(home)
+    for name in ("report-token", "another-token"):
+        stored_secrets.change(conn, stored_secrets.Act("set", name, "tok-123", None, None))
+    client = client_for(home)
+    assert client.get("/api/jobs/publish/entry").get_json()["secrets"] == [
+        "another-token",
+        "report-token",
+    ]
+    assert client.get("/api/new-job").get_json()["secrets"] == ["another-token", "report-token"]
+
+
 def test_the_entry_route(home):
     conn = morning_in_the_database(home)
     store.replace_shared(conn, {"bi-token": "BI token", "spare": None})
@@ -194,6 +283,7 @@ def test_the_entry_route(home):
         },
         "names": {key: name for key, name in NAMES.items() if key != "publish"},
         "shared": ["bi-token", "spare"],
+        "secrets": [],
     }
     missing = client.get("/api/jobs/nothing/entry")
     assert missing.status_code == 404
@@ -209,6 +299,7 @@ def test_a_new_jobs_entry_is_empty_and_its_key_is_made_from_its_name(home):
         "entry": {},
         "names": NAMES,
         "shared": ["bi-token"],
+        "secrets": [],
     }
     named = client.get("/api/new-job", query_string={"name": "Weekly extract"})
     assert named.get_json()["key"] == "weekly-extract"
@@ -246,6 +337,7 @@ def test_a_job_keyed_new_is_changed_like_any_other(home):
         "entry": entry,
         "names": NAMES,
         "shared": [],
+        "secrets": [],
     }
     form = client.get("/jobs/new/edit").get_data(as_text=True)
     assert 'data-key="new"' in form and 'data-new="false"' in form

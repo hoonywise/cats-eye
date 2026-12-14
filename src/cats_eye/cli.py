@@ -24,7 +24,6 @@ from cats_eye import (
     runner,
     said,
     scheduler,
-    secret_files,
     secrets,
     setup_cmd,
     store,
@@ -218,26 +217,11 @@ def _secrets_remove(args: argparse.Namespace) -> int:
 
 
 def _kept_copy_words(secret: stored_secrets.Secret) -> str:
-    if not secret.keep:
-        return "none"
-    try:
-        value = secrets.get(stored_secrets.item(secret.name))
-    except secrets.Unavailable as error:
-        return f"cannot be read ({error})"
-    return "stored" if value else "missing"
+    return stored_secrets.kept_state(secret) or "none"
 
 
 def _file_words(secret: stored_secrets.Secret) -> str:
-    assert secret.file is not None and secret.file_key is not None
-    try:
-        secret_files.read(secret.file, secret.file_key)
-    except secret_files.FileProblem as problem:
-        state = str(problem)
-    except Exception as error:
-        state = f"the file cannot be read: {type(error).__name__}"
-    else:
-        state = "found"
-    return f"{secret.file}, key {secret.file_key} ({state})"
+    return f"{secret.file}, key {secret.file_key} ({stored_secrets.file_state(secret)})"
 
 
 def _secrets_list(args: argparse.Namespace) -> int:

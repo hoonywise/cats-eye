@@ -1,4 +1,6 @@
 import codecs
+import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -130,12 +132,28 @@ def _bad_utf16(tmp_path: Path) -> tuple[str, str, str]:
 
 
 def _a_folder(tmp_path: Path) -> tuple[str, str, str]:
-    return str(tmp_path), "A", "cannot be read"
+    return str(tmp_path), "A", "is not a plain file"
+
+
+def _too_large(tmp_path: Path) -> tuple[str, str, str]:
+    p = tmp_path / ".env"
+    p.write_bytes(b"A=1\n" + b"#" * secret_files.MAX_FILE_BYTES)
+    return str(p), "A", "is too large to read (over 1 MB)"
 
 
 @pytest.mark.parametrize(
     "case",
-    [_missing, _bad_toml, _bad_json, _no_key, _empty_key, _not_text, _bad_utf16, _a_folder],
+    [
+        _missing,
+        _bad_toml,
+        _bad_json,
+        _no_key,
+        _empty_key,
+        _not_text,
+        _bad_utf16,
+        _a_folder,
+        _too_large,
+    ],
 )
 def test_each_problem_is_named_without_the_files_content(tmp_path: Path, case):
     path, key, phrase = case(tmp_path)
@@ -151,3 +169,32 @@ def test_keys_raises_the_same_problems(tmp_path: Path):
     with pytest.raises(FileProblem) as caught:
         secret_files.keys(str(tmp_path / "nothing.json"))
     assert caught.value.phrase == "is not there"
+
+
+def test_a_file_of_the_largest_size_is_read(tmp_path: Path):
+    p = tmp_path / ".env"
+    head = b"A=1\n"
+    p.write_bytes(head + b"#" * (secret_files.MAX_FILE_BYTES - len(head)))
+    assert secret_files.keys(str(p)) == ["A"]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes here")
+def test_a_named_pipe_is_refused_without_waiting_for_a_writer(tmp_path: Path):
+    """Opening a pipe to read waits until something writes to it, which may be never."""
+    pipe = tmp_path / ".env"
+    os.mkfifo(pipe)  # pyright: ignore[reportAttributeAccessIssue]  (not on Windows)
+    said: list[str] = []
+
+    def read() -> None:
+        try:
+            secret_files.read(str(pipe), "A")
+        except FileProblem as problem:
+            said.append(problem.phrase)
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(5)
+    if reader.is_alive():  # let it go, so the run does not hang on it
+        with open(pipe, "wb"):
+            pass
+    assert said == ["is not a plain file"]

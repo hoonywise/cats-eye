@@ -433,7 +433,7 @@ git commit -m "feat: secrets list, keep, file, forget and remove on the command 
 Run: `.venv/bin/python -m pytest tests/test_dashboard_settings.py -q`
 Expected: FAIL. The routes give 404, and the document has no `secrets`.
 
-- [ ] **Step 3: Implement** as in Interfaces. The document's states come from one `give` per secret, as `doctor` reads them.
+- [ ] **Step 3: Implement** as in Interfaces. The document's two states are read on their own, as `secrets list` reads them (`stored_secrets.kept_state` and `file_state`): one `give` stops at the first source that works, so it cannot say whether the file still gives the key while the kept copy does. (As built: they are read within `SECRET_STATES_WAIT_S`, 5 seconds, by `stored_secrets.States`, with at most one read of each in flight, so a file on a share that does not answer cannot hold the dashboard's threads; one not read in time is "did not answer within 5 seconds". A read is keyed by what it reads: a kept copy by its name, a file by the secret's name, path and key, so a changed file is read at once; a read whose thread cannot start is said by its kind and let go. The keys route cleans the path with `stored_secrets.clean_path`, refuses a path that is not full, reads the keys through the same `States` within the same time limit, and names any failure by its kind only; `secret_files` reads only a plain file of at most `MAX_FILE_BYTES` (1 MB); a preview body that holds `value` is refused.)
 
 - [ ] **Step 4: Run them and see them pass**
 
@@ -481,7 +481,7 @@ git commit -m "feat: settings routes for stored secrets, with values sent one wa
   - Add is the editor opened empty.
   - `keep` and `file` open it on that row's name, focusing `#se-value` or `#se-file`.
   - `forget`, `unfile` and `remove` go straight to `ask`.
-  - Save sends `{act: "set", name, value?, file?, key?}`. A value is sent only on "Do it", and `#se-value` is emptied afterwards whatever the outcome.
+  - Save sends `{act: "set", name, value?, file?, key?}`. (As built: an empty box is left out, never sent as "", and a value of only spaces counts as empty; a file and key the row already has are not sent again, so Replace copy only replaces the copy; editing the path lets go of the old file's keys, and putting it back as the row has it gives that key back; keys that come for a path since changed are let go, and Read its keys waits for its answer before it can be pressed again; Forget copy, Remove file and Remove close the editor if it is open on that secret; "Run the checks" also reads the secrets' states again, as spec 5.5 says, and a failure of that read is said where a failed reload is, not as the checks'.) A value is sent only on "Do it", and `#se-value` is emptied afterwards whatever the outcome.
   - After `done`, the document is read again and the list redrawn.
 
 - [ ] **Step 1: Write the failing browser tests** in `tests/browser/test_edit.py`, on `settings_served`, which already installs `fake_keyring`:
@@ -520,7 +520,7 @@ git commit -m "feat: the Stored secrets section of the settings page"
 **Interfaces:**
 - Consumes: `Job.secrets` (Task 3); `store.stored_secrets` (Task 2).
 - Produces: the form documents (`_entry_document`, `_new_entry_document`) gain `"secrets": [names]`, all stored secrets in name order.
-- Produces: `forms.unknown_secrets(entry: Mapping[str, Any], defined: Collection[str]) -> list[str]`, one mistake per name not defined: `"{name}" is not a stored secret here; add it on the settings page first`. `/api/preview` and `/api/requests` run it on a `save_job` before the rules:
+- Produces: `forms.unknown_secrets(entry: Mapping[str, Any], defined: Collection[str]) -> list[str]`, one mistake per name not defined: `"{name}" is not set up here; add it on the settings page first` (as `jobs load` and `doctor` word it). The box's names and secret names are taken without the spaces around them and without one pair of double quotes around a secret name (`secretsOf`), so `REPORT_TOKEN = "report-token"` is read as the jobs file writes it. `/api/preview` and `/api/requests` run it on a `save_job` before the rules:
   - preview: `{"refusal": "; ".join(mistakes), "mistakes": mistakes, "lines": []}`
   - requests: `{"outcome": "refused", "lines": [f"Not done: {'; '.join(mistakes)}."]}`
 - Produces, `job_form.html`: in `#runs`, after `#f-env`:
