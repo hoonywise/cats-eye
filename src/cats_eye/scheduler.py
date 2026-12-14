@@ -543,11 +543,27 @@ class Scheduler:
         folder.mkdir(parents=True, exist_ok=True)
         output = folder / "check.log"
         # The job's stored secrets, as its command gets them (runner._run), said before each ask.
+        # The check is asked whatever becomes of the record and the lines: the rules have already
+        # moved its next ask on by its interval.
         values, given = stored_secrets.give(job.secrets, store.stored_secrets(self.conn))
-        store.record_secret_uses(self.conn, job.key, given, now, run_id)
+        try:
+            store.record_secret_uses(self.conn, job.key, given, now, run_id)
+        except sqlite3.Error as error:
+            self.log.warning(
+                "run %s: the record of its check's secrets was not written (%s)",
+                run_id,
+                type(error).__name__,
+            )
         if given:
-            with open(output, "ab") as out:
-                out.write("".join(f"{one.line}\n" for one in given).encode())
+            try:
+                with open(output, "ab") as out:
+                    out.write("".join(f"{one.line}\n" for one in given).encode())
+            except OSError as error:
+                self.log.warning(
+                    "run %s: the lines about its check's secrets were not written (%s)",
+                    run_id,
+                    type(error).__name__,
+                )
         not_given = [name for name in job.secrets if name not in values]
         try:
             child = proc.Child.start(

@@ -195,8 +195,9 @@ def test_a_check_that_passes_lets_the_job_start(home, tmp_path):
     ticking(s, lambda: state_of(home, "a") == "succeeded")
 
 
-def test_a_check_is_given_the_jobs_secrets_too(home, tmp_path):
-    """A secret read from a file only, so no password store is touched, here or in the runner."""
+def filed_secret(home: Path, tmp_path: Path) -> Path:
+    """The stored secret report-token, read from a file only, so no password store is touched,
+    here or in the runner; the file."""
     env_file = tmp_path / "reports" / ".env"
     env_file.parent.mkdir()
     env_file.write_text("REPORT_TOKEN=from-file\n")
@@ -205,7 +206,12 @@ def test_a_check_is_given_the_jobs_secrets_too(home, tmp_path):
         store.put_stored_secret(conn, Secret("report-token", False, str(env_file), "REPORT_TOKEN"))
     finally:
         conn.close()
-    s = scheduler_with(
+    return env_file
+
+
+def checked_with_secret(home: Path) -> scheduler.Scheduler:
+    """A scheduler with one job, due now, whose check prints the value of report-token."""
+    return scheduler_with(
         home,
         job(
             "a",
@@ -215,13 +221,62 @@ def test_a_check_is_given_the_jobs_secrets_too(home, tmp_path):
             waits_for=Check(script("print_env.py", "REPORT_TOKEN"), every_s=1),
         ),
     )
+
+
+def check_log(home: Path) -> bytes:
+    return (home / "output" / str(latest(home, "a").id) / "check.log").read_bytes()
+
+
+def test_a_check_is_given_the_jobs_secrets_too(home, tmp_path):
+    env_file = filed_secret(home, tmp_path)
+    s = checked_with_secret(home)
     ticking(s, lambda: state_of(home, "a") == "succeeded")
-    run = latest(home, "a")
-    log = (home / "output" / str(run.id) / "check.log").read_bytes()
-    assert log.splitlines()[:2] == [
+    assert check_log(home).splitlines()[:2] == [
         f"cats-eye: REPORT_TOKEN comes from the file {env_file}.".encode(),
         b"from-file",
     ]
+
+
+def test_a_check_is_asked_when_the_record_of_its_secrets_cannot_be_written(
+    home, tmp_path, monkeypatch
+):
+    """The check comes first: a database error writing the record is logged, by its kind, and
+    the check is asked all the same, as its interval has already moved on."""
+    env_file = filed_secret(home, tmp_path)
+
+    def busy(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "record_secret_uses", busy)  # the runner's own process is spared
+    s = checked_with_secret(home)
+    ticking(s, lambda: state_of(home, "a") == "succeeded")
+    assert check_log(home).splitlines()[:2] == [
+        f"cats-eye: REPORT_TOKEN comes from the file {env_file}.".encode(),
+        b"from-file",
+    ]
+    said = (home / "logs" / "scheduler.log").read_text()
+    assert "the record of its check's secrets was not written (OperationalError)" in said
+
+
+def test_a_check_is_asked_when_the_lines_about_its_secrets_cannot_be_written(
+    home, tmp_path, monkeypatch
+):
+    """An output file that cannot be opened for those lines is logged, by its kind, and the
+    check is asked all the same."""
+    filed_secret(home, tmp_path)
+    real = open
+
+    def refused(file, *args, **kwargs):
+        if Path(file).name == "check.log":
+            raise PermissionError(errno.EACCES, "refused")
+        return real(file, *args, **kwargs)
+
+    monkeypatch.setattr(scheduler, "open", refused, raising=False)  # proc opens it for the check
+    s = checked_with_secret(home)
+    ticking(s, lambda: state_of(home, "a") == "succeeded")
+    assert check_log(home).splitlines()[:1] == [b"from-file"]
+    said = (home / "logs" / "scheduler.log").read_text()
+    assert "the lines about its check's secrets were not written (PermissionError)" in said
 
 
 def test_a_check_that_passed_since_the_last_tick_still_counts(home):
