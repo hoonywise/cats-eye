@@ -12,8 +12,7 @@ from datetime import time
 from typing import Any
 
 from cats_eye import durations
-from cats_eye.model import ALL_DAYS, EVENTS, After, At, Check, Every, Job, JobsFile
-from cats_eye.stored_secrets import NAME
+from cats_eye.model import ALL_DAYS, EVENTS, SECRET_NAME, After, At, Check, Every, Job, JobsFile
 
 DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 EVENT_NAMES = ("failed", "interrupted", "late", "check")
@@ -263,7 +262,7 @@ class _Reader:
         for name, secret in value.items():
             if not name or "=" in name:
                 self.bad(f'secrets name "{name}" cannot be empty or contain =')
-            elif not isinstance(secret, str) or not NAME.fullmatch(secret):
+            elif not isinstance(secret, str) or not SECRET_NAME.fullmatch(secret):
                 self.bad(f'secrets "{name}" must name a stored secret, like report-token')
             else:
                 secrets[name] = secret

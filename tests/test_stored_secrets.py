@@ -1,4 +1,6 @@
 import sqlite3
+import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -485,3 +487,14 @@ def test_removing_a_secret_with_no_copy_does_not_need_the_store(
     _filed(conn, str(_env_file(tmp_path)))
     assert change(conn, Act("remove", "report-token")) == ["report-token is removed."]
     assert store.stored_secrets(conn) == {}
+
+
+@pytest.mark.parametrize("module", ["stored_secrets", "jobsfile", "store"])
+def test_each_module_imports_first_in_a_fresh_process(module: str):
+    # In-process imports hide a cycle: the first module imported decides whether it bites.
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", f"import cats_eye.{module}"],
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stderr

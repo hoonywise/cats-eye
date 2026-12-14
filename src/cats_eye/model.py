@@ -1,10 +1,15 @@
 """The data shapes every part of cats-eye shares. All of them are frozen."""
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, time
 from enum import StrEnum
 from typing import Any
+
+# A stored secret's name; used with fullmatch. Here, not in stored_secrets, so jobsfile can use it
+# without importing the store.
+SECRET_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 
 class RunState(StrEnum):

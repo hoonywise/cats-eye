@@ -10,13 +10,13 @@ The command line and the page change them only through `change`, and say first w
 with `preview`."""
 
 import os
-import re
 import sqlite3
 from dataclasses import dataclass, replace
 
 from cats_eye import db, secrets, store
+from cats_eye.model import SECRET_NAME
 
-NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")  # used with fullmatch
+NAME = SECRET_NAME  # used with fullmatch
 # The most a value may hold, in bytes as Windows Credential Manager keeps it: UTF-16, two bytes a
 # letter (four beyond U+FFFF), so 1,280 plain letters.
 MAX_BYTES = 2560
