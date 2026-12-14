@@ -125,6 +125,12 @@ def get_job(conn: sqlite3.Connection, key: str) -> Job | None:
     return None if row is None else _job(row)
 
 
+def removed_at(conn: sqlite3.Connection, key: str) -> datetime | None:
+    """When the job was removed; None for a job that is not removed, or no such job."""
+    row = conn.execute("SELECT removed_at FROM jobs WHERE key = ?", (key,)).fetchone()
+    return None if row is None or row["removed_at"] is None else from_text(row["removed_at"])
+
+
 def jobs(conn: sqlite3.Connection) -> dict[str, Job]:
     """The jobs that are not removed, in order of name."""
     rows = conn.execute(

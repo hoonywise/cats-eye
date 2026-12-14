@@ -51,6 +51,7 @@
 <h2 id="pane-name" tabindex="-1"></h2>
 <span class="ce-pill" id="pane-state"></span>
 <span class="ce-sp"></span>
+<span class="ce-removed" id="pane-removed" hidden></span>
 <span class="ce-switch" id="pane-head-act" hidden>
 <small class="ce-why" id="pane-switch-why"></small>
 <button type="button" class="ce-sw" id="pane-switch" role="switch" aria-checked="false" aria-describedby="pane-switch-why" data-control="on" data-name-on="Turn on" data-name-off="Turn off" disabled><span class="ce-sw-on">On</span><span class="ce-sw-off">Off</span></button>
@@ -59,7 +60,7 @@
 </div>
 <p class="ce-pane-error" id="pane-error" hidden></p>
 <div class="ce-cols" id="pane-cols" hidden>
-<div class="ce-col">
+<div class="ce-col" id="pane-today-col">
 <h3>Today's run</h3>
 <div class="ce-act">
 <button type="button" class="ce-btn" data-control="run_now" data-name="Run now" aria-describedby="why-run-now" disabled>▶ Run now</button>
@@ -91,7 +92,7 @@
 </div>
 <div class="ce-col">
 <div class="ce-colh">
-<h3>How it starts</h3>
+<h3 id="pane-rules-title" data-starts="How it starts" data-ran="How it ran">How it starts</h3>
 <a class="ce-btn" id="pane-edit" hidden>Edit job</a>
 </div>
 <div id="pane-rules" data-change="Change"></div>

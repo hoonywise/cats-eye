@@ -4,6 +4,9 @@ Its state today, today's changes, the runs a move can take, the controls, the st
 the recent runs, each already in words. Nothing here decides anything: whether a control can be
 used now is the rules' own answer to its request, today's pieces are those of `today.shown`, and
 the words of a piece or a run are those the day document and the command line use.
+
+A removed job keeps its pane for its history. It says when the job was removed, and shows no
+control but Stop, and Stop only while the rules still accept it: while its run goes on.
 """
 
 import sqlite3
@@ -65,15 +68,21 @@ def _document(
         "key": key,
         "name": job.name,
         "on": on,
+        "removed": _removed_words(store.removed_at(conn, key), tz) if removed else None,
         "state": _state_today(today.shown(conn, now, tz, state=state).entries, key),
         "today": _changes_today(state.changes, key, now, tz),
         "moves": _moves(rules.runs_to_come_today(state, key, now, tz), tz),
-        "controls": _controls(state, key, now, tz, live, on, recent),
+        "controls": _controls(state, key, now, tz, live, on, recent, removed=removed),
         "rules": _rules(job, names, store.shared(conn), length_words, editable=not removed),
         "edit": None if removed else forms.form_link(key),
         "usual": usual_words,
         "runs": _runs(conn, recent, tz),
     }
+
+
+def _removed_words(at: datetime | None, tz: tzinfo) -> str:
+    """The word "removed", then when, as the page writes a day and a time."""
+    return day.REMOVED if at is None else f"{day.REMOVED} {show(at, tz)}"
 
 
 def _state_today(entries: Iterable[today.Entry], key: str) -> str:
@@ -123,10 +132,13 @@ def _controls(
     live: bool,
     on: bool,
     recent: Iterable[Run],
+    *,
+    removed: bool,
 ) -> dict[str, dict[str, Any]]:
     """Whether each control is shown, and the rules' reason when it cannot be used now. Run again
     is Run now, shown when the job's run that ended last (by its end, then its id) failed or
-    timed out: a run due later can end first, dropped while an earlier one still went."""
+    timed out: a run due later can end first, dropped while an earlier one still went. A removed
+    job shows Stop alone, and only when the rules accept it: the rest it can no longer do."""
     off = {kind: rules.request(state, Request(kind, key), now, tz, live=live)[1] for kind in _ASKED}
     latest = max(
         (run for run in recent if run.state not in ACTIVE),
@@ -134,7 +146,7 @@ def _controls(
         default=None,
     )
     failed = latest is not None and latest.state in rules.FAILED
-    return {
+    controls = {
         "run_now": _control(True, off["run_now"]),
         "rerun": _control(failed, off["run_now"]),
         "skip": _control(True, off["skip"]),
@@ -143,6 +155,10 @@ def _controls(
         "on": _control(not on, off["on"]),
         "off": _control(on, off["off"]),
     }
+    if removed:
+        stops = off["stop"] is None
+        return {kind: _control(kind == "stop" and stops, None) for kind in controls}
+    return controls
 
 
 def _control(shown: bool, off: str | None) -> dict[str, Any]:
