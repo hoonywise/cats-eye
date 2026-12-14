@@ -417,6 +417,17 @@ def test_a_pasted_value_loses_the_space_around_it(home: Path, fake_keyring: Fake
     assert list(store.stored_secrets(conn)) == ["report-token"]
 
 
+def test_a_pasted_value_loses_a_no_break_space_around_it(home: Path, fake_keyring: FakeKeyring):
+    """A web page often puts a no-break space (U+00A0) beside what is copied from it."""
+    conn = conn_for(home)
+    change(conn, Act("set", "report-token", value=" tok-123 "))
+    assert fake_keyring.stored[ITEM] == "tok-123"
+    with pytest.raises(Refused) as caught:
+        change(conn, Act("set", "other-token", value="  "))
+    assert _reason(caught) == "no value was given"
+    conn.close()
+
+
 def test_a_quoted_path_loses_its_quotes(home: Path, fake_keyring: FakeKeyring, tmp_path: Path):
     path = _env_file(tmp_path)
     conn = conn_for(home)

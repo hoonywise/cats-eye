@@ -205,8 +205,8 @@ def _refuse_if_used(conn: sqlite3.Connection, name: str) -> None:
 
 def _value(typed: str) -> str:
     """The value without the spaces, tabs and line breaks around it, as pasting from a web page
-    leaves them."""
-    value = typed.strip(" \t\r\n")
+    leaves them, no-break spaces among them: a value never starts or ends with one."""
+    value = typed.strip()
     if not value:
         raise Refused(_NO_VALUE)
     if len(value.encode("utf-16-le", "surrogatepass")) > MAX_BYTES:
