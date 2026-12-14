@@ -721,6 +721,12 @@ body.dragging * {
   margin: 0;
 }
 
+.ce-pane-notes {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
 .ce-cols {
   display: grid;
   grid-template-columns: 0.9fr 1.5fr 1.1fr;

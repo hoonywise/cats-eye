@@ -74,6 +74,7 @@ def _document(
         "moves": _moves(rules.runs_to_come_today(state, key, now, tz), tz),
         "controls": _controls(state, key, now, tz, live, on, recent, removed=removed),
         "rules": _rules(job, names, store.shared(conn), length_words, editable=not removed),
+        "secrets": [text for owner, text in today.secret_notices(conn, tz) if owner == key],
         "edit": None if removed else forms.form_link(key),
         "usual": usual_words,
         "runs": _runs(conn, recent, tz),
@@ -205,13 +206,24 @@ def _rules(
             lines.append(_line("Not yet", f"exit codes {_listed(codes, 'and')} mean not yet"))
     lines += [
         _line("Email me", _email(job.email)),
-        {"label": "Runs", "text": job.command, "more": f"in {job.folder}"},
+        {"label": "Runs", "text": job.command, "more": _runs_more(job)},
         _line("Usual length", length),
     ]
     if editable:
         for line in lines:
             line["edit"] = forms.edit_link(job.key, line["label"])
     return lines
+
+
+def _runs_more(job: Job) -> str:
+    """Where the command runs, then the stored secrets it is given, each by the name it has in
+    the job's environment."""
+    more = f"in {job.folder}"
+    if not job.secrets:
+        return more
+    named = [f"{secret} as {env}" for env, secret in job.secrets.items()]
+    noun = "secret" if len(named) == 1 else "secrets"
+    return f"{more}, with the stored {noun} {_listed(named, 'and')}"
 
 
 def _line(label: str, text: str) -> dict[str, str]:

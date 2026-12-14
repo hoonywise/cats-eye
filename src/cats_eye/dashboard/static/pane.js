@@ -61,6 +61,7 @@ export function sync() {
   byId("pane-name").textContent = "";
   byId("pane-state").textContent = "";
   byId("pane-error").hidden = true;
+  byId("pane-secrets").hidden = true;
   byId("pane-removed").hidden = true;
   byId("pane-head-act").hidden = true;
   byId("pane-cols").hidden = true;
@@ -89,6 +90,7 @@ function drawMissing(sentence) {
   drawn = {};
   byId("pane-error").textContent = sentence;
   byId("pane-error").hidden = false;
+  byId("pane-secrets").hidden = true;
   byId("pane-removed").hidden = true;
   byId("pane-head-act").hidden = true;
   byId("pane-cols").hidden = true;
@@ -123,6 +125,7 @@ function drawPane(doc) {
   part("controls", doc.controls, drawControls);
   part("moves", [doc.moves, doc.controls.move.off], () => drawMoves(doc.moves));
   part("today", doc.today, drawToday);
+  part("secrets", doc.secrets, drawSecrets);
   part("rules", doc.rules, drawRules);
   part("edit", doc.edit, drawEdit);
   part("runs", [doc.usual, doc.runs], () => drawRuns(doc.usual, doc.runs));
@@ -197,6 +200,12 @@ function startTime() {
 function drawToday(lines) {
   byId("pane-today").replaceChildren(...lines.map((line) => make("li", "", line)));
   byId("pane-today-box").hidden = lines.length === 0;
+}
+
+// What fell back, a sentence each, as text; none, the list is hidden.
+function drawSecrets(sentences) {
+  byId("pane-secrets").replaceChildren(...sentences.map((sentence) => make("li", "", sentence)));
+  byId("pane-secrets").hidden = sentences.length === 0;
 }
 
 // "Edit job" opens the job's whole form; a job that cannot be changed (removed) has none.

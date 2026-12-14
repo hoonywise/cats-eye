@@ -3,7 +3,7 @@ from datetime import date
 
 import pytest
 
-from cats_eye import db, paths, rules, store
+from cats_eye import db, paths, rules, store, stored_secrets
 from cats_eye.clock import FakeClock, SystemClock, to_text
 from cats_eye.dashboard import app, pane
 from cats_eye.dashboard.app import TOKEN_HEADER
@@ -945,3 +945,53 @@ def test_a_drag_into_the_second_of_a_repeated_hour_is_refused_by_the_preview(hom
     asked = post(client, "/api/preview", drag("move", "b", t(1, day=fall), second)).get_json()
     assert asked["refusal"] == "that time comes twice today, and a drag can only choose the first"
     assert asked["day"] is None
+
+
+# ---------------------------------------------------------------- stored secrets
+
+
+def a_job_with_secrets(home, secrets):
+    conn = saved(home, World(job("report", name="Report refresh", secrets=secrets), start=local(7)))
+    store.put_stored_secret(
+        conn,
+        stored_secrets.Secret("report-token", True, r"C:\work\reports\.env", "REPORT_TOKEN"),
+    )
+    return conn
+
+
+def runs_line(doc):
+    return next(line for line in doc["rules"] if line["label"] == "Runs")
+
+
+def test_the_runs_line_names_the_jobs_secrets(home):
+    conn = a_job_with_secrets(home, {"REPORT_TOKEN": "report-token"})
+    doc = pane.document(conn, "report", local(9), LA, live=True)
+    assert doc is not None
+    assert runs_line(doc)["more"] == "in ., with the stored secret report-token as REPORT_TOKEN"
+    many = {"A": "a", "B": "b", "C": "c"}
+    conn = a_job_with_secrets(home, many)
+    doc = pane.document(conn, "report", local(9), LA, live=True)
+    assert doc is not None
+    assert runs_line(doc)["more"] == "in ., with the stored secrets a as A, b as B and c as C"
+
+
+def test_a_jobs_fallback_sentence_is_on_its_pane(home):
+    conn = a_job_with_secrets(home, {"REPORT_TOKEN": "report-token"})
+    one = stored_secrets.Given(
+        "REPORT_TOKEN", "report-token", stored_secrets.FILE, "it has no kept copy here", "line"
+    )
+    store.record_secret_uses(conn, "report", [one], local(8, 45), None)
+    doc = pane.document(conn, "report", local(9), LA, live=True)
+    assert doc is not None
+    assert doc["secrets"] == [
+        "Report refresh did not get the kept copy of report-token when it last started "
+        "(Tue Dec 8, 8:45 AM); it used the file."
+    ]
+
+
+def test_a_job_without_secrets_has_none_on_its_pane(home):
+    conn = morning_in_the_database(home)
+    doc = pane.document(conn, "publish", local(9, 30), LA, live=True)
+    assert doc is not None
+    assert doc["secrets"] == []
+    assert "stored secret" not in runs_line(doc)["more"]

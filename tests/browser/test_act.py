@@ -4,13 +4,14 @@ with its controls, and the dialog that says what a control would do before it is
 import re
 from collections.abc import Callable
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 import pytest
 
-from cats_eye import db
+from cats_eye import db, store, stored_secrets
 from cats_eye.dashboard.app import FAILED
 from tests.builders import World, after, at, job, local
 from tests.cli_helpers import ended_elsewhere, removed, saved
@@ -935,3 +936,35 @@ def test_a_request_that_got_no_answer_in_time_says_the_change_may_be_made(served
     expect(page.locator("#ask-unsure")).to_have_text(UNSURE, timeout=6000)
     expect(page.locator("#ask-failed")).to_be_hidden()
     assert held
+
+
+def test_a_secret_notice_is_on_the_home_page_and_the_pane(served, page):
+    url, _, home = served
+    sentence = (
+        "Download did not get the kept copy of report-token when it last started "
+        "(Tue Dec 8, 8:45 AM); it used the file."
+    )
+    with closing(db.connect(home)) as conn:
+        was = store.get_job(conn, "download")
+        assert was is not None
+        state = store.load_state(conn, local(9, 30))
+        named = replace(was, secrets={"REPORT_TOKEN": "report-token"})
+        with db.transaction(conn):
+            store.save_state(
+                conn, state, replace(state, jobs={**state.jobs, "download": named}), local(9, 30)
+            )
+        store.put_stored_secret(
+            conn,
+            stored_secrets.Secret("report-token", True, r"C:\work\reports\.env", "REPORT_TOKEN"),
+        )
+        one = stored_secrets.Given(
+            "REPORT_TOKEN", "report-token", stored_secrets.FILE, "it has no kept copy here", "x"
+        )
+        store.record_secret_uses(conn, "download", [one], local(8, 45), None)
+    page.goto(url)
+    expect(page.locator("#notices")).to_contain_text(sentence)
+    page.click(".ce-row[data-job=download] .ce-name")
+    expect(page.locator("#pane-secrets")).to_be_visible()
+    expect(page.locator("#pane-secrets")).to_have_text(sentence)
+    page.click("#pane-back")
+    expect(page.locator("#pane-secrets")).to_be_hidden()
