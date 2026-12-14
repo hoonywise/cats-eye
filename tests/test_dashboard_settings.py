@@ -1,7 +1,10 @@
 """The settings page's routes: the mail settings with the password in the password store, a test
-email, the shared things, and doctor's checks."""
+email, the shared things, the stored secrets (their states read within a time limit, their values
+sent one way only, the keys of a file), and doctor's checks."""
 
 import smtplib
+import threading
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -517,10 +520,11 @@ def test_the_keys_route_names_any_other_failure_by_its_kind_only(home, monkeypat
     assert "one-value" not in dashboard_log(home)
 
 
-@pytest.mark.parametrize("path", [None, 3, ["x"]])
-def test_the_keys_route_wants_a_path_that_is_text(home, path):
-    answer = post(client_for(home), SECRETS + "/keys", {"path": path})
-    assert answer.status_code == 400 and "error" in answer.get_json()
+@pytest.mark.parametrize("body", [{"path": None}, {"path": 3}, {"path": ["x"]}, {}, ["/x/.env"]])
+def test_the_keys_route_wants_a_path_that_is_text(home, body):
+    answer = post(client_for(home), SECRETS + "/keys", body)
+    assert answer.status_code == 400
+    assert answer.get_json() == {"error": "The keys cannot be read: no path was given."}
 
 
 BAD_BODIES = [
@@ -559,3 +563,108 @@ def test_a_failure_while_changing_logs_no_value(home, fake_keyring, monkeypatch)
     body = {"act": "set", "name": "report-token", "value": "tok-123"}
     assert post(client_for(home), SECRETS, body).status_code == 500
     assert "tok-123" not in dashboard_log(home)
+
+
+# ---------------------------------------------------------------- states that do not answer
+
+SHORT_S = 0.05  # the time limit these tests give the settings document
+
+
+@pytest.mark.parametrize(
+    "reader, keep, field, late, answered",
+    [
+        ("kept_state", True, "kept", "did not answer within 0.05 seconds", "stored"),
+        ("file_state", False, "found", "the file did not answer within 0.05 seconds", "found"),
+    ],
+)
+def test_a_state_that_does_not_answer_is_said_and_read_only_once(
+    home, fake_keyring, monkeypatch, tmp_path, reader, keep, field, late, answered
+):
+    """A file on a share that does not answer, or a password store waiting on a dialog: the
+    document answers within its time limit all the same, and asking again while that read still
+    hangs starts no second read, so a page that keeps asking never ties up more threads."""
+    file = None if keep else str(tmp_path / "reports" / ".env")
+    with closing(db.connect(home)) as conn:
+        store.put_stored_secret(
+            conn, stored_secrets.Secret("report-token", keep, file, None if keep else "TOKEN")
+        )
+    release = threading.Event()
+    reads: list[str] = []
+
+    def hangs(secret):
+        reads.append(secret.name)
+        release.wait(30)  # bounded, so a failing test never hangs the run
+        return answered
+
+    monkeypatch.setattr(stored_secrets, reader, hangs)
+    app = app_for(home)
+    assert app.config["SECRET_STATES_WAIT_S"] == 5
+    app.config["SECRET_STATES_WAIT_S"] = SHORT_S
+    client = client_of(app)
+    try:
+        for _ in range(2):
+            began = time.monotonic()
+            (one,) = secrets_of(client)
+            assert time.monotonic() - began < 5
+            assert one[field] == late
+        assert reads == ["report-token"]  # the second document started no second read
+    finally:
+        release.set()
+    app.config["SECRET_STATES_WAIT_S"] = 5
+    assert secrets_of(client)[0][field] == answered
+
+
+def test_a_state_read_meanwhile_for_another_file_is_not_given_for_the_new_one(
+    home, fake_keyring, monkeypatch, tmp_path
+):
+    """The file was changed while a read of the old one still hangs: the old one's answer is not
+    the new one's state, and no second read is started."""
+    old, new = str(tmp_path / "old.env"), str(tmp_path / "new.env")
+    with closing(db.connect(home)) as conn:
+        store.put_stored_secret(conn, stored_secrets.Secret("report-token", False, old, "TOKEN"))
+    release = threading.Event()
+    reads: list[str | None] = []
+
+    def hangs(secret):
+        reads.append(secret.file)
+        release.wait(30)
+        return "found"
+
+    monkeypatch.setattr(stored_secrets, "file_state", hangs)
+    app = app_for(home)
+    app.config["SECRET_STATES_WAIT_S"] = SHORT_S
+    client = client_of(app)
+    try:
+        assert secrets_of(client)[0]["found"] == "the file did not answer within 0.05 seconds"
+        with closing(db.connect(home)) as conn:
+            store.put_stored_secret(
+                conn, stored_secrets.Secret("report-token", False, new, "TOKEN")
+            )
+        app.config["SECRET_STATES_WAIT_S"] = 5
+        began = time.monotonic()
+        assert secrets_of(client)[0]["found"] == "the file did not answer within 5 seconds"
+        assert time.monotonic() - began < 5  # said at once: it waits for no read of its own
+        assert reads == [old]
+    finally:
+        release.set()
+
+
+def test_the_states_of_many_secrets_share_one_time_limit(home, fake_keyring, monkeypatch, tmp_path):
+    """Each secret's file is read at the same time as the others: three that hang take one time
+    limit, not three."""
+    with closing(db.connect(home)) as conn:
+        for name in ("report-token", "export-key", "mail-token"):
+            secret = stored_secrets.Secret(name, False, str(tmp_path / f"{name}.env"), "TOKEN")
+            store.put_stored_secret(conn, secret)
+    release = threading.Event()
+    monkeypatch.setattr(stored_secrets, "file_state", lambda secret: release.wait(30) and "found")
+    app = app_for(home)
+    app.config["SECRET_STATES_WAIT_S"] = 1
+    client = client_of(app)
+    try:
+        began = time.monotonic()
+        found = [one["found"] for one in secrets_of(client)]
+        assert time.monotonic() - began < 2.5  # one after another would take 3
+        assert found == ["the file did not answer within 1 second"] * 3
+    finally:
+        release.set()

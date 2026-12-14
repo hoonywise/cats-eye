@@ -99,6 +99,10 @@ NOT_MAIL_SETTINGS = (
     '"password".'
 )
 NOT_A_SECRET_CHANGE = "That is not a stored secret change."
+NO_PATH = "The keys cannot be read: no path was given."
+# How long the settings document waits, in all, for the states of the stored secrets: a file on a
+# share that does not answer must not hold one of the dashboard's few threads for long.
+SECRET_STATES_WAIT_S = 5.0
 _SECRET_FIELDS = ("value", "file", "key")
 _MAIL_BODY = frozenset({"server", "port", "user", "from", "to", "password"})
 _EVERY_ANSWER = {
@@ -281,17 +285,20 @@ def _shared_document(things: dict[str, str | None], jobs: dict[str, Job]) -> lis
 
 
 def _secrets_document(
-    defined: dict[str, stored_secrets.Secret], jobs: dict[str, Job]
+    defined: dict[str, stored_secrets.Secret],
+    states: Mapping[str, tuple[str | None, str | None]],
+    jobs: dict[str, Job],
 ) -> list[dict[str, Any]]:
-    """Each stored secret with the state of its kept copy and of its file, each read on its own
-    (a kept copy never hides the file's state), and the names of the jobs that use it. No value."""
+    """Each stored secret with the state of its kept copy and of its file (`states`, each read on
+    its own: a kept copy never hides the file's state), and the names of the jobs that use it. No
+    value."""
     return [
         {
             "name": name,
-            "kept": stored_secrets.kept_state(secret),
+            "kept": states[name][0],
             "file": secret.file,
             "key": secret.file_key,
-            "found": stored_secrets.file_state(secret),
+            "found": states[name][1],
             "used_by": [job.name for job in jobs.values() if name in job.secrets.values()],
         }
         for name, secret in defined.items()
@@ -320,10 +327,12 @@ def _name(conn: sqlite3.Connection, key: str) -> str:
     return key if job is None else job.name
 
 
-def _form_reads(conn: sqlite3.Connection) -> tuple[dict[str, Job], list[str]]:
-    """The jobs that are not removed, and the keys of the shared things, read at one moment."""
+def _form_reads(conn: sqlite3.Connection) -> tuple[dict[str, Job], dict[str, list[str]]]:
+    """The jobs that are not removed, and the lists the job form offers: the keys of the shared
+    things and the names of the stored secrets; all read at one moment."""
     with store.one_reading(conn):
-        return store.jobs(conn), list(store.shared(conn))
+        offered = {"shared": list(store.shared(conn)), "secrets": list(store.stored_secrets(conn))}
+        return store.jobs(conn), offered
 
 
 def _unknown_secrets(conn: sqlite3.Connection, asked: Request) -> list[str]:
@@ -339,20 +348,14 @@ def _unknown_secrets(conn: sqlite3.Connection, asked: Request) -> list[str]:
 
 def _entry_document(conn: sqlite3.Connection, key: str) -> dict[str, Any] | None:
     """What the job form is filled from: the job's entry, the names of the other jobs (for
-    "after another job") and the keys of the shared things. None for a key that is no job, or a
-    removed one: it cannot be changed."""
-    jobs, shared = _form_reads(conn)
+    "after another job"), the keys of the shared things and the names of the stored secrets. None
+    for a key that is no job, or a removed one: it cannot be changed."""
+    jobs, offered = _form_reads(conn)
     job = jobs.get(key)
     if job is None:
         return None
     names = {other: found.name for other, found in jobs.items() if other != key}
-    return {
-        "key": key,
-        "entry": forms.entry_of(job),
-        "names": names,
-        "shared": shared,
-        "secrets": list(store.stored_secrets(conn)),
-    }
+    return {"key": key, "entry": forms.entry_of(job), "names": names, **offered}
 
 
 def _new_entry_document(conn: sqlite3.Connection, name: str) -> dict[str, Any]:
@@ -360,17 +363,11 @@ def _new_entry_document(conn: sqlite3.Connection, name: str) -> dict[str, Any]:
     (none without a name). The key made is none a job has ever had: a removed job's runs are
     kept under its key, and a new job given it would take them over."""
     with store.one_reading(conn):
-        jobs, shared = _form_reads(conn)
+        jobs, offered = _form_reads(conn)
         taken = store.job_keys(conn)
     made = forms.key_from_name(name, taken) if name.strip() else ""
     names = {key: job.name for key, job in jobs.items()}
-    return {
-        "key": made,
-        "entry": {},
-        "names": names,
-        "shared": shared,
-        "secrets": list(store.stored_secrets(conn)),
-    }
+    return {"key": made, "entry": {}, "names": names, **offered}
 
 
 def _saved_output(home: Path, kept: str) -> tuple[str, bool] | None:
@@ -410,6 +407,8 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
     app = Flask(__name__)
     app.debug = False  # never on, whatever FLASK_DEBUG says
     app.config["CHECKS"] = doctor.checks  # a test puts a stand-in here
+    app.config["SECRET_STATES_WAIT_S"] = SECRET_STATES_WAIT_S  # a test makes it short
+    secret_states = stored_secrets.States()  # the reads of the secrets' states under way
     hosts = {_named(name, port) for name in (HOST, "localhost")}
     origins = {f"http://{host}" for host in hosts}
 
@@ -709,7 +708,10 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
     @app.get("/api/settings")
     def settings_document() -> ResponseReturnValue:
         """The saved mail settings (null when mail is not set up), the shared things and who uses
-        them, and the dashboard's address."""
+        them, the stored secrets with the states of their kept copies and files and who uses
+        them, and the dashboard's address. The states are read with the database closed, within
+        `SECRET_STATES_WAIT_S` seconds in all (`stored_secrets.States`): one not read by then is
+        said not to have answered, so the page never holds a thread for long."""
         conn = db.connect(home)
         try:
             with store.one_reading(conn):
@@ -718,10 +720,11 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
                 defined = store.stored_secrets(conn)
         finally:
             conn.close()
+        states = secret_states.of(defined, within_s=app.config["SECRET_STATES_WAIT_S"])
         return {
             "mail": None if saved is None else _mail_document(saved),
             "shared": _shared_document(things, jobs),
-            "secrets": _secrets_document(defined, jobs),
+            "secrets": _secrets_document(defined, states, jobs),
             "address": address(port),
         }
 
@@ -806,7 +809,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         body = request.get_json(silent=True)
         path = body.get("path") if isinstance(body, dict) else None
         if not isinstance(path, str):
-            return {"error": NOT_A_SECRET_CHANGE}, 400
+            return {"error": NO_PATH}, 400
         path = stored_secrets.clean_path(path)
         if not stored_secrets.is_full(path):
             reason = stored_secrets.NOT_FULL

@@ -8,12 +8,14 @@ nor into a refusal: a password store that fails is named by its kind only, in th
 
 The command line and the page change them only through `change`, and say first what it will do
 with `preview`. When a job starts, `look_up_while` finds the values it is given, and `look_up`
-when its check starts: both on a thread of their own, through `give`'s rules."""
+when its check starts: both on a thread of their own, through `give`'s rules. The settings page
+reads each secret's states through `States`, within a time limit."""
 
 import contextlib
 import os
 import sqlite3
 import threading
+import time
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -285,6 +287,109 @@ def file_state(secret: Secret) -> str | None:
     except Exception as error:
         return f"the file cannot be read: {type(error).__name__}"
     return "found"
+
+
+# ---------------------------------------------------------------- the states the page shows
+
+
+class States:
+    """The states of the stored secrets' kept copies and files as the settings page shows them
+    (`kept_state`, `file_state`), each read on a thread of its own, so that the page is answered
+    within its time limit: a file on a share that does not answer, or a password store waiting on
+    a dialog, can hold a read for a long time, and the dashboard has only a few threads to answer
+    with. At most one read of each secret's kept copy, and one of its file, is under way at a
+    time: a page asked again meanwhile waits for that read, or says it did not answer, so asking
+    again and again never starts more. The threads only read; nothing waits for them at shutdown.
+    The command line uses `kept_state` and `file_state` directly: it may wait."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._reading: dict[tuple[str, str], _StateRead] = {}  # by secret name and source
+
+    def of(
+        self, defined: Mapping[str, Secret], *, within_s: float
+    ) -> dict[str, tuple[str | None, str | None]]:
+        """Each secret's kept state and file state, by name, read within `within_s` seconds in
+        all. A state not read by then is said not to have answered."""
+        deadline = time.monotonic() + within_s
+        reads = {
+            name: (self._read(secret, KEPT), self._read(secret, FILE))
+            for name, secret in defined.items()
+        }
+        late = f"{within_s:g} second{'' if within_s == 1 else 's'}"
+        return {
+            name: (
+                _state_by(kept, deadline, f"did not answer within {late}"),
+                _state_by(found, deadline, f"the file did not answer within {late}"),
+            )
+            for name, (kept, found) in reads.items()
+        }
+
+    def _read(self, secret: Secret, source: str) -> "_StateRead | None":
+        """The read of the secret's state from `source` (KEPT or FILE): the one under way, or a
+        new one. None when the secret has no such source. A read under way for the secret as it
+        was before a change is no answer for it now: it is given as one never done."""
+        if source == KEPT and not secret.keep:
+            return None
+        if source == FILE and (secret.file is None or secret.file_key is None):
+            return None
+        with self._lock:
+            under_way = self._reading.get((secret.name, source))
+            if under_way is not None:
+                return under_way if under_way.secret == secret else _StateRead.stale(secret, source)
+            read = _StateRead(secret, source)
+            self._reading[(secret.name, source)] = read
+        threading.Thread(
+            target=read.work, args=(self._ended,), name="secret-state", daemon=True
+        ).start()
+        return read
+
+    def _ended(self, read: "_StateRead") -> None:
+        with self._lock:
+            if self._reading.get((read.secret.name, read.source)) is read:
+                del self._reading[(read.secret.name, read.source)]
+
+
+class _StateRead:
+    """One read of a secret's state from one source. `done` is set once `state` holds it. A
+    stale one stands for a read that cannot be waited for: it is never done."""
+
+    def __init__(self, secret: Secret, source: str) -> None:
+        self.secret = secret
+        self.source = source
+        self.is_stale = False
+        self.state: str | None = None
+        self.done = threading.Event()
+
+    @classmethod
+    def stale(cls, secret: Secret, source: str) -> "_StateRead":
+        read = cls(secret, source)
+        read.is_stale = True
+        return read
+
+    def work(self, ended: Callable[["_StateRead"], None]) -> None:
+        try:
+            self.state = kept_state(self.secret) if self.source == KEPT else file_state(self.secret)
+        except Exception as error:  # neither raises; should one, its kind only
+            kind = type(error).__name__
+            self.state = (
+                f"cannot be read ({kind})"
+                if self.source == KEPT
+                else f"the file cannot be read: {kind}"
+            )
+        finally:
+            self.done.set()
+            ended(self)
+
+
+def _state_by(read: _StateRead | None, deadline: float, late: str) -> str | None:
+    """The state `read` gives by `deadline` (a `time.monotonic` moment), else `late`; None when
+    there is no read. A read of an older form of the secret is not waited for."""
+    if read is None:
+        return None
+    if read.is_stale or not read.done.wait(max(0.0, deadline - time.monotonic())):
+        return late
+    return read.state
 
 
 # ---------------------------------------------------------------- giving the values at start
