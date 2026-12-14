@@ -665,5 +665,17 @@ def test_each_stored_secret_a_job_uses_has_a_line(
     assert not any("not-shown" in r.text for r in lines)
 
 
+def test_a_secret_one_job_names_that_is_not_set_up_reads_right(
+    home: Path, fake_keyring: FakeKeyring
+) -> None:
+    w = World(job("report", name="Report refresh", secrets={"D": "ghost"}), start=local(7))
+    saved(home, w).close()
+    assert secret_lines(home) == [
+        doctor.Result(
+            "warn", "Stored secret ghost: Report refresh refers to it, but it is not set up here"
+        )
+    ]
+
+
 def test_no_secret_line_when_no_job_names_one(home: Path, fake_keyring: FakeKeyring) -> None:
     assert secret_lines(home) == []

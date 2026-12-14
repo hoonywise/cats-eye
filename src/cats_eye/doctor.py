@@ -398,9 +398,9 @@ def _stored_secrets(conn: sqlite3.Connection) -> list[Result]:
         label = f"Stored secret {name}"
         _, (one,) = give({"X": name}, defined)
         if name not in defined:
-            results.append(
-                _warn(f"{label}: {', '.join(users[name])} refer to it, but it is not set up here")
-            )
+            refer = "refers" if len(users[name]) == 1 else "refer"
+            jobs = ", ".join(users[name])
+            results.append(_warn(f"{label}: {jobs} {refer} to it, but it is not set up here"))
         elif one.source == KEPT:
             results.append(_ok(f"{label}: the kept copy can be read"))
         elif one.source == FILE and one.reason is None:
