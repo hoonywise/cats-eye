@@ -965,3 +965,65 @@ def test_run_the_checks_reads_the_secrets_again(settings_served, page, tmp_path)
     expect(page.locator("#checks-list li").first).to_be_visible()
     expect(file_state).not_to_contain_text("(found)")
     expect(file_state).to_contain_text(str(env))
+
+
+def a_secret_with_a_copy_and_a_file(home: Path, tmp_path: Path) -> Path:
+    """report-token, with a kept copy and the file reports.env → A."""
+    env = tmp_path / "reports.env"
+    env.write_text("A=1\nB=2\n", encoding="utf-8")
+    with closing(db.connect(home)) as conn:
+        stored_secrets.change(
+            conn, stored_secrets.Act("set", "report-token", "tok-123", str(env), "A")
+        )
+    return env
+
+
+def test_replacing_the_copy_of_a_secret_with_a_file_leaves_its_file_alone(
+    settings_served, page, tmp_path
+):
+    a_secret_with_a_copy_and_a_file(settings_served.home, tmp_path)
+    page.goto(f"{settings_served.url}/settings")
+    row = page.locator("#secrets-list tr[data-name=report-token]")
+    row.get_by_role("button", name="Replace copy").click()
+    page.fill("#se-value", "tok-456")
+    page.locator("#se-save").click()
+    dialog = page.locator("dialog[open]")
+    expect(dialog.locator("#ask-lines li")).to_have_text(
+        ["The kept copy of report-token will be replaced."]
+    )
+    dialog.get_by_role("button", name="Do it").click()
+    expect(dialog.locator(".ce-outcome li")).to_have_text(
+        ["The kept copy of report-token is saved."]
+    )
+
+
+def test_a_changed_path_lets_go_of_the_old_files_key(settings_served, page, page_errors, tmp_path):
+    """The key chosen was read from the file before: a new path cannot be saved with it."""
+    a_secret_with_a_copy_and_a_file(settings_served.home, tmp_path)
+    page.goto(f"{settings_served.url}/settings")
+    row = page.locator("#secrets-list tr[data-name=report-token]")
+    row.get_by_role("button", name="Change file").click()
+    expect(page.locator("#se-key option")).to_have_text(["A"])
+    page.fill("#se-file", str(tmp_path / "missing.env"))
+    expect(page.locator("#se-key option")).to_have_count(0)
+    page.get_by_role("button", name="Read its keys").click()
+    expect(page.locator("#se-keys-error")).to_be_visible()
+    assert page_errors and all("400" in error for error in page_errors)  # the refusal
+    page_errors.clear()
+    page.fill("#se-file", str(tmp_path / "other.env"))
+    expect(page.locator("#se-keys-error")).to_be_hidden()
+    page.locator("#se-save").click()
+    expect(page.locator("dialog[open] #ask-refusal")).to_have_text(
+        "Not possible: a file needs the key to read in it."
+    )
+
+
+def test_a_value_is_emptied_after_a_refused_save(settings_served, page, tmp_path):
+    page.goto(f"{settings_served.url}/settings")
+    add_secret(page, "report-token", value="tok-123", file=str(tmp_path / "reports.env"))
+    page.locator("#se-save").click()
+    expect(page.locator("dialog[open] #ask-refusal")).to_have_text(
+        "Not possible: a file needs the key to read in it."
+    )
+    page.locator("dialog[open]").get_by_role("button", name="Close").click()
+    expect(page.locator("#se-value")).to_have_value("")

@@ -34,6 +34,7 @@ const MAIL_FIELDS = [
 
 let doc = null; // the settings document, once it has come
 let mailBusy = false; // a Save or a Send a test is under way
+let editing = null; // the secret whose row opened the editor, as it was drawn; null for a new one
 
 function byId(id) {
   return document.getElementById(id);
@@ -249,6 +250,7 @@ function drawSecrets(secrets) {
 
 // The editor as it is for a new secret.
 function resetEditor() {
+  editing = null;
   byId("se-name").value = "";
   byId("se-name").readOnly = false;
   byId("se-value").value = "";
@@ -261,6 +263,7 @@ function resetEditor() {
 // The editor opened on `secret` (a new one when null), with the focus on `focus`.
 function openEditor(secret, focus) {
   resetEditor();
+  editing = secret;
   if (secret !== null) {
     byId("se-name").value = secret.name;
     byId("se-name").readOnly = true;
@@ -315,14 +318,17 @@ function secretAct(button, secret, act) {
   else changeSecret(button.textContent, secret.name, { act, name: secret.name });
 }
 
-// The editor's fields as the request to send, without the value, and what the preview is sent: the
-// same without it, saying one will come. Nothing empty is sent.
+// The editor's fields as the request to send, without the value, and whether a value will go with
+// it. Nothing empty is sent, nor the file and key of the row the editor was opened from when they
+// are as it has them: Replace copy changes only the copy.
 function editedSecret() {
   const body = { act: "set", name: byId("se-name").value.trim() };
   const file = byId("se-file").value.trim();
-  if (file !== "") {
+  const key = byId("se-key").value;
+  const unchanged = editing !== null && file === editing.file && key === editing.key;
+  if (file !== "" && !unchanged) {
     body.file = file;
-    if (byId("se-key").value !== "") body.key = byId("se-key").value;
+    if (key !== "") body.key = key;
   }
   const withValue = byId("se-value").value !== "";
   return { body, withValue };
@@ -375,9 +381,11 @@ async function runChecks() {
 
 // ---------------------------------------------------------------- opening
 
-// The secrets drawn again from a new document, as the checks have just looked at the files.
+// The secrets drawn again from a new document, as the checks have just looked at the files; the
+// rest of the page is left as it is. Before the page has opened there is nothing to draw again.
 async function refreshSecrets() {
-  doc = await get("/api/settings");
+  if (doc === null) return;
+  doc.secrets = (await get("/api/settings")).secrets;
   drawSecrets(doc.secrets);
 }
 
@@ -417,6 +425,11 @@ byId("mail-test").addEventListener("click", testMail);
 byId("shared-add").addEventListener("submit", addShared);
 byId("secret-edit").addEventListener("submit", saveSecret);
 byId("se-read-keys").addEventListener("click", readKeys);
+// A path changed is another file: the keys read from the one before are no longer its own.
+byId("se-file").addEventListener("input", () => {
+  byId("se-key").replaceChildren();
+  sayError("se-keys-error", null);
+});
 byId("se-cancel").addEventListener("click", resetEditor);
 byId("checks-run").addEventListener("click", runChecks);
 openPage();
