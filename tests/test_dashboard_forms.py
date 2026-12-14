@@ -213,6 +213,26 @@ def test_a_secret_named_twice_is_one_mistake(home, tmp_path, fake_keyring):
     assert asked == {"refusal": mistake, "mistakes": [mistake], "lines": []}
 
 
+@pytest.mark.parametrize("typed", ["Report_Token", ""])
+def test_a_secret_name_that_cannot_be_one_is_refused_in_the_rules_words(
+    home, tmp_path, fake_keyring, typed
+):
+    """A name no stored secret can have is not sent to the settings page, which would refuse it
+    too: the rules say what a name must be."""
+    conn = morning_in_the_database(home)
+    stored_secrets.change(conn, stored_secrets.Act("set", "report-token", "tok-123", None, None))
+    conn.close()
+    entry = {
+        "name": "Report",
+        "command": "true",
+        "folder": str(tmp_path),
+        "secrets": {"REPORT_TOKEN": typed},
+    }
+    mistake = 'report: secrets "REPORT_TOKEN" must name a stored secret, like report-token'
+    asked = post(client_for(home), "/api/preview", save(entry)).get_json()
+    assert asked["refusal"] == mistake
+
+
 @pytest.mark.parametrize("path", ["/api/preview", "/api/requests"])
 def test_a_new_time_from_now_on_keeps_a_secret_not_set_up_here(home, fake_keyring, path):
     """A drag's "From now on" saves the job with only its time changed: a secret the job names

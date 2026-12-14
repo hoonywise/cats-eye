@@ -15,7 +15,7 @@ from datetime import datetime, time, tzinfo
 from typing import Any
 
 from cats_eye import durations, rules, times
-from cats_eye.model import Check, Job, Request, State
+from cats_eye.model import SECRET_NAME, Check, Job, Request, State
 
 FOLDER_MISSING = "The folder does not exist on this PC: {folder}"
 SECRET_UNKNOWN = '"{name}" is not set up here; add it on the settings page first'
@@ -86,12 +86,15 @@ def folder_warning(entry: Mapping[str, Any]) -> str | None:
 
 def unknown_secrets(entry: Mapping[str, Any], defined: Collection[str]) -> list[str]:
     """One mistake for each secret name the entry gives the job that is not `defined`, each name
-    once, in order of name. An entry whose secrets are not a mapping has none to check: the
-    rules refuse it."""
+    once, in order of name. An entry whose secrets are not a mapping has none to check, nor a
+    name no stored secret can have (empty, or `Report_Token`): the rules refuse those, saying
+    what a name must be, where this would send the owner to add one the settings page refuses."""
     given = entry.get("secrets")
     if not isinstance(given, Mapping):
         return []
-    names = sorted({name for name in given.values() if isinstance(name, str)})
+    names = sorted(
+        {name for name in given.values() if isinstance(name, str) and SECRET_NAME.fullmatch(name)}
+    )
     return [SECRET_UNKNOWN.format(name=name) for name in names if name not in defined]
 
 
