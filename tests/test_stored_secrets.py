@@ -1,13 +1,15 @@
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
 import keyring
 import pytest
 
-from cats_eye import db, secrets, store, stored_secrets
+from cats_eye import db, secret_files, secrets, store, stored_secrets
 from cats_eye.clock import utc
 from cats_eye.model import Job, State
 from cats_eye.secret_files import FileProblem
@@ -24,10 +26,14 @@ from cats_eye.stored_secrets import (
     environment,
     give,
     item,
+    look_up,
+    look_up_while,
+    output_lines,
     preview,
 )
 from tests.builders import job
 from tests.conftest import FakeKeyring, RaisingKeyring
+from tests.helpers import wait_until
 
 ITEM = ("cats-eye", "secret:report-token")
 NOW = utc(2026, 12, 13, 16)
@@ -797,6 +803,150 @@ def test_on_windows_a_given_name_replaces_the_inherited_one_in_any_case():
         **base,
         "report_token": "tok-123",
     }
+
+
+# ---------------------------------------------------------------- looking them up as a job starts
+
+TWO = {"REPORT_TOKEN": "report-token", "OTHER": "other-token"}
+
+
+def _two_filed(home: Path, tmp_path: Path) -> Path:
+    """report-token and other-token, each read from its own key of one .env file; the file."""
+    env_file = tmp_path / "reports" / ".env"
+    env_file.parent.mkdir()
+    env_file.write_text("REPORT_TOKEN=from-file\nOTHER_TOKEN=other-from-file\n")
+    conn = conn_for(home)
+    try:
+        store.put_stored_secret(conn, Secret("report-token", False, str(env_file), "REPORT_TOKEN"))
+        store.put_stored_secret(conn, Secret("other-token", False, str(env_file), "OTHER_TOKEN"))
+    finally:
+        conn.close()
+    return env_file
+
+
+def test_a_lookup_gives_the_values_the_lines_and_the_names_to_take_out(home: Path, tmp_path):
+    env_file = _two_filed(home, tmp_path)
+    found = look_up(home, {**TWO, "THIRD": "third-token"}, within_s=10)
+    assert found.values == {"REPORT_TOKEN": "from-file", "OTHER": "other-from-file"}
+    assert [(one.env_name, one.source) for one in found.given] == [
+        ("REPORT_TOKEN", FILE),
+        ("OTHER", FILE),
+        ("THIRD", UNKNOWN),
+    ]
+    assert found.given[0].line == f"cats-eye: REPORT_TOKEN comes from the file {env_file}."
+    assert found.drop == ("THIRD",) and found.trouble is None
+    assert "from-file" not in repr(found)
+
+
+def test_a_lookup_that_takes_too_long_gives_what_it_found_and_says_why_not_the_rest(
+    home: Path, tmp_path, monkeypatch
+):
+    """The scheduler waits only so long for a check's values (a file on a share that does not
+    answer): an entry still being looked up then is not given, and the lookup ends on its own."""
+    _two_filed(home, tmp_path)
+    real = secret_files.read
+    release = threading.Event()
+
+    def stuck_on_other(path: str, key: str) -> str:
+        if key == "OTHER_TOKEN":
+            release.wait(10)
+        return real(path, key)
+
+    monkeypatch.setattr(secret_files, "read", stuck_on_other)
+    try:
+        began = time.monotonic()
+        found = look_up(home, TWO, within_s=0.3)
+        took = time.monotonic() - began
+    finally:
+        release.set()
+    late = "looking it up took longer than 0.3 seconds"
+    assert took < 5
+    assert found.values == {"REPORT_TOKEN": "from-file"}
+    assert [(one.env_name, one.source, one.reason) for one in found.given] == [
+        ("REPORT_TOKEN", FILE, None),
+        ("OTHER", NONE, late),
+    ]
+    assert found.given[1].line == f"cats-eye: OTHER was not given: {late}."
+    assert found.drop == ("OTHER",)
+    assert found.trouble == "looking them up took longer than 0.3 seconds"
+
+
+def test_stored_secrets_that_cannot_be_read_are_each_not_given_for_that_reason(
+    home: Path, monkeypatch
+):
+    """Not "there is no stored secret here", which would be false: the reason names the read
+    that failed, by its kind."""
+
+    def broken(conn: sqlite3.Connection) -> dict[str, Secret]:
+        raise sqlite3.OperationalError("disk I/O error at tok-123")
+
+    monkeypatch.setattr(store, "stored_secrets", broken)
+    found = look_up(home, TWO, within_s=10)
+    reason = "the stored secrets could not be read here: OperationalError"
+    assert found.values == {} and found.drop == ("REPORT_TOKEN", "OTHER")
+    assert [(one.source, one.reason, one.line) for one in found.given] == [
+        (NONE, reason, f"cats-eye: REPORT_TOKEN was not given: {reason}."),
+        (NONE, reason, f"cats-eye: OTHER was not given: {reason}."),
+    ]
+    assert found.trouble == "the stored secrets could not be read (OperationalError)"
+
+
+def test_a_lookup_while_asks_to_go_on_first_and_at_each_step(home: Path, tmp_path, monkeypatch):
+    """The runner keeps its heartbeat going and looks for a stop request while it waits."""
+    _two_filed(home, tmp_path)
+    real = secret_files.read
+    asked: list[bool] = []
+
+    def slow(path: str, key: str) -> str:
+        wait_until(lambda: len(asked) >= 3, seconds=10)
+        return real(path, key)
+
+    def go_on() -> bool:
+        asked.append(True)
+        return True
+
+    monkeypatch.setattr(secret_files, "read", slow)
+    found = look_up_while(home, TWO, go_on, every_s=0.02)
+    assert found is not None
+    assert found.values == {"REPORT_TOKEN": "from-file", "OTHER": "other-from-file"}
+    assert len(asked) >= 3
+
+
+def test_a_lookup_while_gives_none_as_soon_as_it_is_not_to_go_on(home: Path, tmp_path, monkeypatch):
+    _two_filed(home, tmp_path)
+    real = secret_files.read
+    release = threading.Event()
+
+    def stuck(path: str, key: str) -> str:
+        release.wait(10)
+        return real(path, key)
+
+    monkeypatch.setattr(secret_files, "read", stuck)
+    answers = iter([True, True, False])
+    try:
+        assert look_up_while(home, TWO, lambda: next(answers), every_s=0.02) is None
+    finally:
+        release.set()
+
+
+def test_a_lookup_while_not_to_go_on_from_the_first_reads_nothing(home: Path, monkeypatch):
+    read = threading.Event()
+
+    def counted(conn: sqlite3.Connection) -> dict[str, Secret]:
+        read.set()
+        return {}
+
+    monkeypatch.setattr(store, "stored_secrets", counted)
+    assert look_up_while(home, TWO, lambda: False, every_s=0.02) is None
+    assert not read.wait(0.3)
+
+
+def test_the_lines_are_written_whatever_they_hold():
+    """A line that cannot be UTF-8 (a lone surrogate) is written escaped: writing it never fails,
+    so neither the job nor its check is held back by it."""
+    given = [Given("A", "a-token", NONE, "x", "cats-eye: A was not given: \udc80.")]
+    assert output_lines(given) == b"cats-eye: A was not given: \\udc80.\n"
+    assert output_lines([]) == b""
 
 
 @pytest.mark.parametrize("module", ["stored_secrets", "jobsfile", "store", "runner", "scheduler"])

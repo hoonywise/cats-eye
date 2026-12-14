@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from cats_eye import db, proc, runner, store, stored_secrets
+from cats_eye import db, proc, runner, store
 from cats_eye.clock import SystemClock
 from cats_eye.model import Job, Run, RunState, State
 from cats_eye.stored_secrets import Act, Secret, change
@@ -241,9 +241,9 @@ def test_an_inherited_value_of_the_same_name_is_not_passed_on(
 def test_stored_secrets_that_cannot_be_read_are_not_given_and_the_job_starts(
     home, fake_keyring: FakeKeyring, monkeypatch
 ):
-    """A database error reading what the stored secrets are is read as none set up here: each
-    is not given, its inherited name is taken out, and the job starts (spec 5.4). The error is
-    logged by its kind."""
+    """A database error reading what the stored secrets are: each is not given, for that reason
+    (not "there is no stored secret here", which would be false), its inherited name is taken
+    out, and the job starts (spec 5.4). The error is logged by its kind."""
     monkeypatch.setenv("REPORT_TOKEN", "other-tool")
 
     def broken(conn):
@@ -252,11 +252,14 @@ def test_stored_secrets_that_cannot_be_read_are_not_given_and_the_job_starts(
     monkeypatch.setattr(store, "stored_secrets", broken)
     run = ran(home, token_job())
     (one,) = tries_of(home, run.id)
+    reason = "the stored secrets could not be read here: OperationalError"
     assert run.state == "succeeded" and (one.exit_code, one.result) == (0, "succeeded")
     assert output_of(home, run).splitlines() == [
-        b'cats-eye: REPORT_TOKEN was not given: there is no stored secret "report-token" here.',
+        f"cats-eye: REPORT_TOKEN was not given: {reason}.".encode(),
         b"(not set)",
     ]
+    (use,) = uses_of(home)
+    assert (use.source, use.reason) == ("none", reason)
     assert "the stored secrets could not be read (OperationalError)" in runner_log(home)
 
 
@@ -279,14 +282,14 @@ def test_a_fresh_heartbeat_is_written_before_the_secrets_are_found(
     """Finding the values can take a while (a file on a slow share), and a run is judged by its
     last heartbeat: one is written as its try starts, before they are looked for."""
     run_id = save(home, token_job(), beat_at=NOW - timedelta(minutes=5))
-    real = stored_secrets.give
+    real = store.stored_secrets
     beats: list[datetime | None] = []
 
-    def give(*args, **kwargs):
+    def read(conn):
         beats.append(stored(home, run_id).beat_at)
-        return real(*args, **kwargs)
+        return real(conn)
 
-    monkeypatch.setattr(stored_secrets, "give", give)
+    monkeypatch.setattr(store, "stored_secrets", read)
     assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 0
     (one,) = tries_of(home, run_id)
     (beat,) = beats
@@ -312,12 +315,135 @@ def test_a_run_found_moved_on_by_that_heartbeat_is_never_started(
         raise AssertionError("not to be called")
 
     monkeypatch.setattr(store, "beat_run", interrupted_first)
-    monkeypatch.setattr(stored_secrets, "give", never)
+    monkeypatch.setattr(store, "stored_secrets", never)
     monkeypatch.setattr(proc.Child, "start", never)
     assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 0
     (one,) = tries_of(home, run_id)
     assert stored(home, run_id).state == "interrupted"
     assert one.result == "interrupted" and one.ended_at is not None
+
+
+def keep_token(home: Path) -> None:
+    """Keep a copy of report-token, tok-123, in the test's password store."""
+    conn = db.connect(home)
+    try:
+        change(conn, Act("set", "report-token", value="tok-123"))
+    finally:
+        conn.close()
+
+
+def beats_counted(monkeypatch) -> list[bool]:
+    """One entry for each heartbeat the runner writes from here on."""
+    real = store.beat_run
+    beats: list[bool] = []
+
+    def counted(*args, **kwargs):
+        beats.append(True)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "beat_run", counted)
+    return beats
+
+
+def test_a_slow_lookup_keeps_the_heartbeat_going_and_the_job_runs_to_its_end(
+    home, fake_keyring: FakeKeyring, monkeypatch
+):
+    """A file on a share that does not answer, or a password store waiting on a dialog, can hold
+    the values back for longer than a run may go without a heartbeat: the runner keeps beating
+    while it waits, and the job then runs."""
+    keep_token(home)
+    beats = beats_counted(monkeypatch)
+    real = fake_keyring.get_password
+    during: list[int] = []
+
+    def slow(service: str, username: str) -> str | None:
+        before = len(beats)
+        wait_until(lambda: len(beats) >= before + 3, seconds=5)
+        during.append(len(beats) - before)
+        return real(service, username)
+
+    monkeypatch.setattr(fake_keyring, "get_password", slow)
+    run_id = save(home, token_job())
+    assert runner.run(home, run_id, Stepping(NOW), poll_every=0.05, beat_every=0.1) == 0
+    run = stored(home, run_id)
+    assert run.state == "succeeded" and output_of(home, run).splitlines()[-1] == b"tok-123"
+    assert during and during[0] >= 3
+
+
+def test_a_stop_asked_while_the_secrets_are_looked_up_ends_the_try_unstarted(
+    home, fake_keyring: FakeKeyring, monkeypatch
+):
+    """The owner stops the run while its password store waits on a dialog: the command is never
+    started, and the try ends stopped, as a stop asked before it began ends it."""
+    keep_token(home)
+    run_id = save(home, token_job())
+    release = threading.Event()
+    real_get = fake_keyring.get_password
+
+    def stopped_meanwhile(service: str, username: str) -> str | None:
+        conn = db.connect(home)
+        try:
+            conn.execute("UPDATE runs SET stop_requested = 1 WHERE id = ?", (run_id,))
+        finally:
+            conn.close()
+        release.wait(3)
+        return real_get(service, username)
+
+    real_start = proc.Child.start
+    starts = []
+
+    def counted(*args, **kwargs):
+        starts.append(args)
+        return real_start(*args, **kwargs)
+
+    monkeypatch.setattr(fake_keyring, "get_password", stopped_meanwhile)
+    monkeypatch.setattr(proc.Child, "start", counted)
+    try:
+        assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 0
+    finally:
+        release.set()
+    run = stored(home, run_id)
+    (one,) = tries_of(home, run_id)
+    assert starts == []
+    assert run.state == "stopped" and (one.exit_code, one.result) == (None, "stopped")
+
+
+def test_the_time_limit_counts_from_the_commands_start_not_from_the_lookup(
+    home, fake_keyring: FakeKeyring, monkeypatch
+):
+    keep_token(home)
+    seconds = [0.0]
+    real = fake_keyring.get_password
+
+    def slow(service: str, username: str) -> str | None:
+        seconds[0] += 1000  # the lookup alone takes longer than the job may run
+        return real(service, username)
+
+    monkeypatch.setattr(fake_keyring, "get_password", slow)
+    a_job = replace(token_job(), command=script("sleep_then_exit.py", 0.5, 0), too_long_s=60)
+    run_id = save(home, a_job)
+    code = runner.run(home, run_id, SystemClock(), poll_every=0.05, monotonic=lambda: seconds[0])
+    assert code == 0 and stored(home, run_id).state == "succeeded"
+
+
+def test_a_job_without_secrets_does_no_more_than_before_stored_secrets(home, monkeypatch):
+    """No heartbeat before its command, no read of the stored secrets and no record: only the
+    heartbeat its command's watch begins with."""
+    beats = beats_counted(monkeypatch)
+    touched: list[str] = []
+
+    def read(conn):
+        touched.append("read")
+        return {}
+
+    def record(*args, **kwargs):
+        touched.append("record")
+
+    monkeypatch.setattr(store, "stored_secrets", read)
+    monkeypatch.setattr(store, "record_secret_uses", record)
+    run = ran(home, job("a", command=script("exit_with.py", 0)))
+    assert run.state == "succeeded"
+    assert touched == [] and len(beats) == 1
 
 
 def test_a_job_without_secrets_writes_no_secret_lines(home, fake_keyring: FakeKeyring):

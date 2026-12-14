@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -277,6 +278,113 @@ def test_a_check_is_asked_when_the_lines_about_its_secrets_cannot_be_written(
     assert check_log(home).splitlines()[:1] == [b"from-file"]
     said = (home / "logs" / "scheduler.log").read_text()
     assert "the lines about its check's secrets were not written (PermissionError)" in said
+
+
+def test_a_check_is_asked_when_the_stored_secrets_cannot_be_read(home, tmp_path, monkeypatch):
+    """Each entry is not given, for that reason, and the check is asked all the same."""
+    filed_secret(home, tmp_path)
+
+    def broken(conn):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(store, "stored_secrets", broken)  # the runner's own process is spared
+    s = checked_with_secret(home)
+    ticking(s, lambda: state_of(home, "a") == "succeeded")
+    reason = "the stored secrets could not be read here: OperationalError"
+    assert check_log(home).splitlines()[:2] == [
+        f"cats-eye: REPORT_TOKEN was not given: {reason}.".encode(),
+        b"(not set)",
+    ]
+
+
+def test_a_lookup_that_does_not_end_holds_up_neither_the_tick_nor_the_check(
+    home, tmp_path, monkeypatch
+):
+    """A secret on a share that does not answer: the scheduler waits CHECK_LOOKUP_S for the
+    check's values, then asks it without those it has not found, saying why, and leaves the
+    lookup to end on its own. The inherited value of the name is still taken out."""
+    monkeypatch.setattr(scheduler, "CHECK_LOOKUP_S", 0.5)
+    monkeypatch.setenv("REPORT_TOKEN", "other-tool")
+    filed_secret(home, tmp_path)
+    real = store.stored_secrets
+    release = threading.Event()
+
+    def stuck(conn):
+        release.wait(15)
+        return real(conn)
+
+    monkeypatch.setattr(store, "stored_secrets", stuck)  # the runner's own process is spared
+    s = checked_with_secret(home)
+    longest = 0.0
+    deadline = time.monotonic() + 20
+    try:
+        while state_of(home, "a") != "succeeded":
+            assert time.monotonic() < deadline, "the job had not run after 20 seconds"
+            began = time.monotonic()
+            s.tick()
+            longest = max(longest, time.monotonic() - began)
+            time.sleep(0.1)
+    finally:
+        release.set()
+    late = "looking it up took longer than 0.5 seconds"
+    assert longest < 5
+    assert check_log(home).splitlines()[:2] == [
+        f"cats-eye: REPORT_TOKEN was not given: {late}.".encode(),
+        b"(not set)",
+    ]
+    assert "looking them up took longer than 0.5 seconds" in log_of(home)
+
+
+def test_a_check_of_a_job_without_secrets_reads_and_records_nothing_about_them(home, monkeypatch):
+    touched: list[str] = []
+
+    def read(conn):
+        touched.append("read")
+        return {}
+
+    def record(*args, **kwargs):
+        touched.append("record")
+
+    monkeypatch.setattr(store, "stored_secrets", read)
+    monkeypatch.setattr(store, "record_secret_uses", record)
+    clk = FakeClock(local(8))
+    a = job("a", start=at("08:00"), waits_for=Check(script("exit_with.py", 0), every_s=600))
+    s = scheduler_with(home, a, clock=clk, spawn=fake_spawn)
+    s.tick()  # asks the check
+    assert (home / "output" / str(latest(home, "a").id) / "check.log").exists()
+    assert touched == []
+
+
+def test_a_checks_own_time_counts_from_after_its_lookup(home, tmp_path, monkeypatch):
+    """A lookup that took longer than a check may run does not count against the check: its
+    CHECK_LIMIT_S starts once it is asked."""
+    clk = FakeClock(local(8))
+    filed_secret(home, tmp_path)
+    real = store.stored_secrets
+
+    def slow(conn):
+        clk.advance(seconds=scheduler.CHECK_LIMIT_S + 30)
+        return real(conn)
+
+    monkeypatch.setattr(store, "stored_secrets", slow)
+    a = job(
+        "a",
+        command="x",
+        start=at("08:00"),
+        secrets={"REPORT_TOKEN": "report-token"},
+        waits_for=Check(script("sleep_then_exit.py", 1.5, 0), every_s=600),
+    )
+    s = scheduler_with(home, a, clock=clk, spawn=fake_spawn)
+    s.tick()  # asks the check, which runs for a second and a half
+    clk.advance(seconds=1)
+    s.tick()
+    deadline = time.monotonic() + 10
+    while "its check ended with code 0" not in log_of(home):
+        assert "its check was ended" not in log_of(home)
+        assert time.monotonic() < deadline, "the check had not ended after 10 seconds"
+        time.sleep(0.1)
+        s.tick()
+    assert state_of(home, "a") in ("waiting_turn", "running")
 
 
 def test_a_check_that_passed_since_the_last_tick_still_counts(home):

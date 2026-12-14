@@ -49,6 +49,8 @@ STALE_AFTER_S = 60
 BEAT_EVERY_S = 5
 SELFCHECK_EVERY = timedelta(hours=1)
 CHECK_LIMIT_S = 60  # a check still going after this long is ended, and counts as "not yet"
+# The longest a tick waits for a check's stored secrets; one not found by then is not given.
+CHECK_LOOKUP_S = 10
 PROBLEM = "scheduler.problem"  # the setting that says the scheduler cannot decide; else unset
 ERROR_ALERTED_AT = "scheduler.alerted_at"  # the moment of the last scheduler_error alert
 ERROR_ALERT_EVERY = timedelta(hours=1)  # a scheduler_error alert at most this often
@@ -173,7 +175,11 @@ def _settled(
 
 @dataclass(frozen=True)
 class _CheckGoing:
+    """A check in progress: the tick that asked it, and when it started, once its stored secrets
+    were looked up. Its CHECK_LIMIT_S counts from the start."""
+
     child: proc.Child
+    asked_at: datetime
     started_at: datetime
 
 
@@ -542,34 +548,20 @@ class Scheduler:
         folder = paths.output_dir(self.home, run_id)
         folder.mkdir(parents=True, exist_ok=True)
         output = folder / "check.log"
-        # The job's stored secrets, as its command gets them (runner._run), said before each ask.
-        # The check is asked whatever becomes of the record and the lines: the rules have already
-        # moved its next ask on by its interval.
-        values, given = stored_secrets.give(job.secrets, store.stored_secrets(self.conn))
-        try:
-            store.record_secret_uses(self.conn, job.key, given, now, run_id)
-        except sqlite3.Error as error:
-            self.log.warning(
-                "run %s: the record of its check's secrets was not written (%s)",
-                run_id,
-                type(error).__name__,
-            )
-        if given:
-            try:
-                with open(output, "ab") as out:
-                    out.write("".join(f"{one.line}\n" for one in given).encode())
-            except OSError as error:
-                self.log.warning(
-                    "run %s: the lines about its check's secrets were not written (%s)",
-                    run_id,
-                    type(error).__name__,
-                )
-        not_given = [name for name in job.secrets if name not in values]
+        # The job's stored secrets, as its command gets them (runner._run), said before each ask,
+        # never waited for longer than CHECK_LOOKUP_S: the tick must go on. The check is asked
+        # whatever becomes of the record and the lines: the rules have already moved its next ask
+        # on by its interval.
+        found, started = stored_secrets.NOTHING, now
+        if job.secrets:
+            found = stored_secrets.look_up(self.home, job.secrets, within_s=CHECK_LOOKUP_S)
+            self._say_check_secrets(run_id, job.key, found, now, output)
+            started = self.clock.now()  # its CHECK_LIMIT_S counts from here
         try:
             child = proc.Child.start(
                 job.waits_for.command,
                 cwd=job.folder,
-                env=stored_secrets.environment(os.environ, {**job.env, **values}, not_given),
+                env=stored_secrets.environment(os.environ, {**job.env, **found.values}, found.drop),
                 output=output,
             )
         except proc.CannotStart as problem:
@@ -577,14 +569,39 @@ class Scheduler:
                 "run %s: its check could not be started, so not yet: %s", run_id, problem
             )
             return
-        self._checks[run_id] = _CheckGoing(child, now)
+        self._checks[run_id] = _CheckGoing(child, now, started)
+
+    def _say_check_secrets(
+        self, run_id: int, job_key: str, found: stored_secrets.Found, now: datetime, output: Path
+    ) -> None:
+        """Log why some of a check's secrets were not looked up, record where each came from, and
+        write their lines at the top of its output. A failure of either is logged, by its kind."""
+        if found.trouble is not None:
+            self.log.warning("run %s: its check's secrets: %s", run_id, found.trouble)
+        try:
+            store.record_secret_uses(self.conn, job_key, found.given, now, run_id)
+        except sqlite3.Error as error:
+            self.log.warning(
+                "run %s: the record of its check's secrets was not written (%s)",
+                run_id,
+                type(error).__name__,
+            )
+        try:
+            with open(output, "ab") as out:
+                out.write(stored_secrets.output_lines(found.given))
+        except OSError as error:
+            self.log.warning(
+                "run %s: the lines about its check's secrets were not written (%s)",
+                run_id,
+                type(error).__name__,
+            )
 
     def _settle_check(self, run_id: int, now: datetime) -> bool:
         """Act on the run's check in progress; True when it is over and forgotten.
 
         Ended with code 0: its run waits its turn. Ended with another code: not yet. Still going
-        while its run no longer waits for it, or for longer than CHECK_LIMIT_S (or the clock went
-        back past its start): ended, and not yet."""
+        while its run no longer waits for it, or for longer than CHECK_LIMIT_S since it started
+        (or the clock went back past the tick that asked it): ended, and not yet."""
         going = self._checks[run_id]
         code = going.child.poll()
         if code is not None:
@@ -600,7 +617,7 @@ class Scheduler:
         age = now - going.started_at
         if run is None or run.state is not RunState.WAITING_CHECK:
             why = "its run no longer waits for it"
-        elif age > timedelta(seconds=CHECK_LIMIT_S) or age < timedelta(0):
+        elif age > timedelta(seconds=CHECK_LIMIT_S) or now < going.asked_at:
             why = f"it took longer than {CHECK_LIMIT_S} seconds, so not yet"
         else:
             return False

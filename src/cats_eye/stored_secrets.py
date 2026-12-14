@@ -7,13 +7,16 @@ nor into a refusal: a password store that fails is named by its kind only, in th
 `secrets.Unavailable`.
 
 The command line and the page change them only through `change`, and say first what it will do
-with `preview`. When a job or its check starts, `give` resolves the values it is given."""
+with `preview`. When a job starts, `look_up_while` finds the values it is given, and `look_up`
+when its check starts: both on a thread of their own, through `give`'s rules."""
 
 import contextlib
 import os
 import sqlite3
-from collections.abc import Callable, Collection, Mapping
+import threading
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 from cats_eye import db, secret_files, secrets, store
 from cats_eye.model import SECRET_NAME
@@ -270,11 +273,6 @@ class Given:
     line: str
 
 
-def usual_source(secret: Secret) -> str:
-    """Where the secret's value comes from when nothing goes wrong."""
-    return KEPT if secret.keep else FILE
-
-
 def give(
     wanted: Mapping[str, str],
     defined: Mapping[str, Secret],
@@ -288,12 +286,26 @@ def give(
     source that fails is a reason, named by the kind of error only."""
     values: dict[str, str] = {}
     given: list[Given] = []
-    for env_name, name in wanted.items():
-        value, one = _give_one(env_name, name, defined.get(name), read_kept, read_file)
+    for value, one in _each(wanted, defined, read_kept, read_file):
         if value is not None:
-            values[env_name] = value
+            values[one.env_name] = value
         given.append(one)
     return values, given
+
+
+def _each(
+    wanted: Mapping[str, str],
+    defined: Mapping[str, Secret],
+    read_kept: Callable[[str], str | None],
+    read_file: Callable[[str, str], str],
+) -> Iterator[tuple[str | None, Given]]:
+    """`give`'s value (None: not given) and `Given` for each entry, one at a time, in order."""
+    for env_name, name in wanted.items():
+        yield _give_one(env_name, name, defined.get(name), read_kept, read_file)
+
+
+def _not_given(env_name: str, name: str, source: str, reason: str) -> Given:
+    return Given(env_name, name, source, reason, f"cats-eye: {env_name} was not given: {reason}.")
 
 
 def _give_one(
@@ -305,8 +317,7 @@ def _give_one(
 ) -> tuple[str | None, Given]:
     said = f"cats-eye: {env_name}"
     if secret is None:
-        reason = f'there is no stored secret "{name}" here'
-        return None, Given(env_name, name, UNKNOWN, reason, f"{said} was not given: {reason}.")
+        return None, _not_given(env_name, name, UNKNOWN, f'there is no stored secret "{name}" here')
     reasons: list[str] = []
     if secret.keep:
         try:
@@ -335,8 +346,116 @@ def _give_one(
             return value, Given(env_name, name, FILE, None, line)
     if not reasons:  # neither source: `change` never leaves a secret so
         reasons.append(f'the stored secret "{name}" has no kept copy here')
-    reason = " and ".join(reasons)
-    return None, Given(env_name, name, NONE, reason, f"{said} was not given: {reason}.")
+    return None, _not_given(env_name, name, NONE, " and ".join(reasons))
+
+
+# ---------------------------------------------------------------- looking them up at start
+
+
+@dataclass(frozen=True)
+class Found:
+    """What a job's secrets gave as it or its check started: the values to add, by environment
+    name; one `Given` per entry, in the job's order; the names not given, to take out of the
+    environment it inherits; and, for the log, why some were not looked up (by kind only)."""
+
+    values: Mapping[str, str] = field(repr=False)
+    given: tuple[Given, ...]
+    drop: tuple[str, ...]
+    trouble: str | None = None
+
+
+NOTHING = Found({}, (), ())  # a job that names no stored secret: nothing is looked up
+
+
+def look_up(home: Path, wanted: Mapping[str, str], *, within_s: float) -> Found:
+    """The values of `wanted` (environment name → secret name), as the scheduler starts a check,
+    waiting at most `within_s` seconds, so that its tick is never held up for long. An entry not
+    looked up by then is not given, saying so; the lookup is left to end on its own."""
+    lookup = _Lookup(home, wanted)
+    if lookup.done.wait(within_s):
+        return lookup.found(None)
+    return lookup.found(f"{within_s:g} seconds")
+
+
+def look_up_while(
+    home: Path, wanted: Mapping[str, str], go_on: Callable[[], bool], *, every_s: float
+) -> Found | None:
+    """The values of `wanted`, as a runner starts a try, for as long as they take. `go_on` is
+    called first and then every `every_s` seconds while they are looked up; it keeps the run's
+    heartbeat and looks for a stop request. None, at once, when it says not to go on: the try is
+    not to start."""
+    if not go_on():
+        return None
+    lookup = _Lookup(home, wanted)
+    while not lookup.done.wait(every_s):
+        if not go_on():
+            return None
+    return lookup.found(None)
+
+
+def output_lines(given: Sequence[Given]) -> bytes:
+    """The lines said before a command's own output, as UTF-8. Anything that cannot be written in
+    it is escaped, so writing them never fails for their text."""
+    return "".join(f"{one.line}\n" for one in given).encode(errors="backslashreplace")
+
+
+class _Lookup:
+    """The values of a job's secrets, looked up on a thread of their own, so the one waiting
+    keeps its heartbeat or stops waiting: a file on a share that does not answer, or a password
+    store waiting on a dialog, can hold a read for a long time. The thread only reads."""
+
+    def __init__(self, home: Path, wanted: Mapping[str, str]) -> None:
+        self._wanted = dict(wanted)
+        self._got: list[tuple[str | None, Given]] = []  # in the order of `wanted`
+        self._trouble: str | None = None
+        self._lock = threading.Lock()
+        self.done = threading.Event()
+        threading.Thread(target=self._work, args=(home,), name="secrets", daemon=True).start()
+
+    def _work(self, home: Path) -> None:
+        try:
+            try:
+                defined = _defined(home)
+            except Exception as error:
+                kind = type(error).__name__
+                reason = f"the stored secrets could not be read here: {kind}"
+                with self._lock:
+                    self._trouble = f"the stored secrets could not be read ({kind})"
+                    for env_name, name in self._wanted.items():
+                        self._got.append((None, _not_given(env_name, name, NONE, reason)))
+                return
+            # The readers as they are now, not as `give` bound them: a test can stand in for one.
+            for pair in _each(self._wanted, defined, secrets.get, secret_files.read):
+                with self._lock:
+                    self._got.append(pair)
+        finally:
+            self.done.set()
+
+    def found(self, waited: str | None) -> Found:
+        """What was found so far. Each entry not looked up yet is not given: it took longer than
+        `waited`, or (only should the thread have failed) it could not be looked up."""
+        with self._lock:
+            got, trouble = list(self._got), self._trouble
+        values = {one.env_name: value for value, one in got if value is not None}
+        given = [one for _, one in got]
+        rest = [(env_name, name) for env_name, name in self._wanted.items()][len(given) :]
+        if rest:
+            why = "it could not be looked up"
+            if waited is not None:
+                why = f"looking it up took longer than {waited}"
+                trouble = f"looking them up took longer than {waited}"
+            given += [_not_given(env_name, name, NONE, why) for env_name, name in rest]
+        drop = tuple(env_name for env_name in self._wanted if env_name not in values)
+        return Found(values, tuple(given), drop, trouble)
+
+
+def _defined(home: Path) -> dict[str, Secret]:
+    """The stored secrets, read on a connection of this thread's own."""
+    conn = db.connect(home)
+    try:
+        return store.stored_secrets(conn)
+    finally:
+        conn.close()
 
 
 def environment(
