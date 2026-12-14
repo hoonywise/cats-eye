@@ -1,4 +1,7 @@
 import io
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -7,7 +10,7 @@ from cats_eye import db, secrets, store
 from cats_eye.clock import utc
 from cats_eye.model import Job, State
 from tests.builders import job
-from tests.cli_helpers import run_cli
+from tests.cli_helpers import KEYRING_OFF, run_cli
 from tests.conftest import FakeKeyring, RaisingKeyring
 
 NOW = utc(2026, 12, 13, 16)
@@ -118,16 +121,42 @@ def test_list_says_each_state_and_never_a_value(
     assert out == (
         "export-token\n"
         "  kept copy: none\n"
-        f"  file: {env} → EXPORT_TOKEN (found)\n"
+        f"  file: {env}, key EXPORT_TOKEN (found)\n"
         "  used by: no job\n"
         "lost-token\n"
         "  kept copy: none\n"
-        f"  file: {env} → NO_SUCH_KEY (the file has no key NO_SUCH_KEY)\n"
+        f"  file: {env}, key NO_SUCH_KEY (the file has no key NO_SUCH_KEY)\n"
         "  used by: no job\n"
         "report-token\n"
         "  kept copy: stored\n"
         "  used by: Report export, Report refresh\n"
     )
+    assert VALUE not in out
+
+
+def test_list_prints_in_a_code_page_without_arrows(
+    home: Path, fake_keyring: FakeKeyring, tmp_path: Path
+):
+    """On Windows a redirected or piped output is encoded in the ANSI code page, as cp1252 here."""
+    env = tmp_path / ".env"
+    env.write_text(f"EXPORT_TOKEN={VALUE}\n")
+    assert run_cli(home, "secrets", "file", "export-token", str(env), "EXPORT_TOKEN")[0] == 0
+    child_env = {
+        **os.environ,
+        "CATS_EYE_HOME": str(home),
+        "PYTHONIOENCODING": "cp1252",
+        "PYTHON_KEYRING_BACKEND": KEYRING_OFF,
+    }
+    done = subprocess.run(
+        [sys.executable, "-m", "cats_eye", "secrets", "list"],
+        env=child_env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=60,
+    )
+    out = done.stdout.decode("cp1252")
+    assert done.returncode == 0, done.stderr.decode("cp1252", "replace")
+    assert f"  file: {env}, key EXPORT_TOKEN (found)" in out.splitlines()
     assert VALUE not in out
 
 

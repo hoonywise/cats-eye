@@ -212,7 +212,7 @@ def _file_words(secret: stored_secrets.Secret) -> str:
         state = f"the file cannot be read: {type(error).__name__}"
     else:
         state = "found"
-    return f"{secret.file} \u2192 {secret.file_key} ({state})"
+    return f"{secret.file}, key {secret.file_key} ({state})"
 
 
 def _secrets_list(args: argparse.Namespace) -> int:
