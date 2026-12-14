@@ -79,6 +79,12 @@ def _run(
         log.info("run %s try %s was asked to stop before it started", run_id, number)
         _finish(conn, run_id, number, try_id, clock, sleep, log, Outcome(None, False, True))
         return 0
+    # A fresh heartbeat before its values are looked for, which can take a while (a file on a
+    # slow share): the run is judged by its last one.
+    if _beat(conn, run_id, number, clock.now(), log) is False:
+        log.info("run %s try %s: the run had moved on before it started", run_id, number)
+        _finish(conn, run_id, number, try_id, clock, sleep, log, None)
+        return 0
     # Its stored secrets: a value that cannot be found is never a reason not to start (spec 5.4).
     try:
         defined = store.stored_secrets(conn)

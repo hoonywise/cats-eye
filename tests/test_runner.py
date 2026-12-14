@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from cats_eye import db, proc, runner, store
+from cats_eye import db, proc, runner, store, stored_secrets
 from cats_eye.clock import SystemClock
 from cats_eye.model import Job, Run, RunState, State
 from cats_eye.stored_secrets import Act, Secret, change
@@ -271,6 +271,53 @@ def test_any_database_error_writing_the_secret_record_lets_the_job_run(
     (one,) = tries_of(home, run.id)
     assert run.state == "succeeded" and (one.exit_code, one.result) == (0, "succeeded")
     assert "the database failed (DatabaseError); no secret record" in runner_log(home)
+
+
+def test_a_fresh_heartbeat_is_written_before_the_secrets_are_found(
+    home, fake_keyring: FakeKeyring, monkeypatch
+):
+    """Finding the values can take a while (a file on a slow share), and a run is judged by its
+    last heartbeat: one is written as its try starts, before they are looked for."""
+    run_id = save(home, token_job(), beat_at=NOW - timedelta(minutes=5))
+    real = stored_secrets.give
+    beats: list[datetime | None] = []
+
+    def give(*args, **kwargs):
+        beats.append(stored(home, run_id).beat_at)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(stored_secrets, "give", give)
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 0
+    (one,) = tries_of(home, run_id)
+    (beat,) = beats
+    assert beat is not None and beat >= one.started_at
+
+
+def test_a_run_found_moved_on_by_that_heartbeat_is_never_started(
+    home, fake_keyring: FakeKeyring, monkeypatch
+):
+    """The scheduler called the run interrupted just after its try was recorded: its command is
+    never started, nor its secrets looked for, and the try ends interrupted."""
+    run_id = save(home, token_job())
+    real = store.beat_run
+
+    def interrupted_first(conn, *args, **kwargs):
+        run = store.get_run(conn, run_id)
+        assert run is not None
+        store.save_run(conn, replace(run, state=RunState.INTERRUPTED, ended_at=NOW))
+        monkeypatch.setattr(store, "beat_run", real)
+        return real(conn, *args, **kwargs)
+
+    def never(*args, **kwargs):
+        raise AssertionError("not to be called")
+
+    monkeypatch.setattr(store, "beat_run", interrupted_first)
+    monkeypatch.setattr(stored_secrets, "give", never)
+    monkeypatch.setattr(proc.Child, "start", never)
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 0
+    (one,) = tries_of(home, run_id)
+    assert stored(home, run_id).state == "interrupted"
+    assert one.result == "interrupted" and one.ended_at is not None
 
 
 def test_a_job_without_secrets_writes_no_secret_lines(home, fake_keyring: FakeKeyring):
