@@ -18,7 +18,19 @@ from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from types import FrameType
 
-from cats_eye import alerts, db, jobsfile, logs, paths, proc, rules, secrets, store, times
+from cats_eye import (
+    alerts,
+    db,
+    jobsfile,
+    logs,
+    paths,
+    proc,
+    rules,
+    secrets,
+    store,
+    stored_secrets,
+    times,
+)
 from cats_eye.clock import Clock, from_text, local_zone, show, to_text
 from cats_eye.model import (
     ACTIVE,
@@ -529,12 +541,20 @@ class Scheduler:
             return
         folder = paths.output_dir(self.home, run_id)
         folder.mkdir(parents=True, exist_ok=True)
+        output = folder / "check.log"
+        # The job's stored secrets, as its command gets them (runner._run), said before each ask.
+        values, given = stored_secrets.give(job.secrets, store.stored_secrets(self.conn))
+        store.record_secret_uses(self.conn, job.key, given, now, run_id)
+        if given:
+            with open(output, "ab") as out:
+                out.write("".join(f"{one.line}\n" for one in given).encode())
+        not_given = [name for name in job.secrets if name not in values]
         try:
             child = proc.Child.start(
                 job.waits_for.command,
                 cwd=job.folder,
-                env={**os.environ, **job.env},
-                output=folder / "check.log",
+                env=stored_secrets.environment(os.environ, {**job.env, **values}, not_given),
+                output=output,
             )
         except proc.CannotStart as problem:
             self.log.warning(

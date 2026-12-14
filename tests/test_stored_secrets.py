@@ -7,15 +7,31 @@ from pathlib import Path
 import keyring
 import pytest
 
-from cats_eye import db, store
+from cats_eye import db, secrets, store
 from cats_eye.clock import utc
 from cats_eye.model import Job, State
-from cats_eye.stored_secrets import Act, Refused, Secret, change, item, preview
+from cats_eye.secret_files import FileProblem
+from cats_eye.stored_secrets import (
+    FILE,
+    KEPT,
+    NONE,
+    UNKNOWN,
+    Act,
+    Given,
+    Refused,
+    Secret,
+    change,
+    environment,
+    give,
+    item,
+    preview,
+)
 from tests.builders import job
 from tests.conftest import FakeKeyring, RaisingKeyring
 
 ITEM = ("cats-eye", "secret:report-token")
 NOW = utc(2026, 12, 13, 16)
+ENV_FILE = r"C:\work\reports\.env"  # only ever handed to a stub reader
 
 
 def conn_for(home: Path) -> sqlite3.Connection:
@@ -489,7 +505,156 @@ def test_removing_a_secret_with_no_copy_does_not_need_the_store(
     assert store.stored_secrets(conn) == {}
 
 
-@pytest.mark.parametrize("module", ["stored_secrets", "jobsfile", "store"])
+# ---------------------------------------------------------------- giving the values at start
+
+WANTED = {"REPORT_TOKEN": "report-token"}
+NO_COPY = 'the stored secret "report-token" has no kept copy here'
+
+
+def _kept_copy(name: str) -> str | None:
+    return "tok-123" if name == item("report-token") else None
+
+
+def _no_copy(name: str) -> str | None:
+    return None
+
+
+def _from_file(path: str, key: str) -> str:
+    assert (path, key) == (ENV_FILE, "TOKEN")
+    return "from-file"
+
+
+def _no_key(path: str, key: str) -> str:
+    raise FileProblem(f"has no key {key}")
+
+
+def _never(*args: object) -> str:
+    raise AssertionError("this source must not be read")
+
+
+def test_the_kept_copy_comes_first():
+    defined = {"report-token": Secret("report-token", True, ENV_FILE, "TOKEN")}
+    values, given = give(WANTED, defined, read_kept=_kept_copy, read_file=_never)
+    assert values == {"REPORT_TOKEN": "tok-123"}
+    assert given == [
+        Given(
+            "REPORT_TOKEN",
+            "report-token",
+            KEPT,
+            None,
+            'cats-eye: REPORT_TOKEN is the kept copy of the stored secret "report-token".',
+        )
+    ]
+
+
+def test_the_file_is_read_when_the_kept_copy_is_missing():
+    defined = {"report-token": Secret("report-token", True, ENV_FILE, "TOKEN")}
+    values, (one,) = give(WANTED, defined, read_kept=_no_copy, read_file=_from_file)
+    assert values == {"REPORT_TOKEN": "from-file"}
+    assert (one.source, one.reason) == (FILE, NO_COPY)
+    assert one.line == (
+        r"cats-eye: REPORT_TOKEN comes from the file C:\work\reports\.env, because the stored "
+        'secret "report-token" has no kept copy here.'
+    )
+
+
+def test_a_file_only_secret_says_it_comes_from_its_file():
+    defined = {"report-token": Secret("report-token", False, ENV_FILE, "TOKEN")}
+    values, (one,) = give(WANTED, defined, read_kept=_never, read_file=_from_file)
+    assert values == {"REPORT_TOKEN": "from-file"}
+    assert (one.source, one.reason) == (FILE, None)
+    assert one.line == r"cats-eye: REPORT_TOKEN comes from the file C:\work\reports\.env."
+
+
+def test_nothing_gives_a_value():
+    defined = {"report-token": Secret("report-token", True, ENV_FILE, "TOKEN")}
+    values, (one,) = give(WANTED, defined, read_kept=_no_copy, read_file=_no_key)
+    reason = f"{NO_COPY} and the file {ENV_FILE} has no key TOKEN"
+    assert values == {}
+    assert (one.source, one.reason) == (NONE, reason)
+    assert one.line == (
+        'cats-eye: REPORT_TOKEN was not given: the stored secret "report-token" has no kept copy '
+        r"here and the file C:\work\reports\.env has no key TOKEN."
+    )
+
+
+def test_an_unknown_secret_is_not_given():
+    values, (one,) = give(WANTED, {}, read_kept=_never, read_file=_never)
+    assert values == {}
+    assert one == Given(
+        "REPORT_TOKEN",
+        "report-token",
+        UNKNOWN,
+        'there is no stored secret "report-token" here',
+        'cats-eye: REPORT_TOKEN was not given: there is no stored secret "report-token" here.',
+    )
+
+
+def test_give_never_raises_and_never_repeats_an_errors_text():
+    def leaky_store(name: str) -> str | None:
+        raise RuntimeError("tok-123 leaked")
+
+    def leaky_file(path: str, key: str) -> str:
+        raise ValueError("tok-123 in the file")
+
+    wanted = {"REPORT_TOKEN": "report-token", "OTHER": "other-token", "THIRD": "third-token"}
+    defined = {
+        "report-token": Secret("report-token", True),
+        "other-token": Secret("other-token", False, ENV_FILE, "TOKEN"),
+        "third-token": Secret("third-token", True),
+    }
+    values, given = give(wanted, defined, read_kept=leaky_store, read_file=leaky_file)
+    assert values == {}
+    assert [one.env_name for one in given] == list(wanted)  # in the job's order
+    assert [(one.source, one.reason) for one in given[:2]] == [
+        (NONE, "the password store failed: RuntimeError"),
+        (NONE, f"the file {ENV_FILE} cannot be read: ValueError"),
+    ]
+    assert all("tok-123" not in one.line for one in given)
+
+    def unavailable(name: str) -> str | None:
+        raise secrets.Unavailable("the password store failed: Exception")
+
+    _, (one,) = give(WANTED, defined, read_kept=unavailable, read_file=_never)
+    assert one.reason == "the password store failed: Exception"
+
+
+def test_each_start_replaces_the_jobs_record(home: Path):
+    conn = conn_for(home)
+    defined = {"report-token": Secret("report-token", False, ENV_FILE, "TOKEN")}
+
+    def given(wanted: dict[str, str]) -> list[Given]:
+        return give(wanted, defined, read_kept=_never, read_file=_from_file)[1]
+
+    store.record_secret_uses(conn, "other", given({"C": "c-token"}), NOW, None)
+    store.record_secret_uses(conn, "report", given({"A": "a-token"}), NOW, 1)
+    later = utc(2026, 12, 13, 17)
+    store.record_secret_uses(
+        conn, "report", given({"REPORT_TOKEN": "report-token", "B": "b-token"}), later, 2
+    )
+    uses = store.secret_uses(conn)
+    assert [(u.env_name, u.secret, u.source, u.reason, u.at, u.run_id) for u in uses["report"]] == [
+        ("REPORT_TOKEN", "report-token", FILE, None, later, 2),
+        ("B", "b-token", UNKNOWN, 'there is no stored secret "b-token" here', later, 2),
+    ]
+    assert [(u.env_name, u.run_id) for u in uses["other"]] == [("C", None)]
+    store.record_secret_uses(conn, "report", [], later, 3)
+    assert "report" not in store.secret_uses(conn)
+
+
+def test_a_name_not_given_is_taken_out_of_the_environment():
+    base = {"PATH": "/bin", "REPORT_TOKEN": "other-tool", "Other": "x"}
+    assert environment(base, {"REGION": "west"}, ["REPORT_TOKEN"], any_case=False) == {
+        "PATH": "/bin",
+        "Other": "x",
+        "REGION": "west",
+    }
+    # On Windows a name is the same in any case.
+    assert environment(base, {}, ["report_token", "OTHER"], any_case=True) == {"PATH": "/bin"}
+    assert environment(base, {}, ["report_token"], any_case=False) == base
+
+
+@pytest.mark.parametrize("module", ["stored_secrets", "jobsfile", "store", "runner", "scheduler"])
 def test_each_module_imports_first_in_a_fresh_process(module: str):
     # In-process imports hide a cycle: the first module imported decides whether it bites.
     done = subprocess.run(

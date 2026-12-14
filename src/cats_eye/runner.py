@@ -8,12 +8,12 @@ import logging
 import os
 import sqlite3
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
-from cats_eye import db, logs, paths, proc, rules, store
+from cats_eye import db, logs, paths, proc, rules, store, stored_secrets
 from cats_eye.clock import Clock
 from cats_eye.model import RunState
 
@@ -79,8 +79,19 @@ def _run(
         log.info("run %s try %s was asked to stop before it started", run_id, number)
         _finish(conn, run_id, number, try_id, clock, sleep, log, Outcome(None, False, True))
         return 0
+    # Its stored secrets: a value that cannot be found is never a reason not to start (spec 5.4).
+    values, given = stored_secrets.give(job.secrets, store.stored_secrets(conn))
     try:
-        child = _start(job.command, job.folder, job.env, output)
+        store.record_secret_uses(conn, job.key, given, started, run_id)
+    except sqlite3.OperationalError as busy:
+        # A running job is worth more than the record of where its values came from.
+        log.warning(
+            "run %s try %s: the database is busy (%s); no secret record", run_id, number, busy
+        )
+    not_given = [name for name in job.secrets if name not in values]
+    try:
+        _begin_output(output, [one.line for one in given])
+        child = _start(job.command, job.folder, {**job.env, **values}, not_given, output)
     except _NotStarted as problem:
         # The try is recorded, so it must end: as a command that could not start, whose job's
         # tries then apply.
@@ -123,17 +134,34 @@ class _NotStarted(Exception):
     """The command was not started; the message says why in plain words that are safe to keep."""
 
 
-def _start(command: str, folder: str, env: Mapping[str, str], output: Path) -> proc.Child:
-    """Make the output folder and start the command. Any failure raises _NotStarted, worded
-    from what failed and the error's class: an error's own text could hold a secret, and only
-    proc.CannotStart's is built to be safe."""
+def _begin_output(output: Path, lines: Sequence[str]) -> None:
+    """Make the output folder and write the lines that come before the command's own output.
+    Any failure raises _NotStarted, worded from what failed and the error's class."""
     try:
         output.parent.mkdir(parents=True, exist_ok=True)
     except OSError as error:
         why = f"the output folder could not be made: {output.parent} ({type(error).__name__})"
         raise _NotStarted(why) from error
+    if not lines:
+        return
     try:
-        return proc.Child.start(command, cwd=folder, env={**os.environ, **env}, output=output)
+        with open(output, "ab") as out:
+            out.write("".join(f"{line}\n" for line in lines).encode())
+    except OSError as error:
+        why = f"the output could not be written: {output} ({type(error).__name__})"
+        raise _NotStarted(why) from error
+
+
+def _start(
+    command: str, folder: str, env: Mapping[str, str], drop: Collection[str], output: Path
+) -> proc.Child:
+    """Start the command with `env` added to this process's environment and the names in `drop`,
+    the stored secrets that were not given, taken out of it. Any failure raises _NotStarted,
+    worded from what failed and the error's class: an error's own text could hold a secret, and
+    only proc.CannotStart's is built to be safe."""
+    environment = stored_secrets.environment(os.environ, env, drop)
+    try:
+        return proc.Child.start(command, cwd=folder, env=environment, output=output)
     except proc.CannotStart as error:
         raise _NotStarted(str(error)) from error
     except Exception as error:

@@ -20,6 +20,7 @@ import pytest
 from cats_eye import alerts, db, jobsfile, proc, rules, scheduler, store
 from cats_eye.clock import FakeClock, to_text
 from cats_eye.model import Change, Check, JobsFile, Request, Run, RunState, State
+from cats_eye.stored_secrets import Secret
 from tests.builders import LA, WED, after, at, job, local
 from tests.conftest import FakeKeyring
 from tests.helpers import (
@@ -192,6 +193,35 @@ def test_a_check_that_passes_lets_the_job_start(home, tmp_path):
     ticking(s, lambda: state_of(home, "a") == "waiting_check", seconds=5)
     flag.touch()
     ticking(s, lambda: state_of(home, "a") == "succeeded")
+
+
+def test_a_check_is_given_the_jobs_secrets_too(home, tmp_path):
+    """A secret read from a file only, so no password store is touched, here or in the runner."""
+    env_file = tmp_path / "reports" / ".env"
+    env_file.parent.mkdir()
+    env_file.write_text("REPORT_TOKEN=from-file\n")
+    conn = db.connect(home)
+    try:
+        store.put_stored_secret(conn, Secret("report-token", False, str(env_file), "REPORT_TOKEN"))
+    finally:
+        conn.close()
+    s = scheduler_with(
+        home,
+        job(
+            "a",
+            command=script("exit_with.py", 0),
+            start=at_now(),
+            secrets={"REPORT_TOKEN": "report-token"},
+            waits_for=Check(script("print_env.py", "REPORT_TOKEN"), every_s=1),
+        ),
+    )
+    ticking(s, lambda: state_of(home, "a") == "succeeded")
+    run = latest(home, "a")
+    log = (home / "output" / str(run.id) / "check.log").read_bytes()
+    assert log.splitlines()[:2] == [
+        f"cats-eye: REPORT_TOKEN comes from the file {env_file}.".encode(),
+        b"from-file",
+    ]
 
 
 def test_a_check_that_passed_since_the_last_tick_still_counts(home):

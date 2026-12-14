@@ -10,7 +10,9 @@ import pytest
 from cats_eye import db, proc, runner, store
 from cats_eye.clock import SystemClock
 from cats_eye.model import Job, Run, RunState, State
+from cats_eye.stored_secrets import Act, Secret, change
 from tests.builders import job
+from tests.conftest import FakeKeyring, RaisingKeyring
 from tests.helpers import is_alive, script, wait_until
 
 NOW = SystemClock().now()
@@ -158,6 +160,92 @@ def test_output_and_errors_are_kept_as_they_came(home):
 def test_plain_values_are_added_to_the_environment(home):
     run = ran(home, job("a", command=script("print_env.py", "REGION"), env={"REGION": "west"}))
     assert b"west" in output_of(home, run)
+
+
+def token_job() -> Job:
+    """A job that prints the value it is given as REPORT_TOKEN, from the stored secret
+    report-token."""
+    return job(
+        "a",
+        command=script("print_env.py", "REPORT_TOKEN"),
+        secrets={"REPORT_TOKEN": "report-token"},
+    )
+
+
+def uses_of(home: Path) -> list[store.Use]:
+    conn = db.connect(home)
+    try:
+        return store.secret_uses(conn)["a"]
+    finally:
+        conn.close()
+
+
+def test_a_kept_secret_reaches_the_job_and_its_line_comes_first(home, fake_keyring: FakeKeyring):
+    conn = db.connect(home)
+    try:
+        change(conn, Act("set", "report-token", value="tok-123"))
+    finally:
+        conn.close()
+    run = ran(home, token_job())
+    assert output_of(home, run).splitlines() == [
+        b'cats-eye: REPORT_TOKEN is the kept copy of the stored secret "report-token".',
+        b"tok-123",
+    ]
+    (use,) = uses_of(home)
+    assert (use.env_name, use.secret, use.source, use.reason, use.run_id) == (
+        "REPORT_TOKEN",
+        "report-token",
+        "kept",
+        None,
+        run.id,
+    )
+
+
+def test_a_store_that_fails_at_start_falls_back_and_says_only_its_kind(
+    home, raising_keyring: RaisingKeyring, tmp_path
+):
+    env_file = tmp_path / "reports" / ".env"
+    env_file.parent.mkdir()
+    env_file.write_text("REPORT_TOKEN=from-file\n")
+    conn = db.connect(home)
+    try:
+        store.put_stored_secret(conn, Secret("report-token", True, str(env_file), "REPORT_TOKEN"))
+    finally:
+        conn.close()
+    run = ran(home, token_job())
+    data = output_of(home, run)
+    line = f"cats-eye: REPORT_TOKEN comes from the file {env_file}, because the password store "
+    line += "failed: Exception."
+    assert data.splitlines() == [line.encode(), b"from-file"]
+    assert raising_keyring.asked == 1
+    (use,) = uses_of(home)
+    assert (use.source, use.reason) == ("file", "the password store failed: Exception")
+    said = RaisingKeyring.SAID
+    assert said.encode() not in data and said not in runner_log(home)
+
+
+def test_an_inherited_value_of_the_same_name_is_not_passed_on(
+    home, fake_keyring: FakeKeyring, monkeypatch
+):
+    monkeypatch.setenv("REPORT_TOKEN", "other-tool")  # another tool's, in the account
+    run = ran(home, token_job())
+    data = output_of(home, run)
+    assert data.splitlines() == [
+        b'cats-eye: REPORT_TOKEN was not given: there is no stored secret "report-token" here.',
+        b"(not set)",
+    ]
+    assert b"other-tool" not in data
+    assert uses_of(home)[0].source == "unknown"
+
+
+def test_a_job_without_secrets_writes_no_secret_lines(home, fake_keyring: FakeKeyring):
+    run = ran(home, job("a", command=script("print_env.py", "REPORT_TOKEN")))
+    assert not output_of(home, run).startswith(b"cats-eye:")
+    conn = db.connect(home)
+    try:
+        assert store.secret_uses(conn) == {}
+    finally:
+        conn.close()
 
 
 class SteppedClock:

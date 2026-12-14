@@ -7,13 +7,14 @@ nor into a refusal: a password store that fails is named by its kind only, in th
 `secrets.Unavailable`.
 
 The command line and the page change them only through `change`, and say first what it will do
-with `preview`."""
+with `preview`. When a job or its check starts, `give` resolves the values it is given."""
 
 import os
 import sqlite3
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 
-from cats_eye import db, secrets, store
+from cats_eye import db, secret_files, secrets, store
 from cats_eye.model import SECRET_NAME
 
 NAME = SECRET_NAME  # used with fullmatch
@@ -221,3 +222,110 @@ def _full(path: str) -> bool:
     """A full path. On Windows it starts with a drive or a share: `\\reports\\.env` alone would
     be read on whatever drive is current."""
     return os.path.isabs(path) and (os.name != "nt" or bool(os.path.splitdrive(path)[0]))
+
+
+# ---------------------------------------------------------------- giving the values at start
+
+# Where a value came from, as recorded for each start (spec 5.4).
+KEPT = "kept"
+FILE = "file"
+NONE = "none"
+UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class Given:
+    """What became of one entry of a job's secrets as it started: names, the source word, the
+    reason a source gave nothing, and the line said in the output. Never the value."""
+
+    env_name: str
+    secret: str
+    source: str
+    reason: str | None
+    line: str
+
+
+def usual_source(secret: Secret) -> str:
+    """Where the secret's value comes from when nothing goes wrong."""
+    return KEPT if secret.keep else FILE
+
+
+def give(
+    wanted: Mapping[str, str],
+    defined: Mapping[str, Secret],
+    *,
+    read_kept: Callable[[str], str | None] = secrets.get,
+    read_file: Callable[[str, str], str] = secret_files.read,
+) -> tuple[dict[str, str], list[Given]]:
+    """The values to add to the environment, by environment name, and one `Given` per entry of
+    `wanted` (environment name → secret name), in its order. Each comes from the kept copy if the
+    secret keeps one, else from its file if it has one, else not at all. It never raises: a
+    source that fails is a reason, named by the kind of error only."""
+    values: dict[str, str] = {}
+    given: list[Given] = []
+    for env_name, name in wanted.items():
+        value, one = _give_one(env_name, name, defined.get(name), read_kept, read_file)
+        if value is not None:
+            values[env_name] = value
+        given.append(one)
+    return values, given
+
+
+def _give_one(
+    env_name: str,
+    name: str,
+    secret: Secret | None,
+    read_kept: Callable[[str], str | None],
+    read_file: Callable[[str, str], str],
+) -> tuple[str | None, Given]:
+    said = f"cats-eye: {env_name}"
+    if secret is None:
+        reason = f'there is no stored secret "{name}" here'
+        return None, Given(env_name, name, UNKNOWN, reason, f"{said} was not given: {reason}.")
+    reasons: list[str] = []
+    if secret.keep:
+        try:
+            value = read_kept(item(name))
+        except secrets.Unavailable as error:
+            reasons.append(str(error))  # its text is built to be safe
+        except Exception as error:
+            reasons.append(f"the password store failed: {type(error).__name__}")
+        else:
+            if value:
+                line = f'{said} is the kept copy of the stored secret "{name}".'
+                return value, Given(env_name, name, KEPT, None, line)
+            reasons.append(f'the stored secret "{name}" has no kept copy here')
+    if secret.file is not None and secret.file_key is not None:
+        try:
+            value = read_file(secret.file, secret.file_key)
+        except secret_files.FileProblem as problem:
+            reasons.append(f"the file {secret.file} {problem.phrase}")
+        except Exception as error:
+            reasons.append(f"the file {secret.file} cannot be read: {type(error).__name__}")
+        else:
+            if reasons:  # the kept copy was missing, or the store failed
+                line = f"{said} comes from the file {secret.file}, because {reasons[0]}."
+                return value, Given(env_name, name, FILE, reasons[0], line)
+            line = f"{said} comes from the file {secret.file}."
+            return value, Given(env_name, name, FILE, None, line)
+    if not reasons:  # neither source: `change` never leaves a secret so
+        reasons.append(f'the stored secret "{name}" has no kept copy here')
+    reason = " and ".join(reasons)
+    return None, Given(env_name, name, NONE, reason, f"{said} was not given: {reason}.")
+
+
+def environment(
+    base: Mapping[str, str],
+    add: Mapping[str, str],
+    drop: Collection[str],
+    *,
+    any_case: bool = os.name == "nt",
+) -> dict[str, str]:
+    """`base` with `add` over it and the names in `drop` taken out: a name a job lists under its
+    secrets comes only from cats-eye, never from the account's own environment (spec 5.4). With
+    `any_case`, as on Windows, a name is dropped whatever its case."""
+    merged = {**base, **add}
+    if any_case:
+        gone = {name.upper() for name in drop}
+        return {key: value for key, value in merged.items() if key.upper() not in gone}
+    return {key: value for key, value in merged.items() if key not in drop}
