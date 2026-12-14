@@ -981,7 +981,7 @@ def a_secret_with_a_copy_and_a_file(home: Path, tmp_path: Path) -> Path:
 def test_replacing_the_copy_of_a_secret_with_a_file_leaves_its_file_alone(
     settings_served, page, tmp_path
 ):
-    a_secret_with_a_copy_and_a_file(settings_served.home, tmp_path)
+    env = a_secret_with_a_copy_and_a_file(settings_served.home, tmp_path)
     page.goto(f"{settings_served.url}/settings")
     row = page.locator("#secrets-list tr[data-name=report-token]")
     row.get_by_role("button", name="Replace copy").click()
@@ -995,6 +995,99 @@ def test_replacing_the_copy_of_a_secret_with_a_file_leaves_its_file_alone(
     expect(dialog.locator(".ce-outcome li")).to_have_text(
         ["The kept copy of report-token is saved."]
     )
+    with closing(db.connect(settings_served.home)) as conn:
+        after = store.stored_secrets(conn)["report-token"]
+    assert (after.keep, after.file, after.file_key) == (True, str(env), "A")
+
+
+def test_a_row_changed_while_the_editor_is_open_on_it_closes_the_editor(
+    settings_served, page, tmp_path
+):
+    """The editor holds the secret as it was drawn: once the secret is removed, a Save would add
+    it again with that file."""
+    a_secret_with_a_copy_and_a_file(settings_served.home, tmp_path)
+    page.goto(f"{settings_served.url}/settings")
+    row = page.locator("#secrets-list tr[data-name=report-token]")
+    row.get_by_role("button", name="Replace copy").click()
+    expect(page.locator("#se-name")).to_have_value("report-token")
+    row.get_by_role("button", name="Remove", exact=True).click()
+    saved_from_the_dialog(
+        page, "report-token will be removed, with its kept copy.", "report-token is removed."
+    )
+    expect(row).to_have_count(0)
+    expect(page.locator("#se-name")).to_have_value("")
+    expect(page.locator("#se-name")).not_to_have_attribute("readonly", "")
+    expect(page.locator("#se-file")).to_have_value("")
+    expect(page.locator("#se-key option")).to_have_count(0)
+    expect(page.locator("#se-save")).to_have_text("Add")
+
+
+def test_a_value_of_only_spaces_is_no_value(settings_served, page):
+    """The preview is not told a value will be kept that "Do it" would refuse as empty."""
+    page.goto(f"{settings_served.url}/settings")
+    sent: list[str] = []
+    page.on(
+        "request",
+        lambda r: sent.append(r.post_data or "") if r.url.endswith("/secrets/preview") else 0,
+    )
+    add_secret(page, "report-token", value="   ")
+    page.locator("#se-save").click()
+    expect(page.locator("dialog[open] #ask-refusal")).to_have_text(
+        "Not possible: give a value to keep, or a file and the key to read in it."
+    )
+    page.locator("dialog[open]").get_by_role("button", name="Close").click()
+    assert sent and all("has_value" not in data for data in sent)
+
+
+def test_a_path_put_back_as_it_was_gets_its_key_back(settings_served, page, tmp_path):
+    env = a_secret_with_a_copy_and_a_file(settings_served.home, tmp_path)
+    page.goto(f"{settings_served.url}/settings")
+    row = page.locator("#secrets-list tr[data-name=report-token]")
+    row.get_by_role("button", name="Change file").click()
+    page.fill("#se-file", f"{env}.bak")
+    expect(page.locator("#se-key option")).to_have_count(0)
+    page.fill("#se-file", str(env))
+    expect(page.locator("#se-key option")).to_have_text(["A"])
+    expect(page.locator("#se-key")).to_have_value("A")
+
+
+def test_keys_read_for_a_path_since_changed_are_not_listed(settings_served, page, let_go, tmp_path):
+    """The answer for the path asked about is no list for the one typed since; and while it is
+    awaited, Read its keys cannot be pressed again."""
+    page.goto(f"{settings_served.url}/settings")
+    held: list[Route] = []
+    page.route("**/api/settings/secrets/keys", lambda route: held.append(route))
+    page.fill("#se-file", str(tmp_path / "old.env"))
+    page.get_by_role("button", name="Read its keys").click()
+    expect(page.locator("#se-read-keys")).to_be_disabled()
+    page.fill("#se-file", str(tmp_path / "new.env"))
+    assert len(held) == 1
+    held[0].fulfill(json={"keys": ["OLD_KEY"]})
+    expect(page.locator("#se-read-keys")).to_be_enabled()
+    expect(page.locator("#se-key option")).to_have_count(0)
+
+
+def test_a_failed_reload_after_the_checks_is_not_said_to_be_the_checks(
+    settings_served, page, page_errors
+):
+    asked: list[int] = []
+
+    def answer(route: "Route") -> None:
+        asked.append(1)
+        if len(asked) == 1:
+            route.continue_()
+        else:
+            route.abort()
+
+    page.route("**/api/settings", answer)
+    page.goto(f"{settings_served.url}/settings")
+    expect(page.locator("#m-server")).to_have_value("mail.example")
+    page.get_by_role("button", name="Run the checks").click()
+    expect(page.locator("#checks-list li").first).to_be_visible()
+    expect(page.locator("#settings-error")).to_have_text("The dashboard is not answering.")
+    expect(page.locator("#checks-error")).to_be_hidden()
+    expect(page.locator("#checks-run")).to_be_enabled()
+    page_errors.clear()  # the browser logs the ask that failed
 
 
 def test_a_changed_path_lets_go_of_the_old_files_key(settings_served, page, page_errors, tmp_path):

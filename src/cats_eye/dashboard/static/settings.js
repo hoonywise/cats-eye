@@ -287,6 +287,8 @@ function fillKeys(keys, chosen = null) {
   );
 }
 
+// The keys of the file in the box, asked once at a time. An answer for a path that is no longer
+// the one in the box is let go: its keys are another file's.
 async function readKeys() {
   sayError("se-keys-error", null);
   const path = byId("se-file").value.trim();
@@ -294,13 +296,20 @@ async function readKeys() {
     byId("se-file").focus();
     return;
   }
+  const button = byId("se-read-keys");
+  const asked = () => byId("se-file").value.trim() === path;
+  button.disabled = true;
   try {
     const answer = await post("/api/settings/secrets/keys", { path });
-    const chosen = byId("se-key").value;
-    fillKeys(answer.keys, chosen);
+    if (asked()) fillKeys(answer.keys, byId("se-key").value);
   } catch (error) {
-    fillKeys([]);
-    sayError("se-keys-error", await failureWords(error));
+    const words = await failureWords(error);
+    if (asked()) {
+      fillKeys([]);
+      sayError("se-keys-error", words);
+    }
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -312,15 +321,22 @@ async function changeSecret(label, name, body, previewBody = body) {
   return done;
 }
 
-function secretAct(button, secret, act) {
+// A row's button: Keep a copy and Set file open the editor on the secret; the others change it
+// through the dialog, and once done the editor, if it is open on the secret, is closed: it holds
+// the secret as it was, and a Save would put back what was just taken away.
+async function secretAct(button, secret, act) {
   if (act === "keep") openEditor(secret, "se-value");
   else if (act === "file") openEditor(secret, "se-file");
-  else changeSecret(button.textContent, secret.name, { act, name: secret.name });
+  else {
+    const done = await changeSecret(button.textContent, secret.name, { act, name: secret.name });
+    if (done && editing !== null && editing.name === secret.name) resetEditor();
+  }
 }
 
 // The editor's fields as the request to send, without the value, and whether a value will go with
 // it. Nothing empty is sent, nor the file and key of the row the editor was opened from when they
-// are as it has them: Replace copy changes only the copy.
+// are as it has them: Replace copy changes only the copy. A value of only spaces is empty, as the
+// dashboard reads it: the preview is not told one will be kept that "Do it" would refuse.
 function editedSecret() {
   const body = { act: "set", name: byId("se-name").value.trim() };
   const file = byId("se-file").value.trim();
@@ -330,7 +346,7 @@ function editedSecret() {
     body.file = file;
     if (key !== "") body.key = key;
   }
-  const withValue = byId("se-value").value !== "";
+  const withValue = byId("se-value").value.trim() !== "";
   return { body, withValue };
 }
 
@@ -370,7 +386,12 @@ async function runChecks() {
         return line;
       }),
     );
-    await refreshSecrets();
+    try {
+      await refreshSecrets();
+    } catch (error) {
+      // The checks ran: only the secrets were not drawn again, said as a failed reload is.
+      sayError("settings-error", error.message);
+    }
   } catch (error) {
     sayError("checks-error", await failureWords(error));
   } finally {
@@ -386,6 +407,7 @@ async function runChecks() {
 async function refreshSecrets() {
   if (doc === null) return;
   doc.secrets = (await get("/api/settings")).secrets;
+  sayError("settings-error", null);
   drawSecrets(doc.secrets);
 }
 
@@ -425,9 +447,15 @@ byId("mail-test").addEventListener("click", testMail);
 byId("shared-add").addEventListener("submit", addShared);
 byId("secret-edit").addEventListener("submit", saveSecret);
 byId("se-read-keys").addEventListener("click", readKeys);
-// A path changed is another file: the keys read from the one before are no longer its own.
+// A path changed is another file: the keys read from the one before are no longer its own. Put
+// back as the row the editor was opened from has it, it has that row's key again.
 byId("se-file").addEventListener("input", () => {
-  byId("se-key").replaceChildren();
+  const file = byId("se-file").value.trim();
+  if (editing !== null && editing.file !== null && file === editing.file) {
+    fillKeys([editing.key], editing.key);
+  } else {
+    byId("se-key").replaceChildren();
+  }
   sayError("se-keys-error", null);
 });
 byId("se-cancel").addEventListener("click", resetEditor);
