@@ -86,9 +86,11 @@ For each entry of the job's `secrets`, the runner, as it starts a try:
 
 1. reads the kept copy, if the secret keeps one;
 2. if there is no value yet, reads the file, if the secret has one;
-3. if there is still no value, gives none: the name is left out of the environment.
+3. if there is still no value, gives none: the name is left out of the environment, and removed from it if the account's own environment has a value of that name (amended 2026-12-13, see below).
 
-A plain value of the same name from the account's own environment is not removed; only `env` and `secrets` cannot both name it. The command then starts as before. It always starts: a value that cannot be found is never a reason not to start (anti-goal 3).
+`env` and `secrets` cannot both name it. The command then starts as before.
+
+Why the inherited value is removed: an account can already hold a variable of the same name for something else, such as another token for another tool. Left in place, it would reach the job silently whenever the stored secret could not be read, the job would sign in with the wrong token, and a job that falls back to its own file would never do so. A name a job lists under `secrets` comes only from cats-eye. A project that reads the environment first should also read a name that the account does not already set for something else. It always starts: a value that cannot be found is never a reason not to start (anti-goal 3).
 
 Before the command's own output, the runner writes one line into the try's output for each entry, names and reasons only (designer's call):
 
@@ -142,7 +144,7 @@ The same rules hold as on the page: at least one source; no removal while a job 
 Owner's decision: a fallback reaches the owner as a notice on the home page, in the strip that already warns about the scheduler, the clock, the keep-alive and unsent mail. There is no email for it: a fallback that worked is not a failure, and when no source works and the job's sign-in fails, the job's own failure email already goes out.
 
 - **The usual source** of a secret is its kept copy when it keeps one, else its file.
-- **A notice is shown** for each job whose latest start (a try or its check) did not get a secret from its usual source: it came from the file instead, it was not given, or the secret is not set up here. For example: "Report refresh did not get the kept copy of report-token today; it used the file." or "Report refresh was not given REPORT_TOKEN today: the stored secret report-token has no kept copy here and its file has no key TOKEN."
+- **A notice is shown** for each job whose latest start (a try or its check) did not get a secret from its usual source: it came from the file instead, it was not given, or the secret is not set up here. For example: "Report refresh did not get the kept copy of report-token when it last started (Tue Dec 8, 8:45 AM); it used the file." or "Report refresh was not given REPORT_TOKEN when it last started (Tue Dec 8, 8:45 AM): the stored secret report-token has no kept copy here and its file has no key TOKEN." The notice names when, since it can stay up past that day.
 - **It stays** while that is so, and **goes** at the job's next start that gets every secret from its usual source.
 - **The job's pane** shows the same sentence near the top, so it is there when the job is opened.
 - The eye keeps its meaning: a fallback alone does not make it red (designer's call). The job still got a value, or may still read its own file; when that fails, the failed run makes the eye red as any failure does.
