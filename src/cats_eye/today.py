@@ -25,6 +25,7 @@ from cats_eye.model import (
 )
 from cats_eye.scheduler import CLOCK_PROBLEM, KEEPALIVE_PROBLEM, heartbeat_is_fresh
 from cats_eye.scheduler import PROBLEM as SCHEDULER_PROBLEM
+from cats_eye.stored_secrets import FILE, NONE, UNKNOWN
 
 NO_ESTIMATE = "no estimate yet"
 NO_JOBS = "No jobs are loaded."
@@ -125,7 +126,38 @@ def header(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> list[str]:
     unsent, error = alerts.waiting(conn)
     if unsent:
         lines.append(_sentence(alerts.unsent_sentence(unsent, error)))
+    lines.extend(sentence for _, sentence in secret_notices(conn, tz))
     return lines
+
+
+def secret_notices(conn: sqlite3.Connection, tz: tzinfo) -> list[tuple[str, str]]:
+    """(job key, sentence) for each job whose latest start gave a secret from other than its
+    usual source: the file in place of the kept copy, or nothing at all. By job name, then in
+    the order the job lists its secrets. The next start from the usual source clears it."""
+    uses = store.secret_uses(conn)
+    notices: list[tuple[str, str]] = []
+    for key, job in store.jobs(conn).items():
+        order = list(job.secrets)
+        mine = [use for use in uses.get(key, []) if use.env_name in job.secrets]
+        for use in sorted(mine, key=lambda use: order.index(use.env_name)):
+            when = show(use.at, tz)
+            if use.source == FILE and use.reason is not None:
+                notices.append(
+                    (
+                        key,
+                        f"{job.name} did not get the kept copy of {use.secret} when it last "
+                        f"started ({when}); it used the file.",
+                    )
+                )
+            elif use.source in (NONE, UNKNOWN):
+                notices.append(
+                    (
+                        key,
+                        f"{job.name} was not given {use.env_name} when it last started "
+                        f"({when}): {use.reason}.",
+                    )
+                )
+    return notices
 
 
 def shown(

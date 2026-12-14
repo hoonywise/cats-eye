@@ -31,6 +31,7 @@ from cats_eye.clock import Clock, from_text, local_zone, show
 from cats_eye.model import After, Job
 from cats_eye.scheduler import heartbeat_is_fresh
 from cats_eye.setup_cmd import TASK_NAME
+from cats_eye.stored_secrets import FILE, KEPT, give
 
 MINIMUM_PYTHON = (3, 12)
 KEEPER_SILENT_S = 20 * 60
@@ -383,6 +384,34 @@ def _mail(conn: sqlite3.Connection, smtp: Callable[..., Any]) -> list[Result]:
     return check_mail(settings, password, smtp=smtp)
 
 
+def _stored_secrets(conn: sqlite3.Connection) -> list[Result]:
+    """One line for each stored secret a job names: whether a value would come. It calls `give`
+    only to see whether one comes back, and never shows it."""
+    defined = store.stored_secrets(conn)
+    users: dict[str, list[str]] = {}
+    for job in store.jobs(conn).values():
+        for name in job.secrets.values():
+            if job.name not in users.setdefault(name, []):
+                users[name].append(job.name)
+    results: list[Result] = []
+    for name in sorted(users):
+        label = f"Stored secret {name}"
+        _, (one,) = give({"X": name}, defined)
+        if name not in defined:
+            results.append(
+                _warn(f"{label}: {', '.join(users[name])} refer to it, but it is not set up here")
+            )
+        elif one.source == KEPT:
+            results.append(_ok(f"{label}: the kept copy can be read"))
+        elif one.source == FILE and one.reason is None:
+            results.append(_ok(f"{label}: its file gives the value"))
+        elif one.source == FILE:
+            results.append(_warn(f"{label}: jobs get it from its file ({one.reason})"))
+        else:
+            results.append(_warn(f"{label}: nothing gives a value ({one.reason})"))
+    return results
+
+
 def _unsent(conn: sqlite3.Connection) -> list[Result]:
     count, error = alerts.waiting(conn)
     return [_warn(alerts.unsent_sentence(count, error))] if count else []
@@ -448,6 +477,7 @@ def checks(
     results += _safe("Keep-alive task", lambda: _task(home, run, platform))
     needs_db("Password store", _password_store)
     needs_db("Mail", lambda conn: _mail(conn, smtp))
+    needs_db("Stored secrets", _stored_secrets)
     needs_db("Jobs", lambda conn: check_jobs(store.jobs(conn)))
     needs_db("Unsent alerts", _unsent)
     needs_db("Recorded problems", _problems)
