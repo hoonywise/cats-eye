@@ -4,6 +4,7 @@ A problem is named by its kind only (`FileProblem.phrase`). The file's content a
 text are never copied, since either could hold a secret."""
 
 import json
+import re
 import tomllib
 from typing import Any
 
@@ -37,10 +38,19 @@ def _flatten(table: dict[str, Any], prefix: str = "") -> dict[str, str]:
     return found
 
 
-def _unquote(value: str) -> str:
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-        return value[1:-1]
-    return value
+_EXPORT = re.compile(r"export\s+")
+_COMMENT = re.compile(r"\s#")
+
+
+def _env_value(typed: str) -> str:
+    """A quoted value is what lies between its quotes, and the rest of the line is let go. An
+    unquoted one ends before a space (or tab) then #, as common .env readers read it."""
+    typed = typed.strip()
+    if typed[:1] in ('"', "'"):
+        end = typed.find(typed[0], 1)
+        if end > 0:
+            return typed[1:end]
+    return _COMMENT.split(typed, maxsplit=1)[0].strip()
 
 
 def _env(text: str) -> dict[str, str]:
@@ -49,10 +59,12 @@ def _env(text: str) -> dict[str, str]:
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        line = line.removeprefix("export ")
+        exported = _EXPORT.match(line)
+        if exported:
+            line = line[exported.end() :]
         name, _, value = line.partition("=")
         name = name.strip()
-        value = _unquote(value.strip())
+        value = _env_value(value)
         if name and value:
             found[name] = value
         else:

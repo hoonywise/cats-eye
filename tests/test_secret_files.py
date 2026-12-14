@@ -31,6 +31,27 @@ def test_an_env_file_from_windows_is_read(tmp_path: Path):
     assert secret_files.read(str(p), "C") == "plain value"
 
 
+@pytest.mark.parametrize(
+    ("line", "key", "value"),
+    [
+        ("A=abc # renew in March", "A", "abc"),
+        ('B="def" # note', "B", "def"),
+        ("B='d # e' # note", "B", "d # e"),
+        ("export\tC=x", "C", "x"),
+        ("D=abc#def", "D", "abc#def"),
+    ],
+    ids=["comment", "double-quoted", "single-quoted", "export-tab", "hash-in-value"],
+)
+def test_an_env_line_is_read_as_common_env_readers_read_it(
+    tmp_path: Path, line: str, key: str, value: str
+):
+    """A comment after the value is not part of it; `export` may be followed by any space."""
+    p = tmp_path / ".env"
+    p.write_text(line + "\n", encoding="utf-8")
+    assert secret_files.keys(str(p)) == [key]
+    assert secret_files.read(str(p), key) == value
+
+
 def _missing(tmp_path: Path) -> tuple[str, str, str]:
     return str(tmp_path / "nothing.env"), "TOKEN", "is not there"
 

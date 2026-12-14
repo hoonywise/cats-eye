@@ -65,7 +65,7 @@ The kind of file goes by its name (designer's call):
 |---|---|---|
 | ends in `.toml` | TOML (`tomllib`) | every text value, nested ones as a dotted path (`service.token`) |
 | ends in `.json` | JSON | the same |
-| anything else (`.env`, no ending) | `NAME=value` lines: blank lines and `#` lines skipped, an optional `export ` in front, one pair of matching quotes around the value removed | each name |
+| anything else (`.env`, no ending) | `NAME=value` lines: blank lines and `#` lines skipped, an optional `export` and a space in front; a quoted value is what lies between its quotes, the rest of the line let go; an unquoted one ends before a space then `#` (a comment) | each name |
 
 The file is read as UTF-8, with a byte-order mark allowed. A key whose value is empty counts as missing. When the file cannot be read, is not valid for its kind, or lacks the key, the reason is named by its kind only ("the file is not there", "it is not valid TOML", "it has no key PAT"), never with the file's content.
 
