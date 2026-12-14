@@ -162,10 +162,10 @@ Run: `.venv/bin/python -m pytest tests/test_stored_secrets.py tests/test_db.py -
 Expected: FAIL. `stored_secrets` is not found, and the version is 3.
 
 - [ ] **Step 3: Implement** the schema step, the three store functions and `stored_secrets.py` as in Interfaces.
-  - `change` writes inside one `db.transaction`.
-  - "Used by" reads `store.jobs(conn)` in that same transaction.
+  - `change` holds no transaction while it uses the password store, which can wait on the person (a Keychain dialog), so the scheduler and the runners can still write meanwhile. In order: it plans the act in one short read (`store.one_reading`); then it uses the store with no transaction open; then it writes the row in a short `db.transaction` that plans the act again from the row as it is by then, and raises that plan's refusal (the secret was changed meanwhile). "Used by" is read in each plan.
   - On a `set` with a value, `secrets.put` happens before the row is written, so a failing store leaves no row.
-  - On `forget` and `remove`, the row is written first, then `secrets.forget`.
+  - On `forget` and `remove` (of a secret that keeps a copy), `secrets.forget` happens before the row is written, so a failing store leaves the row as it was; a kept copy forgotten before a refused second plan stays forgotten.
+  - When the second plan refuses or the row cannot be written, a value just put for a row that kept no copy is forgotten again, if the store lets it.
 
 - [ ] **Step 4: Run them and see them pass**
 
@@ -238,7 +238,6 @@ git commit -m "feat: a job names the stored secrets it is given, in the jobs fil
 - Produces, `stored_secrets.py`:
   - The source words: `KEPT = "kept"`, `FILE = "file"`, `NONE = "none"`, `UNKNOWN = "unknown"`.
   - `@dataclass(frozen=True) class Given: env_name: str; secret: str; source: str; reason: str | None; line: str`.
-  - `def usual_source(secret: Secret) -> str` gives `KEPT` if `secret.keep`, else `FILE`.
   - `def give(wanted: Mapping[str, str], defined: Mapping[str, Secret], *, read_kept: Callable[[str], str | None] = secrets.get, read_file: Callable[[str, str], str] = secret_files.read) -> tuple[dict[str, str], list[Given]]` gives the values to add and one `Given` per entry, in `wanted`'s order. It never raises:
     - `secrets.Unavailable`, `FileProblem` and any other `Exception` become a reason.
     - Another error from `read_kept` is worded `the password store failed: {type(error).__name__}`, as `secrets` words its own.
@@ -257,15 +256,15 @@ git commit -m "feat: a job names the stored secrets it is given, in the jobs fil
   - `record_secret_uses(conn, job_key: str, given: Sequence[Given], at: datetime, run_id: int | None) -> None` replaces every `secret_uses` row of the job with these, in one transaction.
   - `secret_uses(conn) -> dict[str, list[Use]]` gives them by job key.
   - `@dataclass(frozen=True) class Use: env_name: str; secret: str; source: str; reason: str | None; at: datetime; run_id: int | None` is declared in `store.py`.
-- Runner (`runner._run`): after the try is recorded and before `_start`:
-  1. read `store.stored_secrets(conn)`;
-  2. call `give(job.secrets, defined)`;
-  3. call `record_secret_uses(conn, job.key, given, started, run_id)`;
-  4. make the output folder and write each `line` plus `"\n"` into the try's output (`"ab"`);
-  5. start with `env = {**job.env, **values}`.
+- Runner (`runner._run`): after the try is recorded and before `_start`, only when `job.secrets` is not empty (a job with none does nothing more than before):
+  1. look the values up with `stored_secrets.look_up_while(home, job.secrets, go_on, every_s=poll_every)`: on a thread of its own, it reads the definitions on a connection of that thread and runs `give`'s rules. `go_on` is called first and then at each step: it looks for a stop request and writes a heartbeat every `beat_every` seconds (the first at once). When it says not to go on, the try ends unstarted: stopped, or interrupted when the run has moved on. There is no limit.
+  2. call `record_secret_uses(conn, job.key, found.given, started, run_id)`, guarded (a database error is logged);
+  3. make the output folder and write `stored_secrets.output_lines(found.given)` into the try's output (`"ab"`);
+  4. take the time limit's origin (`began`), then start with `env = {**job.env, **found.values}`.
 
-  `_start` takes one more argument, `drop: Collection[str]`, the names that were not given. They are removed from `{**os.environ, **env}` before the child starts (amended spec 5.4).
-- Scheduler (`_ask_check`): the same steps for the check, with the lines written into `check.log` before each ask starts, and the record made with that run's id.
+  `_start` takes one more argument, `drop: Collection[str]` (`found.drop`), the names that were not given. They are removed from `{**os.environ, **env}` before the child starts (amended spec 5.4).
+- Scheduler (`_ask_check`): the same for the check, with `stored_secrets.look_up(home, job.secrets, within_s=CHECK_LOOKUP_S)` (10 s): an entry not looked up by then is not given, with the reason `looking it up took longer than 10 seconds`, and the lookup ends on its own. The lines go into `check.log` before each ask starts, and the record is made with that run's id; a failure of either is logged and the check is asked. The check's `CHECK_LIMIT_S` counts from after the lookup.
+- A read of the definitions that fails gives each entry `NONE` with the reason `the stored secrets could not be read here: {Kind}`.
 
 - [ ] **Step 1: Write the failing tests**
   - In `tests/test_stored_secrets.py`, with `give` and stub readers:
@@ -309,7 +308,7 @@ git commit -m "feat: a job and its check are given their stored secrets, and say
 - Test: `tests/test_today.py`, `tests/test_doctor.py`, `tests/test_dashboard_day.py`
 
 **Interfaces:**
-- Consumes: `store.secret_uses`, `Use` (Task 4); `usual_source`, `KEPT`, `FILE`, `NONE`, `UNKNOWN`, `give`, `store.stored_secrets` (Tasks 2 and 4).
+- Consumes: `store.secret_uses`, `Use` (Task 4); `KEPT`, `FILE`, `NONE`, `UNKNOWN`, `give`, `store.stored_secrets` (Tasks 2 and 4). A use is not from its usual source when it came from the file with a reason (the kept copy gave nothing), or not at all; the record says so by itself, so no definition is read for it.
 - Produces: `today.secret_notices(conn, tz) -> list[tuple[str, str]]`, giving `(job_key, sentence)` for each job in `store.jobs(conn)` whose uses include one not from its secret's usual source (spec 5.7). The order is by job name, then the job's `secrets` order. Sentences, exact words, with `{when}` = `clock.show(use.at, tz)`:
   - `{Job name} did not get the kept copy of {secret} when it last started ({when}); it used the file.`
   - `{Job name} was not given {ENV} when it last started ({when}): {reason}.`, where `reason` is the record's reason (for unknown: `there is no stored secret "{secret}" here`).
@@ -362,7 +361,7 @@ git commit -m "feat: a secret that did not come from its usual source is a notic
   - **`secrets list`** prints one block per secret:
     - `report-token`
     - `  kept copy: stored` (or `missing`, `cannot be read ({error})` with the `secrets.Unavailable` text, or `none`)
-    - `  file: {file} → {key} (found)` (or `({problem})`, the `FileProblem` text), only when there is a file
+    - `  file: {file}, key {key} (found)` (or `({problem})`, the `FileProblem` text), only when there is a file. A comma, not an arrow: an arrow does not print in some Windows console code pages.
     - `  used by: Report refresh, Report export` (or `no job`)
 
     With no secrets it prints `There are no stored secrets.`

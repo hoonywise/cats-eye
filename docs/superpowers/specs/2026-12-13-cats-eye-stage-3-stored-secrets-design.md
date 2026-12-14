@@ -1,6 +1,6 @@
 # cats-eye stage 3: stored secrets
 
-Date: 2026-12-13. Status: draft for the owner's review.
+Date: 2026-12-13. Status: approved 2026-12-13; part A built (PR #12).
 
 This note adds to the main design (`2026-12-08-cats-eye-design.md`, section 11) and to the stage 2 note (`2026-12-10-cats-eye-stage-2-dashboard-design.md`). Where they disagree, this note wins. **Owner's decision** marks what the owner chose. **Designer's call** marks what the designer chose; the owner said "go with your recommendation", and section 9 lists every call so it can be checked.
 
@@ -95,15 +95,23 @@ Why the inherited value is removed: an account can already hold a variable of th
 Before the command's own output, the runner writes one line into the try's output for each entry, names and reasons only (designer's call):
 
 - `cats-eye: REPORT_TOKEN is the kept copy of the stored secret "report-token".`
-- `cats-eye: REPORT_TOKEN comes from the file C:\work\reports\.env, because the stored secret "report-token" has no kept copy here.` (or "the password store could not be read: <kind of error>")
-- `cats-eye: REPORT_TOKEN was not given: the stored secret "report-token" has no kept copy here and its file has no key TOKEN.`
+- `cats-eye: REPORT_TOKEN comes from the file C:\work\reports\.env, because the stored secret "report-token" has no kept copy here.` (or `because the password store failed: Exception`, naming the kind of error only)
+- `cats-eye: REPORT_TOKEN was not given: the stored secret "report-token" has no kept copy here and the file C:\work\reports\.env has no key TOKEN.`
 - `cats-eye: REPORT_TOKEN was not given: there is no stored secret "report-token" here.`
+- `cats-eye: REPORT_TOKEN was not given: the stored secrets could not be read here: OperationalError.` (the database could not say what the stored secrets are)
+- `cats-eye: REPORT_TOKEN was not given: looking it up took longer than 10 seconds.` (a check only, below)
 
 A job's check gets the same values, in the same order, and the same lines go at the top of its `check.log`.
 
+Looking the values up never stalls anything (amended 2026-12-13, after the review of PR #12). A read can take a long time: a file on a share that does not answer, or a password store waiting on a dialog. So the values are looked up on a thread of their own:
+
+- **The runner** waits as long as they take, and meanwhile keeps the run's heartbeat and looks for a stop request. A stop asked meanwhile ends the try without starting the command, as a stop asked before it began does. The job's time limit (`too_long`) counts from the command's start, not from the lookup.
+- **The scheduler** waits at most 10 seconds for a check's values, so its tick is never held up for long. An entry not found by then is not given ("looking it up took longer than 10 seconds"), the check is asked all the same, and the lookup ends on its own. The check's own 60 seconds count from its start, after the lookup.
+- A job that names no stored secret does nothing more at its start than it did before stored secrets.
+
 A secret that is removed while a job that names it is running changes nothing for that try: the value was given when it started.
 
-Each start also records, for each entry, where its value came from: the kept copy, the file, nothing, or "no such secret here". It records names and that one word only, never a value or a file's content. The notice (5.7) reads it.
+Each start also records, for each entry, where its value came from: the kept copy, the file, nothing, or "no such secret here". It records names, that one word and the reason a source gave nothing (the words of its output line), never a value or a file's content. The notice (5.7) reads it.
 
 ### 5.5 The settings page
 
@@ -144,7 +152,7 @@ The same rules hold as on the page: at least one source; no removal while a job 
 Owner's decision: a fallback reaches the owner as a notice on the home page, in the strip that already warns about the scheduler, the clock, the keep-alive and unsent mail. There is no email for it: a fallback that worked is not a failure, and when no source works and the job's sign-in fails, the job's own failure email already goes out.
 
 - **The usual source** of a secret is its kept copy when it keeps one, else its file.
-- **A notice is shown** for each job whose latest start (a try or its check) did not get a secret from its usual source: it came from the file instead, it was not given, or the secret is not set up here. For example: "Report refresh did not get the kept copy of report-token when it last started (Tue Dec 8, 8:45 AM); it used the file." or "Report refresh was not given REPORT_TOKEN when it last started (Tue Dec 8, 8:45 AM): the stored secret report-token has no kept copy here and its file has no key TOKEN." The notice names when, since it can stay up past that day.
+- **A notice is shown** for each job whose latest start (a try or its check) did not get a secret from its usual source: it came from the file instead, it was not given, or the secret is not set up here. For example: "Report refresh did not get the kept copy of report-token when it last started (Tue Dec 8, 8:45 AM); it used the file." or "Report refresh was not given REPORT_TOKEN when it last started (Tue Dec 8, 8:45 AM): the stored secret "report-token" has no kept copy here and the file C:\work\reports\.env has no key TOKEN." The notice names when, since it can stay up past that day.
 - **It stays** while that is so, and **goes** at the job's next start that gets every secret from its usual source.
 - **The job's pane** shows the same sentence near the top, so it is there when the job is opened.
 - The eye keeps its meaning: a fallback alone does not make it red (designer's call). The job still got a value, or may still read its own file; when that fails, the failed run makes the eye red as any failure does.
@@ -172,8 +180,8 @@ A value is never printed. `doctor` reads it only to see that there is one.
 
 Two pull requests (designer's call):
 
-- **A: the engine.** The database table, the password store items, reading files, a job's `secrets` in the jobs file and the model, giving values at start (runner and check) with the output lines and the record of where each came from, `jobs load` and `jobs save`, the command line, and `doctor`.
-- **B: the page.** The Stored secrets section, the form box, the pane's lines, and the home-page notice.
+- **A: the engine** (built, PR #12). The database table, the password store items, reading files, a job's `secrets` in the jobs file and the model, giving values at start (runner and check) with the output lines and the record of where each came from, `jobs load` and `jobs save`, the command line, and `doctor`. It also took in the home-page notice (5.7), through the home page's existing strip, and the job form's carry-through: saving a job from its form keeps the stored secrets it is given, as it came, until B gives the form its box.
+- **B: the page.** The Stored secrets section, the form box, and the pane's lines.
 
 After B, the owner checks on the target PC: keep the cats-eye token as a kept copy, point the same secret at a project's own file, name it on both real jobs, and read the output lines of the next morning's runs. The owner's project changes, reading the environment first, go in separately, before that check.
 
