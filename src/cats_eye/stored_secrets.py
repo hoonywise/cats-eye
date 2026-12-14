@@ -323,9 +323,12 @@ def environment(
 ) -> dict[str, str]:
     """`base` with `add` over it and the names in `drop` taken out: a name a job lists under its
     secrets comes only from cats-eye, never from the account's own environment (spec 5.4). With
-    `any_case`, as on Windows, a name is dropped whatever its case."""
-    merged = {**base, **add}
+    `any_case`, as on Windows, a name is the same whatever its case: a name in `base` that `add`
+    or `drop` names in another case is taken out first, so the child is never given both."""
     if any_case:
         gone = {name.upper() for name in drop}
-        return {key: value for key, value in merged.items() if key.upper() not in gone}
+        covered = gone | {name.upper() for name in add}
+        kept = {key: value for key, value in base.items() if key.upper() not in covered}
+        return {key: value for key, value in {**kept, **add}.items() if key.upper() not in gone}
+    merged = {**base, **add}
     return {key: value for key, value in merged.items() if key not in drop}

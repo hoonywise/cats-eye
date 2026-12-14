@@ -654,6 +654,21 @@ def test_a_name_not_given_is_taken_out_of_the_environment():
     assert environment(base, {}, ["report_token"], any_case=False) == base
 
 
+def test_on_windows_a_given_name_replaces_the_inherited_one_in_any_case():
+    """Windows passes both spellings to the child, and which one it reads is up to the child."""
+    base = {"PATH": "/bin", "REPORT_TOKEN": "other-tool"}
+    assert environment(base, {"report_token": "tok-123"}, [], any_case=True) == {
+        "PATH": "/bin",
+        "report_token": "tok-123",
+    }
+    assert environment(base, {}, ["report_token"], any_case=True) == {"PATH": "/bin"}
+    # Elsewhere the two spellings are two names.
+    assert environment(base, {"report_token": "tok-123"}, [], any_case=False) == {
+        **base,
+        "report_token": "tok-123",
+    }
+
+
 @pytest.mark.parametrize("module", ["stored_secrets", "jobsfile", "store", "runner", "scheduler"])
 def test_each_module_imports_first_in_a_fresh_process(module: str):
     # In-process imports hide a cycle: the first module imported decides whether it bites.

@@ -5,9 +5,10 @@ it raises, so one run of a command shows them all. The dict shape is the one `to
 the file (same keys, durations as text, times as "HH:MM", days as names), so it survives JSON.
 """
 
+import os
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import time
 from typing import Any
 
@@ -137,6 +138,17 @@ def _read_shared(raw: Any, problems: list[str]) -> dict[str, str | None]:
     return shared
 
 
+def in_env_and_secrets(
+    env: Iterable[str], secrets: Iterable[str], *, any_case: bool = os.name == "nt"
+) -> list[str]:
+    """The names in `env` that `secrets` names too, in order of name. With `any_case`, as on
+    Windows, a name is the same whatever its case."""
+    if any_case:
+        given = {name.upper() for name in secrets}
+        return sorted(name for name in env if name.upper() in given)
+    return sorted(set(env) & set(secrets))
+
+
 def _read_job(key: str, data: Any, problems: list[str]) -> Job:
     if not isinstance(data, Mapping):
         problems.append(f"{key}: a job is a table, like [jobs.{key}]")
@@ -165,7 +177,7 @@ class _Reader:
         tries, retry_wait_s = self.if_fails(data["if_fails"]) if "if_fails" in data else (0, 0)
         env = self.env(data["env"]) if "env" in data else {}
         secrets = self.secrets(data["secrets"]) if "secrets" in data else {}
-        for name in env.keys() & secrets.keys():
+        for name in in_env_and_secrets(env, secrets):
             self.bad(f'"{name}" is both in env and in secrets')
         return Job(
             key=self.key,

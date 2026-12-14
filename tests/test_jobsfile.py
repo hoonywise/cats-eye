@@ -210,6 +210,14 @@ def test_a_mistake_is_named(change, problem):
         assert problem in found.value.problems
 
 
+def test_a_name_in_env_and_in_secrets_is_the_same_in_any_case_on_windows():
+    env = {"REPORT_TOKEN": "x", "MODE": "full", "Region": "west"}
+    secrets = {"report_token": "report-token", "REGION": "region-key", "OTHER": "other-key"}
+    assert jobsfile.in_env_and_secrets(env, secrets, any_case=True) == ["REPORT_TOKEN", "Region"]
+    assert jobsfile.in_env_and_secrets(env, secrets, any_case=False) == []
+    assert jobsfile.in_env_and_secrets({"B": "1", "A": "2"}, {"A": "a", "B": "b"}) == ["A", "B"]
+
+
 def test_a_jobs_secrets_are_read_and_written_inline():
     text = EXAMPLE.replace(
         'too_long = "2h"',
