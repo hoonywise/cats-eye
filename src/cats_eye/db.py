@@ -52,6 +52,16 @@ _STEPS: tuple[str, ...] = (
     # 3: whether a job was last changed on the page (1) or by a jobs file (0); on a removed job's
     # row, whether it was removed on the page.
     "ALTER TABLE jobs ADD COLUMN changed_on_page INTEGER NOT NULL DEFAULT 0;",
+    # 4: the stored secrets (whether a copy is kept, and the file and key to read; a value is
+    # never here, only in the password store), and where each of a job's secrets came from when
+    # it last started.
+    """
+CREATE TABLE stored_secrets (name TEXT PRIMARY KEY, keep INTEGER NOT NULL, file TEXT,
+  file_key TEXT);
+CREATE TABLE secret_uses (job_key TEXT NOT NULL, env_name TEXT NOT NULL, secret TEXT NOT NULL,
+  source TEXT NOT NULL, reason TEXT, at TEXT NOT NULL, run_id INTEGER,
+  PRIMARY KEY (job_key, env_name));
+""",
 )
 SCHEMA_VERSION = len(_STEPS)
 

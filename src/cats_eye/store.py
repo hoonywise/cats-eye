@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cats_eye import db, jobsfile, paths
 from cats_eye.clock import from_text, to_text
@@ -30,6 +30,9 @@ from cats_eye.model import (
     State,
     Try,
 )
+
+if TYPE_CHECKING:  # stored_secrets imports this module, so `Secret` is imported where it is used
+    from cats_eye.stored_secrets import Secret
 
 _log = logging.getLogger("cats_eye.scheduler")  # clean_up runs in the scheduler, so its log
 
@@ -162,6 +165,37 @@ def add_shared(conn: sqlite3.Connection, keys: Iterable[str]) -> None:
             "INSERT INTO shared (key, name) VALUES (?, NULL) ON CONFLICT(key) DO NOTHING",
             [(key,) for key in keys],
         )
+
+
+# ---------------------------------------------------------------- stored secrets
+
+
+def stored_secrets(conn: sqlite3.Connection) -> "dict[str, Secret]":
+    """The stored secrets, in order of name. A value is never in the database: only whether a copy
+    is kept in the password store, and the file and key to read."""
+    from cats_eye.stored_secrets import Secret
+
+    rows = conn.execute("SELECT * FROM stored_secrets ORDER BY name").fetchall()
+    return {
+        row["name"]: Secret(row["name"], bool(row["keep"]), row["file"], row["file_key"])
+        for row in rows
+    }
+
+
+def put_stored_secret(conn: sqlite3.Connection, secret: "Secret") -> None:
+    """Add the stored secret, or replace the one of that name."""
+    with db.transaction(conn):
+        conn.execute(
+            "INSERT INTO stored_secrets (name, keep, file, file_key) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET keep = excluded.keep, file = excluded.file, "
+            "file_key = excluded.file_key",
+            (secret.name, int(secret.keep), secret.file, secret.file_key),
+        )
+
+
+def delete_stored_secret(conn: sqlite3.Connection, name: str) -> None:
+    with db.transaction(conn):
+        conn.execute("DELETE FROM stored_secrets WHERE name = ?", (name,))
 
 
 # ---------------------------------------------------------------- runs

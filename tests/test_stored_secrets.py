@@ -1,0 +1,487 @@
+import sqlite3
+from collections.abc import Callable
+from pathlib import Path
+
+import keyring
+import pytest
+
+from cats_eye import db, store
+from cats_eye.clock import utc
+from cats_eye.model import Job, State
+from cats_eye.stored_secrets import MAX_BYTES, Act, Refused, Secret, change, item, preview
+from tests.builders import job
+from tests.conftest import FakeKeyring, RaisingKeyring
+
+ITEM = ("cats-eye", "secret:report-token")
+NOW = utc(2026, 12, 13, 16)
+
+
+def conn_for(home: Path) -> sqlite3.Connection:
+    return db.connect(home)
+
+
+def _env_file(tmp_path: Path) -> Path:
+    """Where a made-up project keeps its token. It need not be there: a file is read only when a
+    job starts."""
+    return tmp_path / "reports" / ".env"
+
+
+def _save_jobs(conn: sqlite3.Connection, *jobs: Job) -> None:
+    empty = State({}, (), (), NOW, NOW)
+    with db.transaction(conn):
+        store.save_state(conn, empty, State({j.key: j for j in jobs}, (), (), NOW, NOW), NOW)
+
+
+def _reason(caught: pytest.ExceptionInfo[Refused]) -> str:
+    return str(caught.value)
+
+
+def test_a_secret_is_added_with_a_kept_copy_that_is_only_in_the_store(
+    home: Path, fake_keyring: FakeKeyring
+):
+    conn = conn_for(home)
+    assert change(conn, Act("set", "report-token", value="tok-123")) == ["report-token is added."]
+    assert store.stored_secrets(conn)["report-token"] == Secret("report-token", True)
+    assert item("report-token") == "secret:report-token"
+    assert fake_keyring.stored[ITEM] == "tok-123"
+    files = list(home.glob("cats-eye.db*"))
+    assert files
+    for path in files:
+        assert b"tok-123" not in path.read_bytes(), path.name
+
+
+def test_a_secret_read_from_a_file_keeps_only_the_path_and_key(
+    home: Path, fake_keyring: FakeKeyring, tmp_path: Path
+):
+    path = _env_file(tmp_path)
+    conn = conn_for(home)
+    done = change(conn, Act("set", "report-token", file=str(path), key="TOKEN"))
+    assert done == ["report-token is added."]
+    assert store.stored_secrets(conn) == {
+        "report-token": Secret("report-token", False, str(path), "TOKEN")
+    }
+    assert fake_keyring.stored == {}
+
+
+def test_preview_says_what_would_happen_and_writes_nothing(
+    home: Path, fake_keyring: FakeKeyring, tmp_path: Path
+):
+    path = _env_file(tmp_path)
+    conn = conn_for(home)
+    act = Act("set", "report-token", value="tok-123", file=str(path), key="TOKEN")
+    assert preview(conn, act) == [
+        f"report-token will be added, with a kept copy, read from {path} → TOKEN "
+        "when that is missing."
+    ]
+    assert store.stored_secrets(conn) == {}
+    assert fake_keyring.stored == {}
+
+
+def test_the_secrets_are_given_in_name_order(home: Path, fake_keyring: FakeKeyring):
+    conn = conn_for(home)
+    change(conn, Act("set", "report-token", value="tok-123"))
+    change(conn, Act("set", "other-token", value="tok-456"))
+    assert list(store.stored_secrets(conn)) == ["other-token", "report-token"]
+
+
+# ---------------------------------------------------------------- what each act says
+
+Setup = Callable[[sqlite3.Connection, str], None]
+
+
+def _nothing(conn: sqlite3.Connection, file: str) -> None:
+    pass
+
+
+def _kept(conn: sqlite3.Connection, file: str) -> None:
+    change(conn, Act("set", "report-token", value="tok-123"))
+
+
+def _filed(conn: sqlite3.Connection, file: str) -> None:
+    change(conn, Act("set", "report-token", file=file, key="TOKEN"))
+
+
+def _both(conn: sqlite3.Connection, file: str) -> None:
+    change(conn, Act("set", "report-token", value="tok-123", file=file, key="TOKEN"))
+
+
+_SAYS: list[tuple[str, Setup, Act, list[str], list[str]]] = [
+    (
+        "new, value only",
+        _nothing,
+        Act("set", "report-token", value="tok-123"),
+        ["report-token will be added, with a kept copy."],
+        ["report-token is added."],
+    ),
+    (
+        "new, file only",
+        _nothing,
+        Act("set", "report-token", file="{file}", key="TOKEN"),
+        ["report-token will be added, read from {file} → TOKEN."],
+        ["report-token is added."],
+    ),
+    (
+        "new, both",
+        _nothing,
+        Act("set", "report-token", value="tok-123", file="{file}", key="TOKEN"),
+        [
+            "report-token will be added, with a kept copy, read from {file} → TOKEN "
+            "when that is missing."
+        ],
+        ["report-token is added."],
+    ),
+    (
+        "a value for one with a copy",
+        _kept,
+        Act("set", "report-token", value="tok-456"),
+        ["The kept copy of report-token will be replaced."],
+        ["The kept copy of report-token is saved."],
+    ),
+    (
+        "a value for one with none",
+        _filed,
+        Act("set", "report-token", value="tok-456"),
+        ["The kept copy of report-token will be kept."],
+        ["The kept copy of report-token is saved."],
+    ),
+    (
+        "a file for one with a copy",
+        _kept,
+        Act("set", "report-token", file="{file}", key="TOKEN"),
+        ["report-token will be read from {file} → TOKEN when it has no kept copy."],
+        ["The file of report-token is saved."],
+    ),
+    (
+        "a file for one with none",
+        _filed,
+        Act("set", "report-token", file="{file}", key="OTHER"),
+        ["report-token will be read from {file} → OTHER."],
+        ["The file of report-token is saved."],
+    ),
+    (
+        "both for one with none",
+        _filed,
+        Act("set", "report-token", value="tok-456", file="{file}", key="OTHER"),
+        [
+            "The kept copy of report-token will be kept.",
+            "report-token will be read from {file} → OTHER when it has no kept copy.",
+        ],
+        ["The kept copy of report-token is saved.", "The file of report-token is saved."],
+    ),
+    (
+        "forget",
+        _both,
+        Act("forget", "report-token"),
+        ["The kept copy of report-token will be forgotten."],
+        ["The kept copy of report-token is forgotten."],
+    ),
+    (
+        "unfile",
+        _both,
+        Act("unfile", "report-token"),
+        ["report-token will no longer be read from a file."],
+        ["The file of report-token is removed."],
+    ),
+    (
+        "remove, with a copy",
+        _kept,
+        Act("remove", "report-token"),
+        ["report-token will be removed, with its kept copy."],
+        ["report-token is removed."],
+    ),
+    (
+        "remove, with none",
+        _filed,
+        Act("remove", "report-token"),
+        ["report-token will be removed."],
+        ["report-token is removed."],
+    ),
+]
+
+
+def _filled(act: Act, file: str) -> Act:
+    if act.file is None:
+        return act
+    return Act(act.kind, act.name, act.value, act.file.format(file=file), act.key)
+
+
+@pytest.mark.parametrize(
+    ("setup", "act", "will", "done"),
+    [case[1:] for case in _SAYS],
+    ids=[case[0] for case in _SAYS],
+)
+def test_each_act_says_what_it_will_do_and_then_what_it_did(
+    home: Path,
+    fake_keyring: FakeKeyring,
+    tmp_path: Path,
+    setup: Setup,
+    act: Act,
+    will: list[str],
+    done: list[str],
+):
+    file = str(_env_file(tmp_path))
+    conn = conn_for(home)
+    setup(conn, file)
+    act = _filled(act, file)
+    assert preview(conn, act) == [line.format(file=file) for line in will]
+    assert change(conn, act) == [line.format(file=file) for line in done]
+
+
+# ---------------------------------------------------------------- refusals
+
+_BAD_NAME = (
+    "a stored secret's name uses lowercase letters, digits and single hyphens, like report-token"
+)
+_NOTHING_LEFT = "it would have nothing left to give; remove it instead"
+_TASK_3 = pytest.mark.xfail(strict=True, reason="Job.secrets arrives in Task 3")
+
+
+def _used_by_one(conn: sqlite3.Connection, file: str) -> None:
+    _both(conn, file)
+    named = {"REPORT_TOKEN": "report-token"}
+    _save_jobs(conn, job("report-refresh", name="Report refresh", secrets=named))
+
+
+def _used_by_two(conn: sqlite3.Connection, file: str) -> None:
+    _both(conn, file)
+    named = {"REPORT_TOKEN": "report-token"}
+    _save_jobs(
+        conn,
+        job("report-refresh", name="Report refresh", secrets=named),
+        job("report-export", name="Report export", secrets={"TOKEN": "report-token", **named}),
+    )
+
+
+_REFUSALS = [
+    pytest.param(_nothing, Act("set", "Report_Token", value="tok-123"), _BAD_NAME, id="capitals"),
+    pytest.param(_nothing, Act("set", "report--token", value="x"), _BAD_NAME, id="double hyphen"),
+    pytest.param(_nothing, Act("set", "-report", value="x"), _BAD_NAME, id="leading hyphen"),
+    pytest.param(_nothing, Act("set", "", value="x"), _BAD_NAME, id="empty name"),
+    pytest.param(_kept, Act("forget", "report token"), _BAD_NAME, id="a space in a forget"),
+    pytest.param(
+        _nothing,
+        Act("set", "report-token"),
+        "give a value to keep, or a file and the key to read in it",
+        id="no source",
+    ),
+    pytest.param(
+        _nothing, Act("set", "report-token", value="   "), "no value was given", id="empty value"
+    ),
+    pytest.param(
+        _nothing,
+        Act("set", "report-token", value="x" * (MAX_BYTES + 1)),
+        "the value is longer than the password store can keep (2,560 bytes)",
+        id="too long",
+    ),
+    pytest.param(
+        _nothing,
+        Act("set", "report-token", value="é" * (MAX_BYTES // 2 + 1)),
+        "the value is longer than the password store can keep (2,560 bytes)",
+        id="too long in bytes, not letters",
+    ),
+    pytest.param(
+        _nothing,
+        Act("set", "report-token", file="{file}"),
+        "a file needs the key to read in it",
+        id="a file without a key",
+    ),
+    pytest.param(
+        _nothing,
+        Act("set", "report-token", file="{file}", key="  "),
+        "a file needs the key to read in it",
+        id="a file with an empty key",
+    ),
+    pytest.param(
+        _nothing,
+        Act("set", "report-token", value="tok-123", key="TOKEN"),
+        "a file needs the key to read in it",
+        id="a key without a file",
+    ),
+    pytest.param(
+        _nothing,
+        Act("set", "report-token", file="reports/.env", key="TOKEN"),
+        "the file must be given as a full path",
+        id="a relative path",
+    ),
+    pytest.param(
+        _nothing,
+        Act("set", "report-token", file="\\reports\\.env", key="TOKEN"),
+        "the file must be given as a full path",
+        id="no drive",
+    ),
+    pytest.param(
+        _nothing,
+        Act("set", "report-token", file="", key="TOKEN"),
+        "the file must be given as a full path",
+        id="an empty path",
+    ),
+    pytest.param(
+        _nothing,
+        Act("forget", "report-token"),
+        'there is no stored secret "report-token"',
+        id="forget, none",
+    ),
+    pytest.param(
+        _nothing,
+        Act("unfile", "report-token"),
+        'there is no stored secret "report-token"',
+        id="unfile, none",
+    ),
+    pytest.param(
+        _kept,
+        Act("remove", "other-token"),
+        'there is no stored secret "other-token"',
+        id="remove, none",
+    ),
+    pytest.param(_kept, Act("forget", "report-token"), _NOTHING_LEFT, id="forget the only source"),
+    pytest.param(_filed, Act("unfile", "report-token"), _NOTHING_LEFT, id="unfile the only source"),
+    pytest.param(
+        _used_by_one,
+        Act("remove", "report-token"),
+        '"report-token" is used by Report refresh; change that job first',
+        id="used by one job",
+        marks=_TASK_3,
+    ),
+    pytest.param(
+        _used_by_two,
+        Act("remove", "report-token"),
+        '"report-token" is used by Report export, Report refresh; change those jobs first',
+        id="used by two jobs",
+        marks=_TASK_3,
+    ),
+]
+
+
+@pytest.mark.parametrize(("setup", "act", "reason"), _REFUSALS)
+def test_each_refusal_is_said_and_changes_nothing(
+    home: Path,
+    fake_keyring: FakeKeyring,
+    tmp_path: Path,
+    setup: Setup,
+    act: Act,
+    reason: str,
+):
+    file = str(_env_file(tmp_path))
+    conn = conn_for(home)
+    setup(conn, file)
+    act = _filled(act, file)
+    before = store.stored_secrets(conn), dict(fake_keyring.stored)
+    with pytest.raises(Refused) as caught:
+        preview(conn, act)
+    assert _reason(caught) == reason
+    with pytest.raises(Refused) as caught:
+        change(conn, act)
+    assert _reason(caught) == reason
+    assert (store.stored_secrets(conn), fake_keyring.stored) == before
+
+
+def test_a_value_of_the_most_bytes_is_kept(home: Path, fake_keyring: FakeKeyring):
+    conn = conn_for(home)
+    change(conn, Act("set", "report-token", value="é" * (MAX_BYTES // 2)))
+    assert fake_keyring.stored[ITEM] == "é" * (MAX_BYTES // 2)
+
+
+def test_an_act_of_no_known_kind_is_a_mistake(home: Path, fake_keyring: FakeKeyring):
+    with pytest.raises(ValueError):
+        change(conn_for(home), Act("rename", "report-token"))
+
+
+# ---------------------------------------------------------------- what was typed
+
+
+def test_a_pasted_value_loses_the_space_around_it(home: Path, fake_keyring: FakeKeyring):
+    conn = conn_for(home)
+    change(conn, Act("set", "report-token", value="  tok-123\r\n"))
+    assert fake_keyring.stored[ITEM] == "tok-123"
+    with pytest.raises(Refused) as caught:
+        change(conn, Act("set", "other-token", value=" \n "))
+    assert _reason(caught) == "no value was given"
+    assert list(store.stored_secrets(conn)) == ["report-token"]
+
+
+def test_a_quoted_path_loses_its_quotes(home: Path, fake_keyring: FakeKeyring, tmp_path: Path):
+    path = _env_file(tmp_path)
+    conn = conn_for(home)
+    change(conn, Act("set", "report-token", file=f' "{path}"\n', key=" TOKEN "))
+    assert store.stored_secrets(conn)["report-token"] == Secret(
+        "report-token", False, str(path), "TOKEN"
+    )
+
+
+# ---------------------------------------------------------------- forgetting and removing
+
+
+def test_forget_and_unfile_keep_at_least_one_source(
+    home: Path, fake_keyring: FakeKeyring, tmp_path: Path
+):
+    path = _env_file(tmp_path)
+    conn = conn_for(home)
+    change(conn, Act("set", "report-token", value="tok-123", file=str(path), key="TOKEN"))
+    assert change(conn, Act("forget", "report-token")) == [
+        "The kept copy of report-token is forgotten."
+    ]
+    assert store.stored_secrets(conn)["report-token"] == Secret(
+        "report-token", False, str(path), "TOKEN"
+    )
+    assert fake_keyring.stored == {}
+    with pytest.raises(Refused) as caught:
+        change(conn, Act("unfile", "report-token"))
+    assert _reason(caught) == _NOTHING_LEFT
+
+
+def test_unfile_keeps_the_copy(home: Path, fake_keyring: FakeKeyring, tmp_path: Path):
+    conn = conn_for(home)
+    _both(conn, str(_env_file(tmp_path)))
+    change(conn, Act("unfile", "report-token"))
+    assert store.stored_secrets(conn)["report-token"] == Secret("report-token", True)
+    assert fake_keyring.stored == {ITEM: "tok-123"}
+
+
+def test_remove_forgets_the_kept_copy(home: Path, fake_keyring: FakeKeyring, tmp_path: Path):
+    conn = conn_for(home)
+    _both(conn, str(_env_file(tmp_path)))
+    assert change(conn, Act("remove", "report-token")) == ["report-token is removed."]
+    assert store.stored_secrets(conn) == {}
+    assert fake_keyring.stored == {}
+    _kept(conn, "")
+    del fake_keyring.stored[ITEM]  # the store lost it
+    assert change(conn, Act("remove", "report-token")) == ["report-token is removed."]
+    assert store.stored_secrets(conn) == {}
+
+
+# ---------------------------------------------------------------- a password store that fails
+
+
+def test_a_store_that_fails_is_said_by_its_kind(home: Path, raising_keyring: RaisingKeyring):
+    conn = conn_for(home)
+    with pytest.raises(Refused) as caught:
+        change(conn, Act("set", "report-token", value="tok-123"))
+    assert _reason(caught) == "the value was not kept: the password store failed: Exception"
+    assert RaisingKeyring.SAID not in _reason(caught)
+    assert store.stored_secrets(conn) == {}
+
+
+@pytest.mark.parametrize("kind", ["forget", "remove"])
+def test_a_store_that_fails_to_forget_changes_nothing(
+    home: Path, fake_keyring: FakeKeyring, tmp_path: Path, kind: str
+):
+    conn = conn_for(home)
+    _both(conn, str(_env_file(tmp_path)))
+    before = store.stored_secrets(conn)
+    keyring.set_keyring(RaisingKeyring())  # the fixture puts the fake one back afterwards
+    with pytest.raises(Refused) as caught:
+        change(conn, Act(kind, "report-token"))
+    assert _reason(caught) == (
+        "the kept copy was not forgotten: the password store failed: Exception"
+    )
+    assert RaisingKeyring.SAID not in _reason(caught)
+    assert store.stored_secrets(conn) == before
+
+
+def test_removing_a_secret_with_no_copy_does_not_need_the_store(
+    home: Path, raising_keyring: RaisingKeyring, tmp_path: Path
+):
+    conn = conn_for(home)
+    _filed(conn, str(_env_file(tmp_path)))
+    assert change(conn, Act("remove", "report-token")) == ["report-token is removed."]
+    assert store.stored_secrets(conn) == {}
