@@ -90,7 +90,7 @@ git commit -m "feat: read a key from a TOML, JSON or NAME=value file, saying onl
   `CREATE TABLE secret_uses (job_key TEXT NOT NULL, env_name TEXT NOT NULL, secret TEXT NOT NULL, source TEXT NOT NULL, reason TEXT, at TEXT NOT NULL, run_id INTEGER, PRIMARY KEY (job_key, env_name));`
 - Produces, `stored_secrets.py`:
   - `NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")`, used with `fullmatch`.
-  - `MAX_BYTES = 2560`, the most a value may hold, in UTF-8 bytes.
+  - `MAX_BYTES = 2560`, the most a value may hold, counted as Windows Credential Manager stores it: UTF-16-LE bytes (`len(value.encode("utf-16-le", "surrogatepass"))`), so at most 1,280 ASCII characters. (Amended in Task 2's review: keyring writes the value to Credential Manager as UTF-16.)
   - `def item(name: str) -> str`, which gives `f"secret:{name}"`.
   - `@dataclass(frozen=True) class Secret: name: str; keep: bool; file: str | None = None; file_key: str | None = None`.
   - `@dataclass(frozen=True) class Act: kind: str; name: str; value: str | None = None; file: str | None = None; key: str | None = None`. Its `kind` is one of `"set"`, `"forget"`, `"unfile"`, `"remove"`.
