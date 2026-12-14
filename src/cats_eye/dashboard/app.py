@@ -10,6 +10,7 @@ The rules hold for every answer, the files under /static/ and the errors include
 
 import hmac
 import sqlite3
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta, tzinfo
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -325,6 +326,17 @@ def _form_reads(conn: sqlite3.Connection) -> tuple[dict[str, Job], list[str]]:
         return store.jobs(conn), list(store.shared(conn))
 
 
+def _unknown_secrets(conn: sqlite3.Connection, asked: Request) -> list[str]:
+    """The mistakes of a job to save that is given a secret not stored here; none for any other
+    request. A drag's retime keeps the job's secrets as they are and is not checked."""
+    if asked.kind != "save_job":
+        return []
+    job = asked.args.get("job")
+    if not isinstance(job, Mapping):
+        return []
+    return forms.unknown_secrets(job, store.stored_secrets(conn))
+
+
 def _entry_document(conn: sqlite3.Connection, key: str) -> dict[str, Any] | None:
     """What the job form is filled from: the job's entry, the names of the other jobs (for
     "after another job") and the keys of the shared things. None for a key that is no job, or a
@@ -334,7 +346,13 @@ def _entry_document(conn: sqlite3.Connection, key: str) -> dict[str, Any] | None
     if job is None:
         return None
     names = {other: found.name for other, found in jobs.items() if other != key}
-    return {"key": key, "entry": forms.entry_of(job), "names": names, "shared": shared}
+    return {
+        "key": key,
+        "entry": forms.entry_of(job),
+        "names": names,
+        "shared": shared,
+        "secrets": list(store.stored_secrets(conn)),
+    }
 
 
 def _new_entry_document(conn: sqlite3.Connection, name: str) -> dict[str, Any]:
@@ -346,7 +364,13 @@ def _new_entry_document(conn: sqlite3.Connection, name: str) -> dict[str, Any]:
         taken = store.job_keys(conn)
     made = forms.key_from_name(name, taken) if name.strip() else ""
     names = {key: job.name for key, job in jobs.items()}
-    return {"key": made, "entry": {}, "names": names, "shared": shared}
+    return {
+        "key": made,
+        "entry": {},
+        "names": names,
+        "shared": shared,
+        "secrets": list(store.stored_secrets(conn)),
+    }
 
 
 def _saved_output(home: Path, kept: str) -> tuple[str, bool] | None:
@@ -594,6 +618,9 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         conn = db.connect(home)
         try:
             with store.one_reading(conn):
+                unknown = _unknown_secrets(conn, asked)
+                if unknown:
+                    return {"refusal": "; ".join(unknown), "mistakes": unknown, "lines": []}
                 sent = asked
                 state = store.load_state(conn, now) if _made_here(asked) else None
                 if state is not None:
@@ -636,6 +663,12 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             return {"error": asked}, 400
         conn = db.connect(home)
         try:
+            unknown = _unknown_secrets(conn, asked)
+            if unknown:
+                return {
+                    "outcome": "refused",
+                    "lines": [f"Not done: {'; '.join(unknown)}."],
+                }
             before = store.load_state(conn, now)
             # Shared things that are already so are sent all the same, and said to change nothing.
             things = asked.args.get("things")  # the rules refuse a request with none

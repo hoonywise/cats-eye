@@ -9,7 +9,7 @@ from datetime import UTC, date, datetime, time, timedelta
 
 import pytest
 
-from cats_eye import db, jobsfile, paths, store
+from cats_eye import db, jobsfile, paths, store, stored_secrets
 from cats_eye.dashboard import app, forms, pane
 from cats_eye.model import Request
 from cats_eye.proc import Lock
@@ -176,6 +176,41 @@ def test_a_mistake_in_the_form_is_the_refusal(home, tmp_path):
     assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
 
 
+def test_saving_a_job_with_an_unknown_secret_is_refused_by_name(home, tmp_path, fake_keyring):
+    conn = morning_in_the_database(home)
+    stored_secrets.change(conn, stored_secrets.Act("set", "report-token", "tok-123", None, None))
+    client = client_for(home)
+    entry = {
+        "name": "Report",
+        "command": "true",
+        "folder": str(tmp_path),
+        "secrets": {"REPORT_TOKEN": "report-token", "OTHER": "no-such", "AGAIN": "no-such-2"},
+    }
+    mistakes = [
+        '"no-such" is not a stored secret here; add it on the settings page first',
+        '"no-such-2" is not a stored secret here; add it on the settings page first',
+    ]
+    asked = post(client, "/api/preview", save(entry)).get_json()
+    assert asked == {"refusal": "; ".join(mistakes), "mistakes": mistakes, "lines": []}
+    sent = post(client, "/api/requests", save(entry)).get_json()
+    assert sent == {"outcome": "refused", "lines": [f"Not done: {'; '.join(mistakes)}."]}
+    assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+    del entry["secrets"]["OTHER"], entry["secrets"]["AGAIN"]
+    assert post(client, "/api/preview", save(entry)).get_json()["refusal"] is None
+
+
+def test_the_form_document_lists_the_stored_secrets(home, fake_keyring):
+    conn = morning_in_the_database(home)
+    for name in ("report-token", "another-token"):
+        stored_secrets.change(conn, stored_secrets.Act("set", name, "tok-123", None, None))
+    client = client_for(home)
+    assert client.get("/api/jobs/publish/entry").get_json()["secrets"] == [
+        "another-token",
+        "report-token",
+    ]
+    assert client.get("/api/new-job").get_json()["secrets"] == ["another-token", "report-token"]
+
+
 def test_the_entry_route(home):
     conn = morning_in_the_database(home)
     store.replace_shared(conn, {"bi-token": "BI token", "spare": None})
@@ -194,6 +229,7 @@ def test_the_entry_route(home):
         },
         "names": {key: name for key, name in NAMES.items() if key != "publish"},
         "shared": ["bi-token", "spare"],
+        "secrets": [],
     }
     missing = client.get("/api/jobs/nothing/entry")
     assert missing.status_code == 404
@@ -209,6 +245,7 @@ def test_a_new_jobs_entry_is_empty_and_its_key_is_made_from_its_name(home):
         "entry": {},
         "names": NAMES,
         "shared": ["bi-token"],
+        "secrets": [],
     }
     named = client.get("/api/new-job", query_string={"name": "Weekly extract"})
     assert named.get_json()["key"] == "weekly-extract"
@@ -246,6 +283,7 @@ def test_a_job_keyed_new_is_changed_like_any_other(home):
         "entry": entry,
         "names": NAMES,
         "shared": [],
+        "secrets": [],
     }
     form = client.get("/jobs/new/edit").get_data(as_text=True)
     assert 'data-key="new"' in form and 'data-new="false"' in form

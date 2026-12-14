@@ -21,6 +21,7 @@ let doc = null; // the form's document, once it has come
 let keyTyped = false; // the person has typed in the key field: it is no longer made from the name
 let keyAsked = Promise.resolve(); // the key being made from the name as typed last
 let busy = false; // a Save or a Remove is under way
+let secretsFilled = ""; // the secrets box as the form filled it
 let envFilled = ""; // the values box as the form filled it
 
 function byId(id) {
@@ -95,6 +96,16 @@ function fill(entry) {
       .join("\n");
   }
   envFilled = byId("f-env").value;
+  if (entry.secrets !== undefined) {
+    byId("f-secrets").value = Object.entries(entry.secrets)
+      .map(([name, secret]) => `${name}=${secret}`)
+      .join("\n");
+  }
+  secretsFilled = byId("f-secrets").value;
+  byId("f-secrets-known").textContent =
+    doc.secrets.length === 0
+      ? "There are no stored secrets yet. Add them on the settings page."
+      : `Stored secrets here: ${doc.secrets.join(", ")}.`;
   if (entry.start !== undefined) fillStart(entry.start);
   fillShares(entry.shares ?? []);
   if (entry.waits_for !== undefined) fillCheck(entry.waits_for);
@@ -177,8 +188,9 @@ function entryOf() {
   const box = byId("f-env").value;
   const env = box === envFilled ? (doc.entry.env ?? null) : envOf(box);
   if (env !== null) entry.env = env;
-  // The form has no box for the stored secrets a job is given: they go as they came.
-  if (doc.entry.secrets !== undefined) entry.secrets = doc.entry.secrets;
+  const secretsBox = byId("f-secrets").value;
+  const secrets = secretsBox === secretsFilled ? (doc.entry.secrets ?? null) : envOf(secretsBox);
+  if (secrets !== null) entry.secrets = secrets;
   const start = startOf();
   if (start !== null) entry.start = start;
   // Each once: the ticked ones, then the one typed when it is not among them.
@@ -204,8 +216,8 @@ function entryOf() {
   return entry;
 }
 
-// One NAME=value a line. A line with no "=" is given no value, for the jobs file's reading to
-// name.
+// One NAME=value a line (the secrets box too: NAME=secret). A line with no "=" is given no value,
+// for the jobs file's reading to name.
 function envOf(text) {
   const lines = text.split("\n").filter((line) => line.trim() !== "");
   if (lines.length === 0) return null;

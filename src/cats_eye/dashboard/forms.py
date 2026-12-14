@@ -17,6 +17,7 @@ from cats_eye import durations, rules, times
 from cats_eye.model import Check, Job, Request, State
 
 FOLDER_MISSING = "The folder does not exist on this PC: {folder}"
+SECRET_UNKNOWN = '"{name}" is not a stored secret here; add it on the settings page first'
 ONLY_TODAY = "it can only be moved within today"
 TWICE_TODAY = "that time comes twice today, and a drag can only choose the first"
 
@@ -80,6 +81,17 @@ def folder_warning(entry: Mapping[str, Any]) -> str | None:
     if isinstance(folder, str) and not os.path.isdir(folder):
         return FOLDER_MISSING.format(folder=folder)
     return None
+
+
+def unknown_secrets(entry: Mapping[str, Any], defined: Collection[str]) -> list[str]:
+    """One mistake for each secret name the entry gives the job that is not `defined`, each name
+    once, in order of name. An entry whose secrets are not a mapping has none to check: the
+    rules refuse it."""
+    given = entry.get("secrets")
+    if not isinstance(given, Mapping):
+        return []
+    names = sorted({name for name in given.values() if isinstance(name, str)})
+    return [SECRET_UNKNOWN.format(name=name) for name in names if name not in defined]
 
 
 def form_link(key: str) -> str:

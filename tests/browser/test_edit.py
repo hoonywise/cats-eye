@@ -254,8 +254,11 @@ def test_a_value_with_a_line_break_is_kept_when_only_the_time_changes(served, pa
 
 
 def test_a_jobs_secrets_are_kept_when_its_form_is_saved(served, page):
-    """The form has no box for them yet: they go as they came."""
+    """An untouched secrets box sends them as they came."""
     url, _, home = served
+    with closing(db.connect(home)) as conn:
+        for name in ("report-token", "export-key"):
+            stored_secrets.change(conn, stored_secrets.Act("set", name, "tok-123", None, None))
     secrets = {"REPORT_TOKEN": "report-token", "EXPORT_KEY": "export-key"}
     entry = {"name": "Report", "command": "true", "folder": ".", "secrets": secrets}
     stored(home, "report", entry)
@@ -317,6 +320,7 @@ def test_every_setting_comes_back_as_it_was(served, page):
         "command": "python publish.py",
         "folder": ".",
         "env": {"MODE": "full", "LEVEL": "2"},
+        "secrets": {"REPORT_TOKEN": "report-token"},
         "start": {"every": "90m", "from": "06:15", "days": ["mon", "fri"], "until_success": True},
         "shares": ["mail", "bi-token"],
         "waits_for": {"command": "python ready.py", "every": "10m", "up_to": "1h", "then": "skip"},
@@ -331,6 +335,9 @@ def test_every_setting_comes_back_as_it_was(served, page):
     }
     with closing(db.connect(home)) as conn:
         store.replace_shared(conn, {"bi-token": None, "mail": None, "spare": None})
+        stored_secrets.change(
+            conn, stored_secrets.Act("set", "report-token", "tok-123", None, None)
+        )
     before = stored(home, "publish", entry)
     page.goto(f"{url}/jobs/publish/edit")
     expect(page.locator("#f-command")).to_have_value("python publish.py")
@@ -340,7 +347,45 @@ def test_every_setting_comes_back_as_it_was(served, page):
     expect(page.locator("input[name=check][value=command]")).to_be_checked()
     expect(page.locator("input[name=shares][value=spare]")).not_to_be_checked()
     assert sorted(page.locator("#f-env").input_value().splitlines()) == ["LEVEL=2", "MODE=full"]
+    expect(page.locator("#f-secrets")).to_have_value("REPORT_TOKEN=report-token")
+    expect(page.locator("#f-secrets-known")).to_have_text("Stored secrets here: report-token.")
     saved_unchanged(page, home, "publish", before)
+
+
+def test_a_jobs_secrets_are_filled_and_saved_from_the_form(served, page):
+    url, _, home = served
+    with closing(db.connect(home)) as conn:
+        stored_secrets.change(
+            conn, stored_secrets.Act("set", "report-token", "tok-123", None, None)
+        )
+    page.goto(f"{url}/jobs/publish/edit")
+    expect(page.locator("#f-secrets")).to_have_value("")
+    page.locator("#f-secrets").fill("REPORT_TOKEN=report-token")
+    page.get_by_role("button", name="Save").click()
+    dialog = page.locator("dialog[open]")
+    dialog.get_by_role("button", name="Do it").click()
+    expect(dialog.locator(".ce-outcome li")).to_have_text(["Publish is saved."])
+    with closing(db.connect(home)) as conn:
+        job = store.get_job(conn, "publish")
+    assert job is not None and dict(job.secrets) == {"REPORT_TOKEN": "report-token"}
+    page.goto(f"{url}/jobs/publish/edit")
+    expect(page.locator("#f-secrets")).to_have_value("REPORT_TOKEN=report-token")
+
+
+def test_a_secret_not_set_up_is_refused_on_the_form(served, page):
+    url, _, home = served
+    page.goto(f"{url}/jobs/publish/edit")
+    expect(page.locator("#f-secrets-known")).to_have_text(
+        "There are no stored secrets yet. Add them on the settings page."
+    )
+    page.locator("#f-secrets").fill("REPORT_TOKEN=report-token")
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("#form-mistakes")).to_have_text(
+        '"report-token" is not a stored secret here; add it on the settings page first'
+    )
+    with closing(db.connect(home)) as conn:
+        job = store.get_job(conn, "publish")
+    assert job is not None and not job.secrets
 
 
 def test_an_at_start_on_some_days_comes_back_as_it_was(served, page):
