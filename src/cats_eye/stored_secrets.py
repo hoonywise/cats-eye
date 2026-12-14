@@ -465,14 +465,14 @@ def environment(
     *,
     any_case: bool = os.name == "nt",
 ) -> dict[str, str]:
-    """`base` with `add` over it and the names in `drop` taken out: a name a job lists under its
-    secrets comes only from cats-eye, never from the account's own environment (spec 5.4). With
-    `any_case`, as on Windows, a name is the same whatever its case: a name in `base` that `add`
-    or `drop` names in another case is taken out first, so the child is never given both."""
+    """`base` with `add` over it and the names in `drop` taken out of `base`: a name a job lists
+    under its secrets comes only from cats-eye, never from the account's own environment (spec
+    5.4). A name in `add` is always given. With `any_case`, as on Windows, a name is the same
+    whatever its case: a name in `base` that `add` or `drop` names in another case is taken out,
+    so the child is never given both, and a name in `drop` never takes out one in `add`."""
     if any_case:
-        gone = {name.upper() for name in drop}
-        covered = gone | {name.upper() for name in add}
+        covered = {name.upper() for name in [*add, *drop]}
         kept = {key: value for key, value in base.items() if key.upper() not in covered}
-        return {key: value for key, value in {**kept, **add}.items() if key.upper() not in gone}
-    merged = {**base, **add}
-    return {key: value for key, value in merged.items() if key not in drop}
+    else:
+        kept = {key: value for key, value in base.items() if key not in drop}
+    return {**kept, **add}

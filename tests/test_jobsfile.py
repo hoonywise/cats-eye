@@ -218,6 +218,25 @@ def test_a_name_in_env_and_in_secrets_is_the_same_in_any_case_on_windows():
     assert jobsfile.in_env_and_secrets({"B": "1", "A": "2"}, {"A": "a", "B": "b"}) == ["A", "B"]
 
 
+def test_names_of_one_table_that_differ_only_in_case_are_twins_on_windows():
+    names = ["Token", "OTHER", "TOKEN", "token"]
+    assert jobsfile.case_twins(names, any_case=True) == [("Token", "TOKEN"), ("Token", "token")]
+    assert jobsfile.case_twins(names, any_case=False) == []
+
+
+def test_a_job_whose_names_differ_only_in_case_is_refused_on_windows(monkeypatch):
+    """Windows has one variable for both spellings, so a job could not be given both."""
+    real = jobsfile.case_twins
+    monkeypatch.setattr(jobsfile, "case_twins", lambda names: real(names, any_case=True))
+    tables = (
+        'env = { Region = "w", REGION = "e" }\nsecrets = { Token = "a-token", TOKEN = "b-token" }'
+    )
+    with pytest.raises(jobsfile.Problems) as found:
+        jobsfile.parse(EXAMPLE.replace('too_long = "2h"', f'too_long = "2h"\n{tables}'))
+    assert 'warehouse-build: "Region" and "REGION" differ only in case' in found.value.problems
+    assert 'warehouse-build: "Token" and "TOKEN" differ only in case' in found.value.problems
+
+
 def test_a_jobs_secrets_are_read_and_written_inline():
     text = EXAMPLE.replace(
         'too_long = "2h"',

@@ -149,6 +149,20 @@ def in_env_and_secrets(
     return sorted(set(env) & set(secrets))
 
 
+def case_twins(names: Iterable[str], *, any_case: bool = os.name == "nt") -> list[tuple[str, str]]:
+    """With `any_case`, as on Windows, each name met that differs only in case from one met
+    before it, paired with that one, in order: there they are one variable. Else none."""
+    if not any_case:
+        return []
+    first: dict[str, str] = {}
+    twins: list[tuple[str, str]] = []
+    for name in names:
+        met = first.setdefault(name.upper(), name)
+        if met != name:
+            twins.append((met, name))
+    return twins
+
+
 def _read_job(key: str, data: Any, problems: list[str]) -> Job:
     if not isinstance(data, Mapping):
         problems.append(f"{key}: a job is a table, like [jobs.{key}]")
@@ -179,6 +193,8 @@ class _Reader:
         secrets = self.secrets(data["secrets"]) if "secrets" in data else {}
         for name in in_env_and_secrets(env, secrets):
             self.bad(f'"{name}" is both in env and in secrets')
+        for met, name in [*case_twins(env), *case_twins(secrets)]:
+            self.bad(f'"{met}" and "{name}" differ only in case')
         return Job(
             key=self.key,
             name=self.required_text(data, "name"),

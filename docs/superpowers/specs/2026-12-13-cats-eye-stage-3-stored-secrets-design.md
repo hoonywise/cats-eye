@@ -74,7 +74,7 @@ On the settings page the path is pasted, as a job's folder is: a page in a brows
 ### 5.3 A job's secrets
 
 - In the jobs file: `secrets = { REPORT_TOKEN = "report-token", OTHER = "other-token" }`, a table of environment names to secret names, written inline like `env`.
-- An environment name follows the rules `env` already has. A name cannot be both in `env` and in `secrets`.
+- An environment name follows the rules `env` already has. A name cannot be both in `env` and in `secrets`. On Windows, where a name is the same whatever its case, that holds in any case, and two names of one table that differ only in case are refused, saying `"Token" and "TOKEN" differ only in case`.
 - On the job form, under the values box: "It is given these stored secrets, one NAME=secret a line", with the names of the stored secrets listed beneath it. Saving from the page refuses a secret name that is not defined, with a sentence naming it.
 - `jobs load` accepts a secret name that is not defined, because a jobs file can come from another PC, and says so in its output: "Report refresh refers to the stored secret "report-token", which is not set up here." At start that value is not given (5.4), and `doctor` warns (designer's call).
 - The job pane's "Runs" line adds, under the command, "with the stored secret report-token as REPORT_TOKEN", names only.

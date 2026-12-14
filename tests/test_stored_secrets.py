@@ -805,6 +805,15 @@ def test_on_windows_a_given_name_replaces_the_inherited_one_in_any_case():
     }
 
 
+def test_a_name_given_is_never_taken_out_by_its_twin_in_another_case():
+    """On Windows, of two entries whose names differ only in case, one was not given: the value
+    given for the other still reaches the job."""
+    base = {"PATH": "/bin", "TOKEN": "other-tool"}
+    expected = {"PATH": "/bin", "TOKEN": "tok-b"}
+    assert environment(base, {"TOKEN": "tok-b"}, ["Token"], any_case=True) == expected
+    assert environment(base, {"TOKEN": "tok-b"}, ["TOKEN"], any_case=False) == expected
+
+
 # ---------------------------------------------------------------- looking them up as a job starts
 
 TWO = {"REPORT_TOKEN": "report-token", "OTHER": "other-token"}
