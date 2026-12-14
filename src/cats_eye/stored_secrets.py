@@ -35,7 +35,7 @@ _NO_VALUE = "no value was given"
 _TOO_LONG = f"the value is longer than the password store can keep ({MAX_BYTES:,} bytes)"
 _NO_KEY = "a file needs the key to read in it"
 _NO_FILE = "a key needs the file to read it in"
-_NOT_FULL = "the file must be given as a full path"
+NOT_FULL = "the file must be given as a full path"
 _NOTHING_LEFT = "it would have nothing left to give; remove it instead"
 
 
@@ -187,14 +187,14 @@ def _set(act: Act, before: Secret | None) -> _Plan:
     if act.value is None and act.file is None:
         raise Refused(_NO_SOURCE)
     value = None if act.value is None else _value(act.value)
-    path = None if act.file is None else _path(act.file)
+    path = None if act.file is None else clean_path(act.file)
     key = None if act.key is None else act.key.strip() or None
     if path is not None and key is None:
         raise Refused(_NO_KEY)
     if path is None and key is not None:
         raise Refused(_NO_FILE)
-    if path is not None and not _full(path):
-        raise Refused(_NOT_FULL)
+    if path is not None and not is_full(path):
+        raise Refused(NOT_FULL)
 
     after = before or Secret(name, False)
     if value is not None:
@@ -246,7 +246,7 @@ def _value(typed: str) -> str:
     return value
 
 
-def _path(typed: str) -> str:
+def clean_path(typed: str) -> str:
     """The path without the spaces around it, then without one pair of surrounding double quotes,
     as Windows' "Copy as path" gives it."""
     path = typed.strip()
@@ -255,10 +255,36 @@ def _path(typed: str) -> str:
     return path
 
 
-def _full(path: str) -> bool:
+def is_full(path: str) -> bool:
     """A full path. On Windows it starts with a drive or a share: `\\reports\\.env` alone would
     be read on whatever drive is current."""
     return os.path.isabs(path) and (os.name != "nt" or bool(os.path.splitdrive(path)[0]))
+
+
+def kept_state(secret: Secret) -> str | None:
+    """The state of a secret's kept copy in words, read from the password store: None when it
+    keeps no copy, else "stored", "missing" or "cannot be read (<the store's safe text>)"."""
+    if not secret.keep:
+        return None
+    try:
+        value = secrets.get(item(secret.name))
+    except secrets.Unavailable as error:
+        return f"cannot be read ({error})"
+    return "stored" if value else "missing"
+
+
+def file_state(secret: Secret) -> str | None:
+    """The state of a secret's file in words, read now and on its own: None when it has no file,
+    else "found", the problem's words, or the kind of error only."""
+    if secret.file is None or secret.file_key is None:
+        return None
+    try:
+        secret_files.read(secret.file, secret.file_key)
+    except secret_files.FileProblem as problem:
+        return str(problem)
+    except Exception as error:
+        return f"the file cannot be read: {type(error).__name__}"
+    return "found"
 
 
 # ---------------------------------------------------------------- giving the values at start

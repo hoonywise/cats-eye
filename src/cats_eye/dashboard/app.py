@@ -27,8 +27,10 @@ from cats_eye import (
     mail,
     rules,
     said,
+    secret_files,
     secrets,
     store,
+    stored_secrets,
     today,
     whatif,
 )
@@ -95,6 +97,8 @@ NOT_MAIL_SETTINGS = (
     'The mail settings must be an object with "server", "port", "user", "from", "to" and '
     '"password".'
 )
+NOT_A_SECRET_CHANGE = "That is not a stored secret change."
+_SECRET_FIELDS = ("value", "file", "key")
 _MAIL_BODY = frozenset({"server", "port", "user", "from", "to", "password"})
 _EVERY_ANSWER = {
     "X-Content-Type-Options": "nosniff",
@@ -273,6 +277,41 @@ def _shared_document(things: dict[str, str | None], jobs: dict[str, Job]) -> lis
         }
         for key, name in things.items()
     ]
+
+
+def _secrets_document(
+    defined: dict[str, stored_secrets.Secret], jobs: dict[str, Job]
+) -> list[dict[str, Any]]:
+    """Each stored secret with the state of its kept copy and of its file, each read on its own
+    (a kept copy never hides the file's state), and the names of the jobs that use it. No value."""
+    return [
+        {
+            "name": name,
+            "kept": stored_secrets.kept_state(secret),
+            "file": secret.file,
+            "key": secret.file_key,
+            "found": stored_secrets.file_state(secret),
+            "used_by": [job.name for job in jobs.values() if name in job.secrets.values()],
+        }
+        for name, secret in defined.items()
+    ]
+
+
+def _secret_act(body: object, *, preview: bool) -> stored_secrets.Act | None:
+    """The act a stored secret's body asks for, or None when it is not one. A preview never
+    carries a value: it says `has_value` instead, and is read as if one were given."""
+    if not isinstance(body, dict) or not isinstance(body.get("name"), str):
+        return None
+    kind = body.get("act")
+    if kind not in ("set", "forget", "unfile", "remove"):
+        return None
+    if any(not isinstance(body.get(field), str | None) for field in _SECRET_FIELDS):
+        return None
+    has_value = body.get("has_value", False)
+    if not isinstance(has_value, bool) or (preview and "value" in body):
+        return None
+    value = "x" if preview and has_value else body.get("value")
+    return stored_secrets.Act(kind, body["name"], value, body.get("file"), body.get("key"))
 
 
 def _name(conn: sqlite3.Connection, key: str) -> str:
@@ -643,11 +682,13 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             with store.one_reading(conn):
                 saved = mail.load(conn)
                 things, jobs = store.shared(conn), store.jobs(conn)
+                defined = store.stored_secrets(conn)
         finally:
             conn.close()
         return {
             "mail": None if saved is None else _mail_document(saved),
             "shared": _shared_document(things, jobs),
+            "secrets": _secrets_document(defined, jobs),
             "address": address(port),
         }
 
@@ -693,6 +734,57 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         if not sent:
             log.warning("mail test: %s", sentence)
         return {"ok": sent, "lines": [sentence]}
+
+    @app.post("/api/settings/secrets/preview")
+    def preview_secret() -> ResponseReturnValue:
+        """What a stored secret's change would do, as `change` would do it. The body never holds
+        the value: `has_value` says one will be given. Nothing is written."""
+        act = _secret_act(request.get_json(silent=True), preview=True)
+        if act is None:
+            return {"error": NOT_A_SECRET_CHANGE}, 400
+        conn = db.connect(home)
+        try:
+            return {"refusal": None, "lines": stored_secrets.preview(conn, act)}
+        except stored_secrets.Refused as refused:  # its text is a sentence made to be shown
+            return {"refusal": str(refused), "lines": []}
+        finally:
+            conn.close()
+
+    @app.post("/api/settings/secrets")
+    def change_secret() -> ResponseReturnValue:
+        """Change a stored secret through `stored_secrets.change`. The value goes from the body
+        to the password store and nowhere else: not the requests table, not a log line, not an
+        answer."""
+        act = _secret_act(request.get_json(silent=True), preview=False)
+        if act is None:
+            return {"error": NOT_A_SECRET_CHANGE}, 400
+        conn = db.connect(home)
+        try:
+            lines = stored_secrets.change(conn, act)
+        except stored_secrets.Refused as refused:
+            return {"outcome": "refused", "lines": [f"Not done: {refused}."]}
+        finally:
+            conn.close()
+        return {"outcome": "done", "lines": lines}
+
+    @app.post("/api/settings/secrets/keys")
+    def secret_keys() -> ResponseReturnValue:
+        """The names in a file, never their values, for the page's list of keys to choose from."""
+        body = request.get_json(silent=True)
+        path = body.get("path") if isinstance(body, dict) else None
+        if not isinstance(path, str):
+            return {"error": NOT_A_SECRET_CHANGE}, 400
+        path = stored_secrets.clean_path(path)
+        if not stored_secrets.is_full(path):
+            reason = stored_secrets.NOT_FULL
+        else:
+            try:
+                return {"keys": secret_files.keys(path)}
+            except secret_files.FileProblem as problem:
+                reason = str(problem)
+            except Exception as error:  # a file can fail in ways of its own; say only the kind
+                reason = type(error).__name__
+        return {"error": f"The keys cannot be read: {reason}."}, 400
 
     @app.post("/api/settings/checks")
     def run_checks() -> ResponseReturnValue:

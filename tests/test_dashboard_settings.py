@@ -3,12 +3,15 @@ email, the shared things, and doctor's checks."""
 
 import smtplib
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
-from cats_eye import db, doctor, mail, paths, store
+from cats_eye import db, doctor, mail, paths, store, stored_secrets
+from cats_eye.clock import utc
 from cats_eye.dashboard.app import NOT_MAIL_SETTINGS, TOKEN_HEADER
-from tests.builders import LA
+from cats_eye.model import State
+from tests.builders import LA, job
 from tests.cli_helpers import morning_in_the_database
 from tests.conftest import RaisingKeyring
 from tests.dash_helpers import ORIGIN, app_for, client_for, client_of, post
@@ -229,6 +232,9 @@ def test_the_settings_routes_need_the_token(home, fake_keyring):
         ("/api/settings/mail", MAIL),
         ("/api/settings/mail/test", {}),
         ("/api/settings/checks", {}),
+        ("/api/settings/secrets/preview", {"act": "set", "name": "report-token"}),
+        ("/api/settings/secrets", {"act": "set", "name": "report-token", "value": "tok-123"}),
+        ("/api/settings/secrets/keys", {"path": "/x/.env"}),
     ):
         for headers in ({"Origin": ORIGIN}, {TOKEN_HEADER: "wrong", "Origin": ORIGIN}):
             assert client.post(path, json=body, headers=headers).status_code == 403
@@ -242,6 +248,7 @@ def test_nothing_set_up_yet(home, fake_keyring):
     assert client_for(home).get("/api/settings").get_json() == {
         "mail": None,
         "shared": [],
+        "secrets": [],
         "address": "http://127.0.0.1:2287",
     }
 
@@ -356,3 +363,199 @@ def test_the_page_shows_where_the_dashboard_is_and_no_password(home, fake_keyrin
     text = page.get_data(as_text=True)
     assert "http://127.0.0.1:2287" in text and "s3cret-xyz" not in text
     assert 'href="/settings"' in client.get("/").get_data(as_text=True)
+
+
+# ---------------------------------------------------------------- stored secrets
+
+SECRETS = "/api/settings/secrets"
+NOT_A_CHANGE = {"error": "That is not a stored secret change."}
+
+
+def secrets_of(client):
+    return client.get("/api/settings").get_json()["secrets"]
+
+
+def env_file(tmp_path: Path, text: str = "A=one-value\nB=two-value\n") -> Path:
+    path = tmp_path / "reports" / ".env"
+    path.parent.mkdir()
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_a_secret_kept_from_the_page_is_never_sent_back_or_logged(home, fake_keyring):
+    client = client_for(home)
+    body = {"act": "set", "name": "report-token", "value": "tok-123"}
+    assert post(client, SECRETS, body).get_json() == {
+        "outcome": "done",
+        "lines": ["report-token is added."],
+    }
+    document = client.get("/api/settings")
+    assert document.get_json()["secrets"] == [
+        {
+            "name": "report-token",
+            "kept": "stored",
+            "file": None,
+            "key": None,
+            "found": None,
+            "used_by": [],
+        }
+    ]
+    assert "tok-123" not in document.get_data(as_text=True)
+    assert "tok-123" not in dashboard_log(home)
+    with closing(db.connect(home)) as conn:
+        requests = conn.execute("SELECT * FROM requests").fetchall()
+    assert "tok-123" not in repr([tuple(row) for row in requests])
+    for path in home.glob("cats-eye.db*"):
+        assert b"tok-123" not in path.read_bytes(), path.name
+
+
+def test_the_preview_never_needs_the_value(home, fake_keyring):
+    answer = post(
+        client_for(home),
+        SECRETS + "/preview",
+        {"act": "set", "name": "report-token", "has_value": True},
+    )
+    assert answer.get_json() == {
+        "refusal": None,
+        "lines": ["report-token will be added, with a kept copy."],
+    }
+    assert fake_keyring.stored == {}
+
+
+def test_a_preview_that_holds_a_value_is_not_a_change(home, fake_keyring):
+    body = {"act": "set", "name": "report-token", "value": "tok-123"}
+    answer = post(client_for(home), SECRETS + "/preview", body)
+    assert answer.status_code == 400 and answer.get_json() == NOT_A_CHANGE
+    assert "tok-123" not in dashboard_log(home)
+
+
+def test_a_refused_change_is_said(home, fake_keyring):
+    client = client_for(home)
+    post(client, SECRETS, {"act": "set", "name": "report-token", "value": "tok-123"})
+    now = utc(2026, 12, 13, 16)
+    used = job("report", name="Report refresh", secrets={"REPORT_TOKEN": "report-token"})
+    with closing(db.connect(home)) as conn, db.transaction(conn):
+        empty = State({}, (), (), now, now)
+        store.save_state(conn, empty, State({used.key: used}, (), (), now, now), now)
+    reason = '"report-token" is used by Report refresh; change that job first'
+    body = {"act": "remove", "name": "report-token"}
+    assert post(client, SECRETS + "/preview", body).get_json() == {"refusal": reason, "lines": []}
+    assert post(client, SECRETS, body).get_json() == {
+        "outcome": "refused",
+        "lines": [f"Not done: {reason}."],
+    }
+    (one,) = secrets_of(client)
+    assert one["name"] == "report-token" and one["used_by"] == ["Report refresh"]
+
+
+def test_a_set_that_gives_no_value_is_refused_not_an_error(home, fake_keyring):
+    body = {"act": "set", "name": "report-token", "value": "  "}
+    assert post(client_for(home), SECRETS, body).get_json() == {
+        "outcome": "refused",
+        "lines": ["Not done: no value was given."],
+    }
+
+
+def test_each_state_of_a_secret_is_read_on_its_own(home, fake_keyring, tmp_path):
+    path = env_file(tmp_path, "TOKEN=tok-123\n")
+    client = client_for(home)
+    body = {"act": "set", "name": "report-token", "value": "v-1", "file": str(path), "key": "NOPE"}
+    assert post(client, SECRETS, body).get_json()["outcome"] == "done"
+    (one,) = secrets_of(client)
+    assert one["kept"] == "stored"  # the kept copy does not hide the file's state
+    assert one["file"] == str(path) and one["key"] == "NOPE"
+    assert one["found"] == "the file has no key NOPE"
+    fake_keyring.stored.clear()
+    assert secrets_of(client)[0]["kept"] == "missing"
+
+
+def test_a_store_that_fails_is_said_in_the_document(home, fake_keyring, request):
+    client = client_for(home)
+    post(client, SECRETS, {"act": "set", "name": "report-token", "value": "tok-123"})
+    request.getfixturevalue("failing_keyring")
+    assert secrets_of(client)[0]["kept"] == (
+        "cannot be read (the password store failed: KeyringError)"
+    )
+
+
+def test_the_keys_route_lists_names_only(home, tmp_path):
+    answer = post(client_for(home), SECRETS + "/keys", {"path": str(env_file(tmp_path))})
+    assert answer.status_code == 200
+    assert answer.get_json() == {"keys": ["A", "B"]}
+    assert "one-value" not in answer.get_data(as_text=True)
+
+
+def test_the_keys_route_takes_a_quoted_path(home, tmp_path):
+    path = env_file(tmp_path)
+    answer = post(client_for(home), SECRETS + "/keys", {"path": f' "{path}" '})
+    assert answer.get_json() == {"keys": ["A", "B"]}
+
+
+def test_the_keys_route_wants_a_full_path(home):
+    answer = post(client_for(home), SECRETS + "/keys", {"path": "reports/.env"})
+    assert answer.status_code == 400
+    assert answer.get_json() == {
+        "error": "The keys cannot be read: the file must be given as a full path."
+    }
+
+
+def test_the_keys_route_says_a_file_problem_in_its_words(home, tmp_path):
+    answer = post(client_for(home), SECRETS + "/keys", {"path": str(tmp_path / "none.env")})
+    assert answer.status_code == 400
+    error = answer.get_json()["error"]
+    assert error.startswith("The keys cannot be read: the file ") and error.endswith(".")
+
+
+def test_the_keys_route_names_any_other_failure_by_its_kind_only(home, monkeypatch):
+    def broken(path):
+        raise RecursionError("one-value is too deep")
+
+    monkeypatch.setattr("cats_eye.secret_files.keys", broken)
+    answer = post(client_for(home), SECRETS + "/keys", {"path": str(Path.home() / "x.env")})
+    assert answer.status_code == 400
+    assert answer.get_json() == {"error": "The keys cannot be read: RecursionError."}
+    assert "one-value" not in dashboard_log(home)
+
+
+@pytest.mark.parametrize("path", [None, 3, ["x"]])
+def test_the_keys_route_wants_a_path_that_is_text(home, path):
+    answer = post(client_for(home), SECRETS + "/keys", {"path": path})
+    assert answer.status_code == 400 and "error" in answer.get_json()
+
+
+BAD_BODIES = [
+    [{"act": "set", "name": "report-token"}],
+    "set",
+    {"act": "unknown", "name": "report-token"},
+    {"act": 3, "name": "report-token"},
+    {"name": "report-token"},
+    {"act": "set"},
+    {"act": "set", "name": 3},
+    {"act": "set", "name": "report-token", "value": 5},
+    {"act": "set", "name": "report-token", "file": ["x"]},
+    {"act": "set", "name": "report-token", "key": 1},
+    {"act": "set", "name": "report-token", "has_value": "yes"},
+]
+
+
+@pytest.mark.parametrize("path", [SECRETS, SECRETS + "/preview"])
+@pytest.mark.parametrize("body", BAD_BODIES)
+def test_a_body_of_the_wrong_shape_is_not_a_change(home, fake_keyring, path, body):
+    answer = post(client_for(home), path, body)
+    assert answer.status_code == 400 and answer.get_json() == NOT_A_CHANGE
+    assert fake_keyring.stored == {}
+
+
+def test_a_null_field_is_the_same_as_a_missing_one(home, fake_keyring):
+    body = {"act": "set", "name": "report-token", "value": "tok-123", "file": None, "key": None}
+    assert post(client_for(home), SECRETS, body).get_json()["outcome"] == "done"
+
+
+def test_a_failure_while_changing_logs_no_value(home, fake_keyring, monkeypatch):
+    def broken(conn, act):
+        raise RuntimeError("tok-123 leaked")
+
+    monkeypatch.setattr(stored_secrets, "change", broken)
+    body = {"act": "set", "name": "report-token", "value": "tok-123"}
+    assert post(client_for(home), SECRETS, body).status_code == 500
+    assert "tok-123" not in dashboard_log(home)
