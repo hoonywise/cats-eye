@@ -16,9 +16,10 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import cast
 
 from cats_eye import db, secret_files, secrets, store
 from cats_eye.model import SECRET_NAME
@@ -294,17 +295,21 @@ def file_state(secret: Secret) -> str | None:
 
 class States:
     """The states of the stored secrets' kept copies and files as the settings page shows them
-    (`kept_state`, `file_state`), each read on a thread of its own, so that the page is answered
-    within its time limit: a file on a share that does not answer, or a password store waiting on
-    a dialog, can hold a read for a long time, and the dashboard has only a few threads to answer
-    with. At most one read of each secret's kept copy, and one of its file, is under way at a
-    time: a page asked again meanwhile waits for that read, or says it did not answer, so asking
-    again and again never starts more. The threads only read; nothing waits for them at shutdown.
-    The command line uses `kept_state` and `file_state` directly: it may wait."""
+    (`kept_state`, `file_state`), and the keys of a file it names (`secret_files.keys`), each read
+    on a thread of its own, so that the page is answered within its time limit: a file on a share
+    that does not answer, or a password store waiting on a dialog, can hold a read for a long time,
+    and the dashboard has only a few threads to answer with.
+
+    At most one read of the same thing is under way at a time: of a secret's kept copy, of a
+    secret's file with its key, of the keys of one file. A page asked again meanwhile waits for
+    that read, or says it did not answer, so asking again and again never starts more. A secret
+    pointed at another file is another read: the read of the old one is left to end on its own.
+    The threads only read; nothing waits for them at shutdown. The command line uses `kept_state`,
+    `file_state` and `secret_files.keys` directly: it may wait."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._reading: dict[tuple[str, str], _StateRead] = {}  # by secret name and source
+        self._reading: dict[Hashable, _Read[object]] = {}  # by what each reads
 
     def of(
         self, defined: Mapping[str, Secret], *, within_s: float
@@ -312,84 +317,122 @@ class States:
         """Each secret's kept state and file state, by name, read within `within_s` seconds in
         all. A state not read by then is said not to have answered."""
         deadline = time.monotonic() + within_s
-        reads = {
-            name: (self._read(secret, KEPT), self._read(secret, FILE))
-            for name, secret in defined.items()
-        }
-        late = f"{within_s:g} second{'' if within_s == 1 else 's'}"
+        reads = {name: (self._kept(secret), self._file(secret)) for name, secret in defined.items()}
+        late = _seconds(within_s)
         return {
             name: (
-                _state_by(kept, deadline, f"did not answer within {late}"),
-                _state_by(found, deadline, f"the file did not answer within {late}"),
+                _state_by(kept, deadline, f"did not answer within {late}", _kept_failed),
+                _state_by(found, deadline, f"the file did not answer within {late}", _file_failed),
             )
             for name, (kept, found) in reads.items()
         }
 
-    def _read(self, secret: Secret, source: str) -> "_StateRead | None":
-        """The read of the secret's state from `source` (KEPT or FILE): the one under way, or a
-        new one. None when the secret has no such source. A read under way for the secret as it
-        was before a change is no answer for it now: it is given as one never done."""
-        if source == KEPT and not secret.keep:
+    def keys(self, path: str, *, within_s: float) -> list[str]:
+        """The keys in the file at `path`, as `secret_files.keys` gives them, read within
+        `within_s` seconds. `secret_files.FileProblem` when the file cannot give them, as when it
+        did not answer by then; any other error as the read raised it."""
+        read = self._start((KEYS, path), lambda: secret_files.keys(path))
+        if not read.done.wait(within_s):
+            raise secret_files.FileProblem(f"did not answer within {_seconds(within_s)}")
+        return cast(list[str], read.result())
+
+    def _kept(self, secret: Secret) -> "_Read[object] | None":
+        if not secret.keep:
             return None
-        if source == FILE and (secret.file is None or secret.file_key is None):
+        return self._start((KEPT, secret.name), lambda: kept_state(secret))
+
+    def _file(self, secret: Secret) -> "_Read[object] | None":
+        if secret.file is None or secret.file_key is None:
             return None
+        return self._start(
+            (FILE, secret.name, secret.file, secret.file_key), lambda: file_state(secret)
+        )
+
+    def _start(self, what: Hashable, work: Callable[[], object]) -> "_Read[object]":
+        """The read of `what` under way, or a new one doing `work`. A read whose thread cannot
+        start (a PC out of threads) ends at once with that error, and is let go: the next ask
+        tries again."""
         with self._lock:
-            under_way = self._reading.get((secret.name, source))
+            under_way = self._reading.get(what)
             if under_way is not None:
-                return under_way if under_way.secret == secret else _StateRead.stale(secret, source)
-            read = _StateRead(secret, source)
-            self._reading[(secret.name, source)] = read
-        threading.Thread(
-            target=read.work, args=(self._ended,), name="secret-state", daemon=True
-        ).start()
+                return under_way
+            read = _Read(what, work)
+            self._reading[what] = read
+        try:
+            threading.Thread(
+                target=read.run, args=(self._ended,), name="secret-state", daemon=True
+            ).start()
+        except Exception as error:
+            read.failed(error, self._ended)
         return read
 
-    def _ended(self, read: "_StateRead") -> None:
+    def _ended(self, read: "_Read[object]") -> None:
         with self._lock:
-            if self._reading.get((read.secret.name, read.source)) is read:
-                del self._reading[(read.secret.name, read.source)]
+            if self._reading.get(read.what) is read:
+                del self._reading[read.what]
 
 
-class _StateRead:
-    """One read of a secret's state from one source. `done` is set once `state` holds it. A
-    stale one stands for a read that cannot be waited for: it is never done."""
+class _Read[T]:
+    """One read of `what`, doing `work`. `done` is set once `result` gives what it gave."""
 
-    def __init__(self, secret: Secret, source: str) -> None:
-        self.secret = secret
-        self.source = source
-        self.is_stale = False
-        self.state: str | None = None
+    def __init__(self, what: Hashable, work: Callable[[], T]) -> None:
+        self.what = what
+        self._work = work
+        self._value: T | None = None
+        self._error: Exception | None = None
         self.done = threading.Event()
 
-    @classmethod
-    def stale(cls, secret: Secret, source: str) -> "_StateRead":
-        read = cls(secret, source)
-        read.is_stale = True
-        return read
-
-    def work(self, ended: Callable[["_StateRead"], None]) -> None:
+    def run(self, ended: Callable[["_Read[T]"], None]) -> None:
         try:
-            self.state = kept_state(self.secret) if self.source == KEPT else file_state(self.secret)
-        except Exception as error:  # neither raises; should one, its kind only
-            kind = type(error).__name__
-            self.state = (
-                f"cannot be read ({kind})"
-                if self.source == KEPT
-                else f"the file cannot be read: {kind}"
-            )
+            self._value = self._work()
+        except Exception as error:
+            self._error = error
         finally:
             self.done.set()
             ended(self)
 
+    def failed(self, error: Exception, ended: Callable[["_Read[T]"], None]) -> None:
+        """The read could not be started: it ends with `error`."""
+        self._error = error
+        self.done.set()
+        ended(self)
 
-def _state_by(read: _StateRead | None, deadline: float, late: str) -> str | None:
+    def result(self) -> T:
+        """What the work gave, or the error it raised, raised again. Only once `done` is set."""
+        if self._error is not None:
+            raise self._error
+        return cast(T, self._value)
+
+
+KEYS = "keys"  # what `States` reads: the keys of a file
+
+
+def _seconds(within_s: float) -> str:
+    return f"{within_s:g} second{'' if within_s == 1 else 's'}"
+
+
+def _kept_failed(kind: str) -> str:
+    return f"cannot be read ({kind})"
+
+
+def _file_failed(kind: str) -> str:
+    return f"the file cannot be read: {kind}"
+
+
+def _state_by(
+    read: _Read[object] | None, deadline: float, late: str, failed: Callable[[str], str]
+) -> str | None:
     """The state `read` gives by `deadline` (a `time.monotonic` moment), else `late`; None when
-    there is no read. A read of an older form of the secret is not waited for."""
+    there is no read. A read that raised gives `failed` of the error's kind: neither reader
+    raises, nor should a thread fail to start, but should one, only its kind is said."""
     if read is None:
         return None
-    if read.is_stale or not read.done.wait(max(0.0, deadline - time.monotonic())):
+    if not read.done.wait(max(0.0, deadline - time.monotonic())):
         return late
-    return read.state
+    try:
+        return cast(str | None, read.result())
+    except Exception as error:
+        return failed(type(error).__name__)
 
 
 # ---------------------------------------------------------------- giving the values at start

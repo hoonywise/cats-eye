@@ -6,11 +6,12 @@ import smtplib
 import threading
 import time
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from cats_eye import db, doctor, mail, paths, store, stored_secrets
+from cats_eye import db, doctor, mail, paths, secret_files, store, stored_secrets
 from cats_eye.clock import utc
 from cats_eye.dashboard.app import NOT_MAIL_SETTINGS, TOKEN_HEADER
 from cats_eye.model import State
@@ -614,23 +615,24 @@ def test_a_state_that_does_not_answer_is_said_and_read_only_once(
     assert secrets_of(client)[0][field] == answered
 
 
-def test_a_state_read_meanwhile_for_another_file_is_not_given_for_the_new_one(
+def test_a_changed_file_is_read_while_a_read_of_the_old_one_still_hangs(
     home, fake_keyring, monkeypatch, tmp_path
 ):
-    """The file was changed while a read of the old one still hangs: the old one's answer is not
-    the new one's state, and no second read is started."""
+    """The file was changed because a read of the old one hangs: the new one is read on its own,
+    and the old read is left to end, not started again."""
     old, new = str(tmp_path / "old.env"), str(tmp_path / "new.env")
     with closing(db.connect(home)) as conn:
         store.put_stored_secret(conn, stored_secrets.Secret("report-token", False, old, "TOKEN"))
     release = threading.Event()
     reads: list[str | None] = []
 
-    def hangs(secret):
+    def hangs_on_the_old_one(secret):
         reads.append(secret.file)
-        release.wait(30)
+        if secret.file == old:
+            release.wait(30)
         return "found"
 
-    monkeypatch.setattr(stored_secrets, "file_state", hangs)
+    monkeypatch.setattr(stored_secrets, "file_state", hangs_on_the_old_one)
     app = app_for(home)
     app.config["SECRET_STATES_WAIT_S"] = SHORT_S
     client = client_of(app)
@@ -641,12 +643,108 @@ def test_a_state_read_meanwhile_for_another_file_is_not_given_for_the_new_one(
                 conn, stored_secrets.Secret("report-token", False, new, "TOKEN")
             )
         app.config["SECRET_STATES_WAIT_S"] = 5
-        began = time.monotonic()
-        assert secrets_of(client)[0]["found"] == "the file did not answer within 5 seconds"
-        assert time.monotonic() - began < 5  # said at once: it waits for no read of its own
-        assert reads == [old]
+        assert secrets_of(client)[0]["found"] == "found"
+        assert reads == [old, new]
     finally:
         release.set()
+
+
+def test_a_kept_copy_read_that_hangs_is_not_started_again_when_the_file_changes(
+    home, fake_keyring, monkeypatch, tmp_path
+):
+    """The kept copy is the same copy whatever the file: its read under way is waited for."""
+    with closing(db.connect(home)) as conn:
+        secret = stored_secrets.Secret("report-token", True, str(tmp_path / "old.env"), "TOKEN")
+        store.put_stored_secret(conn, secret)
+    release = threading.Event()
+    reads: list[str] = []
+
+    def hangs(secret):
+        reads.append(secret.name)
+        release.wait(30)
+        return "stored"
+
+    monkeypatch.setattr(stored_secrets, "kept_state", hangs)
+    app = app_for(home)
+    app.config["SECRET_STATES_WAIT_S"] = SHORT_S
+    client = client_of(app)
+    try:
+        assert secrets_of(client)[0]["kept"] == "did not answer within 0.05 seconds"
+        with closing(db.connect(home)) as conn:
+            store.put_stored_secret(conn, replace(secret, file=str(tmp_path / "new.env")))
+        assert secrets_of(client)[0]["kept"] == "did not answer within 0.05 seconds"
+        assert reads == ["report-token"]
+    finally:
+        release.set()
+
+
+def test_a_read_whose_thread_cannot_start_is_said_and_tried_again(
+    home, fake_keyring, monkeypatch, tmp_path
+):
+    """A PC out of threads: the document still answers, naming the kind of error, and the next
+    one reads the state again."""
+    path = env_file(tmp_path, "TOKEN=tok-123\n")
+    with closing(db.connect(home)) as conn:
+        store.put_stored_secret(
+            conn, stored_secrets.Secret("report-token", False, str(path), "TOKEN")
+        )
+    client = client_for(home)
+    real_start = threading.Thread.start
+
+    def cannot_start(thread):
+        if thread.name == "secret-state":
+            raise RuntimeError("can't start new thread")
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", cannot_start)
+    answer = client.get("/api/settings")
+    assert answer.status_code == 200
+    assert answer.get_json()["secrets"][0]["found"] == "the file cannot be read: RuntimeError"
+    monkeypatch.setattr(threading.Thread, "start", real_start)
+    assert secrets_of(client)[0]["found"] == "found"
+
+
+def test_the_keys_of_a_file_that_does_not_answer_are_said_not_to_and_read_only_once(
+    home, monkeypatch, tmp_path
+):
+    """A file on a share that does not answer: the keys route answers within the time limit, and
+    asking again while the read hangs starts no second read, so it never ties up more threads."""
+    release = threading.Event()
+    reads: list[str] = []
+
+    def hangs(path):
+        reads.append(path)
+        release.wait(30)
+        return ["A"]
+
+    monkeypatch.setattr("cats_eye.secret_files.keys", hangs)
+    app = app_for(home)
+    app.config["SECRET_STATES_WAIT_S"] = SHORT_S
+    client = client_of(app)
+    path = str(tmp_path / "reports" / ".env")
+    try:
+        for typed in (path, f' "{path}" '):  # the same file, however it is pasted
+            began = time.monotonic()
+            answer = post(client, SECRETS + "/keys", {"path": typed})
+            assert time.monotonic() - began < 5
+            assert answer.status_code == 400
+            assert answer.get_json() == {
+                "error": "The keys cannot be read: the file did not answer within 0.05 seconds."
+            }
+        assert reads == [path]
+    finally:
+        release.set()
+    app.config["SECRET_STATES_WAIT_S"] = 5
+    assert post(client, SECRETS + "/keys", {"path": path}).get_json() == {"keys": ["A"]}
+
+
+def test_the_keys_route_refuses_a_file_too_large_to_hold_keys(home, tmp_path):
+    path = env_file(tmp_path, "A=1\n" + "#" * secret_files.MAX_FILE_BYTES)
+    answer = post(client_for(home), SECRETS + "/keys", {"path": str(path)})
+    assert answer.status_code == 400
+    assert answer.get_json() == {
+        "error": "The keys cannot be read: the file is too large to read (over 1 MB)."
+    }
 
 
 def test_the_states_of_many_secrets_share_one_time_limit(home, fake_keyring, monkeypatch, tmp_path):

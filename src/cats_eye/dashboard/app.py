@@ -100,8 +100,9 @@ NOT_MAIL_SETTINGS = (
 )
 NOT_A_SECRET_CHANGE = "That is not a stored secret change."
 NO_PATH = "The keys cannot be read: no path was given."
-# How long the settings document waits, in all, for the states of the stored secrets: a file on a
-# share that does not answer must not hold one of the dashboard's few threads for long.
+# How long the settings document waits, in all, for the states of the stored secrets, and the keys
+# route for the keys of a file: a file on a share that does not answer must not hold one of the
+# dashboard's few threads for long.
 SECRET_STATES_WAIT_S = 5.0
 _SECRET_FIELDS = ("value", "file", "key")
 _MAIL_BODY = frozenset({"server", "port", "user", "from", "to", "password"})
@@ -408,7 +409,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
     app.debug = False  # never on, whatever FLASK_DEBUG says
     app.config["CHECKS"] = doctor.checks  # a test puts a stand-in here
     app.config["SECRET_STATES_WAIT_S"] = SECRET_STATES_WAIT_S  # a test makes it short
-    secret_states = stored_secrets.States()  # the reads of the secrets' states under way
+    secret_states = stored_secrets.States()  # reads of secrets' states and files' keys under way
     hosts = {_named(name, port) for name in (HOST, "localhost")}
     origins = {f"http://{host}" for host in hosts}
 
@@ -805,7 +806,10 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
 
     @app.post("/api/settings/secrets/keys")
     def secret_keys() -> ResponseReturnValue:
-        """The names in a file, never their values, for the page's list of keys to choose from."""
+        """The names in a file, never their values, for the page's list of keys to choose from,
+        read within `SECRET_STATES_WAIT_S` seconds (`stored_secrets.States`): a file not read by
+        then is said not to have answered, and asking again while it is read starts no second
+        read."""
         body = request.get_json(silent=True)
         path = body.get("path") if isinstance(body, dict) else None
         if not isinstance(path, str):
@@ -815,7 +819,8 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             reason = stored_secrets.NOT_FULL
         else:
             try:
-                return {"keys": secret_files.keys(path)}
+                within_s = app.config["SECRET_STATES_WAIT_S"]
+                return {"keys": secret_states.keys(path, within_s=within_s)}
             except secret_files.FileProblem as problem:
                 reason = str(problem)
             except Exception as error:  # a file can fail in ways of its own; say only the kind

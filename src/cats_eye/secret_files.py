@@ -5,9 +5,16 @@ text are never copied, since either could hold a secret."""
 
 import codecs
 import json
+import os
 import re
+import stat
 import tomllib
 from typing import Any
+
+# The most read from a file: one that holds keys is far smaller, and a larger one (a log pasted by
+# mistake) is not read into memory.
+MAX_FILE_BYTES = 1024 * 1024
+_TOO_LARGE = "is too large to read (over 1 MB)"
 
 
 class FileProblem(Exception):
@@ -21,14 +28,25 @@ class FileProblem(Exception):
 def _text(path: str) -> str:
     """The file's text, with every line ending made "\\n". UTF-8, with a byte-order mark allowed;
     or UTF-16 when it starts with one, as Windows PowerShell 5.1's ">" and Notepad's "Unicode"
-    save it."""
+    save it.
+
+    Only a plain file is opened: a folder, a device or a named pipe is refused first, since opening
+    a pipe to read waits for something to write to it. One larger than `MAX_FILE_BYTES` is not
+    read, nor is one that grew past it since."""
     try:
+        info = os.stat(path)
+        if not stat.S_ISREG(info.st_mode):
+            raise FileProblem("is not a plain file")
+        if info.st_size > MAX_FILE_BYTES:
+            raise FileProblem(_TOO_LARGE)
         with open(path, "rb") as handle:
-            data = handle.read()
+            data = handle.read(MAX_FILE_BYTES + 1)
     except FileNotFoundError:
         raise FileProblem("is not there") from None
     except OSError:
         raise FileProblem("cannot be read") from None
+    if len(data) > MAX_FILE_BYTES:
+        raise FileProblem(_TOO_LARGE)
     utf16 = data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
     try:
         text = data.decode("utf-16" if utf16 else "utf-8-sig")  # each drops its byte-order mark
