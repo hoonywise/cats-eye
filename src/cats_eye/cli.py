@@ -24,9 +24,11 @@ from cats_eye import (
     runner,
     said,
     scheduler,
+    secret_files,
     secrets,
     setup_cmd,
     store,
+    stored_secrets,
     today,
 )
 from cats_eye.clock import Clock, SystemClock, local_zone, to_text
@@ -144,6 +146,89 @@ def _mail_set(args: argparse.Namespace) -> int:
     finally:
         conn.close()
     print(mail.set_up_words(settings.sender))
+    return 0
+
+
+def _secrets_do(args: argparse.Namespace, act: stored_secrets.Act) -> int:
+    with _database(args) as conn:
+        try:
+            lines = stored_secrets.change(conn, act)
+        except stored_secrets.Refused as refused:
+            print(f"Not done: {refused}.", file=sys.stderr)
+            return 1
+    for line in lines:
+        print(line)
+    return 0
+
+
+def _secrets_keep(args: argparse.Namespace) -> int:
+    if args.stdin:
+        value = sys.stdin.readline().rstrip("\r\n")
+    else:
+        value = getpass.getpass("Value: ")
+        if getpass.getpass("Again: ") != value:
+            print("The two did not match, so nothing was changed.", file=sys.stderr)
+            return 1
+    return _secrets_do(args, stored_secrets.Act("set", args.name, value=value))
+
+
+def _secrets_file(args: argparse.Namespace) -> int:
+    if args.no_file:
+        if args.path is not None or args.key is not None:
+            print("Give a path and a key, or --no-file alone.", file=sys.stderr)
+            return 2
+        return _secrets_do(args, stored_secrets.Act("unfile", args.name))
+    if args.path is None or args.key is None:
+        print("Give a path and a key, or --no-file.", file=sys.stderr)
+        return 2
+    return _secrets_do(args, stored_secrets.Act("set", args.name, file=args.path, key=args.key))
+
+
+def _secrets_forget(args: argparse.Namespace) -> int:
+    return _secrets_do(args, stored_secrets.Act("forget", args.name))
+
+
+def _secrets_remove(args: argparse.Namespace) -> int:
+    return _secrets_do(args, stored_secrets.Act("remove", args.name))
+
+
+def _kept_copy_words(secret: stored_secrets.Secret) -> str:
+    if not secret.keep:
+        return "none"
+    try:
+        value = secrets.get(stored_secrets.item(secret.name))
+    except secrets.Unavailable as error:
+        return f"cannot be read ({error})"
+    return "stored" if value else "missing"
+
+
+def _file_words(secret: stored_secrets.Secret) -> str:
+    assert secret.file is not None and secret.file_key is not None
+    try:
+        secret_files.read(secret.file, secret.file_key)
+    except secret_files.FileProblem as problem:
+        state = str(problem)
+    except Exception as error:
+        state = f"the file cannot be read: {type(error).__name__}"
+    else:
+        state = "found"
+    return f"{secret.file} \u2192 {secret.file_key} ({state})"
+
+
+def _secrets_list(args: argparse.Namespace) -> int:
+    with _database(args) as conn, store.one_reading(conn):
+        defined = store.stored_secrets(conn)
+        jobs = store.jobs(conn).values()
+    if not defined:
+        print("There are no stored secrets.")
+        return 0
+    for name, secret in defined.items():
+        users = [job.name for job in jobs if name in job.secrets.values()]
+        print(name)
+        print(f"  kept copy: {_kept_copy_words(secret)}")
+        if secret.file is not None:
+            print(f"  file: {_file_words(secret)}")
+        print(f"  used by: {', '.join(users) if users else 'no job'}")
     return 0
 
 
@@ -620,6 +705,31 @@ def build_parser() -> argparse.ArgumentParser:
         func=_mail_show
     )
     mail_commands.add_parser("test", help="send one test email").set_defaults(func=_mail_test)
+    secrets_parser = commands.add_parser("secrets", help="the secrets a job is given")
+    secrets_commands = secrets_parser.add_subparsers(
+        dest="secrets_command", title="secrets commands", required=True
+    )
+    secrets_commands.add_parser("list", help="show each secret, never its value").set_defaults(
+        func=_secrets_list
+    )
+    secrets_keep = secrets_commands.add_parser("keep", help="keep a copy of a value")
+    secrets_keep.add_argument("name")
+    secrets_keep.add_argument(
+        "--stdin", action="store_true", help="read the value from standard input"
+    )
+    secrets_keep.set_defaults(func=_secrets_keep)
+    secrets_file = secrets_commands.add_parser("file", help="read a value from a file")
+    secrets_file.add_argument("name")
+    secrets_file.add_argument("path", nargs="?")
+    secrets_file.add_argument("key", nargs="?")
+    secrets_file.add_argument("--no-file", action="store_true", help="stop reading from a file")
+    secrets_file.set_defaults(func=_secrets_file)
+    secrets_forget = secrets_commands.add_parser("forget", help="forget the kept copy")
+    secrets_forget.add_argument("name")
+    secrets_forget.set_defaults(func=_secrets_forget)
+    secrets_remove = secrets_commands.add_parser("remove", help="remove a secret")
+    secrets_remove.add_argument("name")
+    secrets_remove.set_defaults(func=_secrets_remove)
     jobs_parser = commands.add_parser("jobs", help="load, save and list the jobs")
     jobs_commands = jobs_parser.add_subparsers(
         dest="jobs_command", title="jobs commands", required=True

@@ -1,0 +1,213 @@
+import io
+from pathlib import Path
+
+import pytest
+
+from cats_eye import db, secrets, store
+from cats_eye.clock import utc
+from cats_eye.model import Job, State
+from tests.builders import job
+from tests.cli_helpers import run_cli
+from tests.conftest import FakeKeyring, RaisingKeyring
+
+NOW = utc(2026, 12, 13, 16)
+VALUE = "tok-123-secret"
+
+
+def _asks(monkeypatch: pytest.MonkeyPatch, *answers: str) -> list[str]:
+    prompts: list[str] = []
+    given = iter(answers)
+
+    def ask(prompt: str = "") -> str:
+        prompts.append(prompt)
+        return next(given)
+
+    monkeypatch.setattr("getpass.getpass", ask)
+    return prompts
+
+
+def _save_jobs(home: Path, *jobs: Job) -> None:
+    conn = db.connect(home)
+    try:
+        empty = State({}, (), (), NOW, NOW)
+        with db.transaction(conn):
+            store.save_state(conn, empty, State({j.key: j for j in jobs}, (), (), NOW, NOW), NOW)
+    finally:
+        conn.close()
+
+
+def test_keep_asks_twice_and_keeps_the_value(
+    home: Path, fake_keyring: FakeKeyring, monkeypatch: pytest.MonkeyPatch
+):
+    prompts = _asks(monkeypatch, VALUE, VALUE)
+    code, out = run_cli(home, "secrets", "keep", "report-token")
+    assert (code, out) == (0, "report-token is added.\n")
+    assert prompts == ["Value: ", "Again: "]
+    assert secrets.get("secret:report-token") == VALUE
+    assert VALUE not in out
+
+
+def test_keep_refuses_two_values_that_differ(
+    home: Path,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    _asks(monkeypatch, VALUE, "another-value")
+    code, out = run_cli(home, "secrets", "keep", "report-token")
+    shown = capsys.readouterr()
+    assert code == 1
+    assert "The two did not match, so nothing was changed." in out + shown.out + shown.err
+    assert VALUE not in out + shown.out + shown.err
+    assert secrets.get("secret:report-token") is None
+
+
+def test_keep_from_stdin(
+    home: Path,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    monkeypatch.setattr("sys.stdin", io.StringIO(VALUE + "\r\nignored\n"))
+    code, out = run_cli(home, "secrets", "keep", "report-token", "--stdin")
+    assert (code, out) == (0, "report-token is added.\n")
+    assert secrets.get("secret:report-token") == VALUE
+    assert VALUE not in capsys.readouterr().err
+
+
+def test_file_sets_and_no_file_removes(home: Path, fake_keyring: FakeKeyring, tmp_path: Path):
+    env = tmp_path / ".env"
+    env.write_text(f"REPORT_TOKEN={VALUE}\n")
+    code, out = run_cli(home, "secrets", "file", "report-token", str(env), "REPORT_TOKEN")
+    assert (code, out) == (0, "report-token is added.\n")
+    # A file-only secret has nothing left once its file goes, so it is refused.
+    code, out = run_cli(home, "secrets", "file", "report-token", "--no-file")
+    assert code == 1 and out == ""
+    # With a kept copy as well, the file can go.
+    secrets.put("secret:report-token", VALUE)
+    conn = db.connect(home)
+    try:
+        row = store.stored_secrets(conn)["report-token"]
+        store.put_stored_secret(conn, type(row)("report-token", True, row.file, row.file_key))
+    finally:
+        conn.close()
+    code, out = run_cli(home, "secrets", "file", "report-token", "--no-file")
+    assert (code, out) == (0, "The file of report-token is removed.\n")
+
+
+def test_list_with_none(home: Path, fake_keyring: FakeKeyring):
+    assert run_cli(home, "secrets", "list") == (0, "There are no stored secrets.\n")
+
+
+def test_list_says_each_state_and_never_a_value(
+    home: Path, fake_keyring: FakeKeyring, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    env = tmp_path / ".env"
+    env.write_text(f"EXPORT_TOKEN={VALUE}\n")
+    _asks(monkeypatch, VALUE, VALUE)
+    assert run_cli(home, "secrets", "keep", "report-token")[0] == 0
+    assert run_cli(home, "secrets", "file", "export-token", str(env), "EXPORT_TOKEN")[0] == 0
+    assert run_cli(home, "secrets", "file", "lost-token", str(env), "NO_SUCH_KEY")[0] == 0
+    _save_jobs(
+        home,
+        job("a-refresh", name="Report refresh", secrets={"T": "report-token"}),
+        job("b-export", name="Report export", secrets={"T": "report-token"}),
+    )
+    code, out = run_cli(home, "secrets", "list")
+    assert code == 0
+    assert out == (
+        "export-token\n"
+        "  kept copy: none\n"
+        f"  file: {env} → EXPORT_TOKEN (found)\n"
+        "  used by: no job\n"
+        "lost-token\n"
+        "  kept copy: none\n"
+        f"  file: {env} → NO_SUCH_KEY (the file has no key NO_SUCH_KEY)\n"
+        "  used by: no job\n"
+        "report-token\n"
+        "  kept copy: stored\n"
+        "  used by: Report export, Report refresh\n"
+    )
+    assert VALUE not in out
+
+
+def test_list_says_a_kept_copy_is_missing_or_cannot_be_read(
+    home: Path, fake_keyring: FakeKeyring, monkeypatch: pytest.MonkeyPatch
+):
+    _asks(monkeypatch, VALUE, VALUE)
+    run_cli(home, "secrets", "keep", "report-token")
+    fake_keyring.stored.clear()
+    assert "  kept copy: missing\n" in run_cli(home, "secrets", "list")[1]
+
+
+def test_list_says_when_the_store_cannot_be_read(
+    home: Path, fake_keyring: FakeKeyring, monkeypatch: pytest.MonkeyPatch
+):
+    _asks(monkeypatch, VALUE, VALUE)
+    run_cli(home, "secrets", "keep", "report-token")
+
+    def broken(name: str) -> str | None:
+        raise secrets.Unavailable("the password store failed: OSError")
+
+    monkeypatch.setattr("cats_eye.secrets.get", broken)
+    out = run_cli(home, "secrets", "list")[1]
+    assert "  kept copy: cannot be read (the password store failed: OSError)\n" in out
+
+
+def test_a_refusal_is_said_and_exits_1(
+    home: Path,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    _asks(monkeypatch, VALUE, VALUE)
+    run_cli(home, "secrets", "keep", "report-token")
+    _save_jobs(home, job("a-refresh", name="Report refresh", secrets={"T": "report-token"}))
+    capsys.readouterr()
+    code, out = run_cli(home, "secrets", "remove", "report-token")
+    assert code == 1 and out == ""
+    assert capsys.readouterr().err == (
+        'Not done: "report-token" is used by Report refresh; change that job first.\n'
+    )
+
+
+def test_forget_and_remove(home: Path, fake_keyring: FakeKeyring, monkeypatch: pytest.MonkeyPatch):
+    _asks(monkeypatch, VALUE, VALUE)
+    run_cli(home, "secrets", "keep", "report-token")
+    assert run_cli(home, "secrets", "remove", "report-token") == (
+        0,
+        "report-token is removed.\n",
+    )
+    assert secrets.get("secret:report-token") is None
+    assert run_cli(home, "secrets", "list") == (0, "There are no stored secrets.\n")
+
+
+def test_forget_names_what_it_did(home: Path, fake_keyring: FakeKeyring, tmp_path: Path):
+    env = tmp_path / ".env"
+    env.write_text(f"REPORT_TOKEN={VALUE}\n")
+    secrets.put("secret:report-token", VALUE)
+    conn = db.connect(home)
+    try:
+        from cats_eye.stored_secrets import Secret
+
+        store.put_stored_secret(conn, Secret("report-token", True, str(env), "REPORT_TOKEN"))
+    finally:
+        conn.close()
+    assert run_cli(home, "secrets", "forget", "report-token") == (
+        0,
+        "The kept copy of report-token is forgotten.\n",
+    )
+    assert secrets.get("secret:report-token") is None
+
+
+def test_a_failing_store_is_refused_without_its_text(
+    home: Path,
+    raising_keyring: RaisingKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    _asks(monkeypatch, VALUE, VALUE)
+    code, out = run_cli(home, "secrets", "keep", "report-token")
+    err = capsys.readouterr().err
+    assert code == 1 and err.startswith("Not done: ")
+    assert VALUE not in out + err
