@@ -121,7 +121,8 @@ git commit -m "feat: read a key from a TOML, JSON or NAME=value file, saying onl
 | `set` with no value and no file | `give a value to keep, or a file and the key to read in it` |
 | a value empty once cleaned | `no value was given` |
 | a value over `MAX_BYTES` | `the value is longer than the password store can keep (2,560 bytes)` |
-| a file without a key, or a key without a file | `a file needs the key to read in it` |
+| a file without a key | `a file needs the key to read in it` |
+| a key without a file | `a key needs the file to read it in` |
 | a path that is not absolute (`os.path.isabs`, and on Windows a drive or UNC path) | `the file must be given as a full path` |
 | `forget`, `unfile` or `remove` of a name that is not there | `there is no stored secret "{name}"` |
 | `forget` with no file, or `unfile` with no kept copy | `it would have nothing left to give; remove it instead` |
@@ -365,7 +366,7 @@ git commit -m "feat: a secret that did not come from its usual source is a notic
     - `  used by: Report refresh, Report export` (or `no job`)
 
     With no secrets it prints `There are no stored secrets.`
-  - **`secrets keep NAME [--stdin]`** asks `Value: ` and then `Again: ` through `getpass.getpass`. If the two differ it prints `The two did not match, so nothing was changed.` and returns 1. `--stdin` reads one line from standard input instead and asks once. It runs `Act("set", NAME, value=...)`.
+  - **`secrets keep NAME [--stdin]`** asks `Value: ` and then `Again: ` through `getpass.getpass`. A value `change` would refuse (empty, or too long) is refused after the first prompt, before `Again: `. If the two differ it prints `The two did not match, so nothing was changed.` and returns 1. `--stdin` reads one line from standard input instead, as UTF-8 whatever the console's code page (a byte-order mark allowed; bytes that are not UTF-8 are refused, `what was given on standard input is not UTF-8 text`), and asks once. It runs `Act("set", NAME, value=...)`. A database error from `change` prints `Not done: the database could not be written: {Kind}.`, followed for a kept value by ` The kept copy may already be saved; run 'secrets list' to see.` (for `forget` and `remove`: `... may already be forgotten; ...`), and returns 1.
   - **`secrets file NAME PATH KEY`** runs `Act("set", NAME, file=PATH, key=KEY)`. **`secrets file NAME --no-file`** runs `Act("unfile", NAME)`.
   - **`secrets forget NAME`** runs `Act("forget", NAME)`. **`secrets remove NAME`** runs `Act("remove", NAME)`.
 - Done lines are printed with exit code 0. A `Refused` prints `Not done: {reason}.` to stderr and returns 1. A value is never printed.

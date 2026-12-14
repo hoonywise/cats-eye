@@ -150,12 +150,21 @@ def _mail_set(args: argparse.Namespace) -> int:
 
 
 def _secrets_do(args: argparse.Namespace, act: stored_secrets.Act) -> int:
-    with _database(args) as conn:
-        try:
+    try:
+        with _database(args) as conn:
             lines = stored_secrets.change(conn, act)
-        except stored_secrets.Refused as refused:
-            print(f"Not done: {refused}.", file=sys.stderr)
-            return 1
+    except stored_secrets.Refused as refused:
+        print(f"Not done: {refused}.", file=sys.stderr)
+        return 1
+    except sqlite3.Error as error:
+        said = f"Not done: the database could not be written: {type(error).__name__}."
+        # The password store is used before the row is written (`change`).
+        if act.value is not None:
+            said += " The kept copy may already be saved; run 'secrets list' to see."
+        elif act.kind in ("forget", "remove"):
+            said += " The kept copy may already be forgotten; run 'secrets list' to see."
+        print(said, file=sys.stderr)
+        return 1
     for line in lines:
         print(line)
     return 0
@@ -164,17 +173,28 @@ def _secrets_do(args: argparse.Namespace, act: stored_secrets.Act) -> int:
 def _secrets_keep(args: argparse.Namespace) -> int:
     try:
         stored_secrets.check_name(args.name)  # before the value is asked for
+        if args.stdin:
+            value = _stdin_line()
+        else:
+            value = getpass.getpass("Value: ")
+            stored_secrets.check_value(value)  # before it is asked for again
+            if getpass.getpass("Again: ") != value:
+                print("The two did not match, so nothing was changed.", file=sys.stderr)
+                return 1
     except stored_secrets.Refused as refused:
         print(f"Not done: {refused}.", file=sys.stderr)
         return 1
-    if args.stdin:
-        value = sys.stdin.readline().rstrip("\r\n")
-    else:
-        value = getpass.getpass("Value: ")
-        if getpass.getpass("Again: ") != value:
-            print("The two did not match, so nothing was changed.", file=sys.stderr)
-            return 1
     return _secrets_do(args, stored_secrets.Act("set", args.name, value=value))
+
+
+def _stdin_line() -> str:
+    """One line of standard input without its line end, read as UTF-8 (a byte-order mark
+    allowed) whatever the console's code page: on Windows that would turn a UTF-8 "\u00e4" into
+    two other letters. Bytes that are not UTF-8 are refused, and never shown."""
+    try:
+        return sys.stdin.buffer.readline().decode("utf-8-sig").rstrip("\r\n")
+    except UnicodeDecodeError:
+        raise stored_secrets.Refused("what was given on standard input is not UTF-8 text") from None
 
 
 def _secrets_file(args: argparse.Namespace) -> int:
@@ -341,19 +361,18 @@ def _jobs_load(args: argparse.Namespace) -> int:
     for job in parsed.jobs.values():
         if not Path(job.folder).is_dir():
             print(f"Warning: the folder of {job.name} does not exist: {job.folder}")
-    with _database(args) as conn:
-        set_up = store.stored_secrets(conn)
-    for job in parsed.jobs.values():
-        for secret in job.secrets.values():
-            if secret not in set_up:
-                print(
-                    f'Warning: {job.name} refers to the stored secret "{secret}", '
-                    "which is not set up here."
-                )
     # The file as it was read, not `jobsfile.to_dict(parsed)`: that drops defaults, and a reload
     # turns a job back on only when the file says `on = true`.
     request = Request("load_jobs", None, {"file": tomllib.loads(text), "replace": args.replace})
     with _database(args) as conn:
+        set_up = store.stored_secrets(conn)
+        for job in parsed.jobs.values():
+            for secret in job.secrets.values():
+                if secret not in set_up:
+                    print(
+                        f'Warning: {job.name} refers to the stored secret "{secret}", '
+                        "which is not set up here."
+                    )
         # Only the rules know whether the file would undo a change made on the page; ask them now,
         # so a file they refuse is refused in their words even when the scheduler does not answer.
         now = args.clock.now()

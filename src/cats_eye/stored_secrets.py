@@ -34,6 +34,7 @@ _NO_SOURCE = "give a value to keep, or a file and the key to read in it"
 _NO_VALUE = "no value was given"
 _TOO_LONG = f"the value is longer than the password store can keep ({MAX_BYTES:,} bytes)"
 _NO_KEY = "a file needs the key to read in it"
+_NO_FILE = "a key needs the file to read it in"
 _NOT_FULL = "the file must be given as a full path"
 _NOTHING_LEFT = "it would have nothing left to give; remove it instead"
 
@@ -47,6 +48,12 @@ def check_name(name: str) -> None:
     """`Refused` when `name` cannot be a stored secret's name."""
     if not NAME.fullmatch(name):
         raise Refused(_BAD_NAME)
+
+
+def check_value(typed: str) -> None:
+    """`Refused`, as `change` would refuse it, when the value as typed cannot be kept: so it is
+    said before the value is asked for a second time."""
+    _value(typed)
 
 
 @dataclass(frozen=True)
@@ -182,8 +189,10 @@ def _set(act: Act, before: Secret | None) -> _Plan:
     value = None if act.value is None else _value(act.value)
     path = None if act.file is None else _path(act.file)
     key = None if act.key is None else act.key.strip() or None
-    if (path is None) != (key is None):
+    if path is not None and key is None:
         raise Refused(_NO_KEY)
+    if path is None and key is not None:
+        raise Refused(_NO_FILE)
     if path is not None and not _full(path):
         raise Refused(_NOT_FULL)
 

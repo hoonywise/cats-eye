@@ -319,7 +319,7 @@ _REFUSALS = [
     pytest.param(
         _nothing,
         Act("set", "report-token", value="tok-123", key="TOKEN"),
-        "a file needs the key to read in it",
+        "a key needs the file to read it in",
         id="a key without a file",
     ),
     pytest.param(

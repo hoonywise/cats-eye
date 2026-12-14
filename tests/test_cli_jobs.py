@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from cats_eye import ask, db, jobsfile, paths, proc, store
+from cats_eye import ask, cli, db, jobsfile, paths, proc, store
 from cats_eye.clock import FakeClock
 from cats_eye.model import Request, Run, RunState
 from tests.builders import LA, World, at, job, local
@@ -104,6 +104,19 @@ def test_loading_a_job_whose_secret_is_not_set_up_warns_and_loads(home: Path, tm
         'Warning: Report refresh refers to the stored secret "report-token", '
         "which is not set up here.\n1 job loaded.\n",
     )
+
+
+def test_loading_opens_the_database_once(home: Path, tmp_path: Path, monkeypatch):
+    real = cli._database
+    opened: list[bool] = []
+
+    def counted(args):
+        opened.append(True)
+        return real(args)
+
+    monkeypatch.setattr(cli, "_database", counted)
+    loaded(home, tmp_path)
+    assert len(opened) == 1
 
 
 def test_with_no_scheduler_running_changes_still_take_effect(home: Path, tmp_path: Path):
