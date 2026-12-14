@@ -37,6 +37,9 @@ const PARTS = [
   "ask-close",
 ];
 
+// Where the dialog asks what a request would do and then sends it, unless the caller gives its own.
+const DIALOG_ROUTES = { preview: "/api/preview", send: "/api/requests" };
+
 let reloadOnClose = false;
 let inUse = false; // an ask is under way: from its dialog's opening to its end
 
@@ -129,7 +132,14 @@ export function reloadWhenFree() {
 // With `always`, the same change from now on: the dialog offers "Just today", which sends `body`,
 // and "From now on", which says what `always` would do and then sends it on "Do it". When that is
 // refused or gets no answer, "Just today" is offered again, with "Cancel".
-export function ask(title, body, { always = null } = {}) {
+//
+// `routes` is where the preview and the request go; `previewBody`, when given, is what the preview
+// is sent in place of `body` (a request that holds a value the preview must never carry).
+export function ask(
+  title,
+  body,
+  { always = null, routes = DIALOG_ROUTES, previewBody = null } = {},
+) {
   const dialog = byId("ask");
   if (inUse) return Promise.resolve(false);
   inUse = true;
@@ -167,7 +177,7 @@ export function ask(title, body, { always = null } = {}) {
       sending = true;
       showOnly("ask-lines");
       try {
-        const answer = await post("/api/requests", sent);
+        const answer = await post(routes.send, sent);
         done = answer.outcome === "done";
         listed("ask-outcome", answer.lines);
         showOnly("ask-outcome", "ask-close");
@@ -187,7 +197,7 @@ export function ask(title, body, { always = null } = {}) {
     // What `asked` would do, with `buttons` and Cancel; refused, or with no answer, why, with
     // `otherwise`.
     const preview = (asked, buttons, otherwise) =>
-      post("/api/preview", asked).then(
+      post(routes.preview, asked).then(
         (answer) => {
           if (closed) return;
           if (answer.refusal !== null) {
@@ -216,6 +226,6 @@ export function ask(title, body, { always = null } = {}) {
       { signal },
     );
 
-    preview(body, always === null ? ["ask-do"] : ["ask-today", "ask-always"], ["ask-close"]);
+    preview(previewBody ?? body, always === null ? ["ask-do"] : ["ask-today", "ask-always"], ["ask-close"]);
   });
 }

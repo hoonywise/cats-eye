@@ -5,7 +5,11 @@
 // them as `mail set` does; its sentence is shown under the buttons. The password field is always
 // empty: the word beside it says whether one is stored. Send a test sends with the saved settings.
 // Shared things: Rename, Add and Remove each send the whole table with that one change, through
-// the dialog (set_shared); whether it can be done is the rules' answer. Checks: doctor's, each
+// the dialog (set_shared); whether it can be done is the rules' answer. Stored secrets: each one's
+// kept copy, file and users are drawn as the dashboard reads them when the page loads and again on
+// Run the checks; a change goes through the dialog to the secrets' own routes. The value is typed
+// in the one editor, goes only with the request "Do it" sends (never with the preview), and its
+// box is emptied afterwards whatever came of it; no value is ever drawn. Checks: doctor's, each
 // line with its level's word from the page. Sending a test and running the checks can take a
 // while, so they wait longer than other requests, with the page's sentence shown meanwhile. When
 // Save, Send a test or Run the checks fails because the dashboard has restarted (a 403 for the
@@ -187,6 +191,160 @@ async function addShared(event) {
   }
 }
 
+// ---------------------------------------------------------------- stored secrets
+
+const SECRET_ROUTES = {
+  preview: "/api/settings/secrets/preview",
+  send: "/api/settings/secrets",
+};
+
+// What a row says of the secret's file: where its value is read from, and whether that can be.
+function fileWords(secret) {
+  if (secret.file === null) return "";
+  const lead = secret.kept === null ? "read from:" : "if that is missing, read:";
+  return `${lead} ${secret.file} \u2192 ${secret.key} (${secret.found})`;
+}
+
+function drawSecrets(secrets) {
+  const table = byId("secrets-list");
+  table.tBodies[0].replaceChildren(
+    ...secrets.map((secret) => {
+      const row = make("tr");
+      row.dataset.name = secret.name;
+      const users = make("ul", "ce-used-by");
+      const names = secret.used_by.length > 0 ? secret.used_by : [table.dataset.unused];
+      users.replaceChildren(...names.map((job) => make("li", "", job)));
+      users.classList.toggle("ce-unused", secret.used_by.length === 0);
+      const source = make("td");
+      source.append(
+        make("div", "ce-kept", `kept copy: ${secret.kept ?? "none"}`),
+        make("div", "ce-file", fileWords(secret)),
+      );
+      source.querySelector(".ce-file").hidden = secret.file === null;
+      const usersCell = make("td");
+      usersCell.append(users);
+      const acts = make("td", "ce-shared-acts");
+      const buttons = [
+        ["keep", secret.kept === null ? "Keep a copy" : "Replace copy", true],
+        ["forget", "Forget copy", secret.kept !== null],
+        ["file", secret.file === null ? "Set file" : "Change file", true],
+        ["unfile", "Remove file", secret.file !== null],
+        ["remove", "Remove", true],
+      ];
+      for (const [act, label, shown] of buttons) {
+        if (!shown) continue;
+        const button = make("button", "ce-btn", label);
+        button.type = "button";
+        button.dataset.act = act;
+        button.addEventListener("click", () => secretAct(button, secret, act));
+        acts.append(button, " ");
+      }
+      row.append(make("th", "ce-shared-key", secret.name), source, usersCell, acts);
+      return row;
+    }),
+  );
+  table.hidden = secrets.length === 0;
+  byId("secrets-none").hidden = secrets.length > 0;
+}
+
+// The editor as it is for a new secret.
+function resetEditor() {
+  byId("se-name").value = "";
+  byId("se-name").readOnly = false;
+  byId("se-value").value = "";
+  byId("se-file").value = "";
+  byId("se-key").replaceChildren();
+  sayError("se-keys-error", null);
+  byId("se-save").textContent = "Add";
+}
+
+// The editor opened on `secret` (a new one when null), with the focus on `focus`.
+function openEditor(secret, focus) {
+  resetEditor();
+  if (secret !== null) {
+    byId("se-name").value = secret.name;
+    byId("se-name").readOnly = true;
+    byId("se-save").textContent = "Save";
+    if (secret.file !== null) {
+      byId("se-file").value = secret.file;
+      fillKeys([secret.key], secret.key);
+    }
+  }
+  byId(focus).focus();
+}
+
+function fillKeys(keys, chosen = null) {
+  byId("se-key").replaceChildren(
+    ...keys.map((key) => {
+      const option = make("option", "", key);
+      option.value = key;
+      option.selected = key === chosen;
+      return option;
+    }),
+  );
+}
+
+async function readKeys() {
+  sayError("se-keys-error", null);
+  const path = byId("se-file").value.trim();
+  if (path === "") {
+    byId("se-file").focus();
+    return;
+  }
+  try {
+    const answer = await post("/api/settings/secrets/keys", { path });
+    const chosen = byId("se-key").value;
+    fillKeys(answer.keys, chosen);
+  } catch (error) {
+    fillKeys([]);
+    sayError("se-keys-error", await failureWords(error));
+  }
+}
+
+// Asks the dialog to send `body`, titled by the button pressed and the secret's name; once it is
+// done the secrets are drawn again from a new document. `previewBody`: what the preview is sent.
+async function changeSecret(label, name, body, previewBody = body) {
+  const done = await ask(`${label} \u00b7 ${name}`, body, { routes: SECRET_ROUTES, previewBody });
+  if (done) await reload();
+  return done;
+}
+
+function secretAct(button, secret, act) {
+  if (act === "keep") openEditor(secret, "se-value");
+  else if (act === "file") openEditor(secret, "se-file");
+  else changeSecret(button.textContent, secret.name, { act, name: secret.name });
+}
+
+// The editor's fields as the request to send, without the value, and what the preview is sent: the
+// same without it, saying one will come. Nothing empty is sent.
+function editedSecret() {
+  const body = { act: "set", name: byId("se-name").value.trim() };
+  const file = byId("se-file").value.trim();
+  if (file !== "") {
+    body.file = file;
+    if (byId("se-key").value !== "") body.key = byId("se-key").value;
+  }
+  const withValue = byId("se-value").value !== "";
+  return { body, withValue };
+}
+
+async function saveSecret(event) {
+  event.preventDefault();
+  const { body, withValue } = editedSecret();
+  if (body.name === "") {
+    byId("se-name").focus();
+    return;
+  }
+  const preview = withValue ? { ...body, has_value: true } : body;
+  const sent = withValue ? { ...body, value: byId("se-value").value } : body;
+  try {
+    const done = await changeSecret(byId("se-save").textContent, body.name, sent, preview);
+    if (done) resetEditor();
+  } finally {
+    byId("se-value").value = ""; // whatever came of it
+  }
+}
+
 // ---------------------------------------------------------------- checks
 
 async function runChecks() {
@@ -206,6 +364,7 @@ async function runChecks() {
         return line;
       }),
     );
+    await refreshSecrets();
   } catch (error) {
     sayError("checks-error", await failureWords(error));
   } finally {
@@ -216,7 +375,14 @@ async function runChecks() {
 
 // ---------------------------------------------------------------- opening
 
-// A new document: the shared things are drawn again; the mail fields are left as typed.
+// The secrets drawn again from a new document, as the checks have just looked at the files.
+async function refreshSecrets() {
+  doc = await get("/api/settings");
+  drawSecrets(doc.secrets);
+}
+
+// A new document: the shared things and the secrets are drawn again; the mail fields are left as
+// typed.
 async function reload() {
   try {
     doc = await get("/api/settings");
@@ -226,6 +392,7 @@ async function reload() {
   }
   sayError("settings-error", null);
   drawShared(doc.shared);
+  drawSecrets(doc.secrets);
 }
 
 async function openPage() {
@@ -239,12 +406,17 @@ async function openPage() {
   sayError("settings-error", null);
   fillMail(doc.mail);
   drawShared(doc.shared);
+  drawSecrets(doc.secrets);
   byId("mail-parts").disabled = false;
   byId("shared-parts").disabled = false;
+  byId("secret-parts").disabled = false;
 }
 
 byId("mail-form").addEventListener("submit", saveMail);
 byId("mail-test").addEventListener("click", testMail);
 byId("shared-add").addEventListener("submit", addShared);
+byId("secret-edit").addEventListener("submit", saveSecret);
+byId("se-read-keys").addEventListener("click", readKeys);
+byId("se-cancel").addEventListener("click", resetEditor);
 byId("checks-run").addEventListener("click", runChecks);
 openPage();

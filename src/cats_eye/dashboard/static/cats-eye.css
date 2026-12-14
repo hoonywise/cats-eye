@@ -1102,17 +1102,29 @@ textarea.ce-field {
 }
 
 /* The shared things: their rows are not chosen by a click, as the jobs' are. */
-.ce-shared {
+.ce-shared,
+.ce-secrets {
   margin-bottom: 10px;
 }
 
-.ce-shared tbody tr {
+.ce-shared tbody tr,
+.ce-secrets tbody tr {
   cursor: default;
 }
 
 .ce-shared-key {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-weight: 400;
+}
+
+/* A stored secret: where its value comes from, a line each. */
+.ce-secrets .ce-file {
+  color: var(--ink2);
+  overflow-wrap: anywhere;
+}
+
+.ce-secret-edit p {
+  margin: 0 0 6px;
 }
 
 .ce-used-by {
