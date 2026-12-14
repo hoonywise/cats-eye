@@ -7,7 +7,7 @@ from pathlib import Path
 import keyring
 import pytest
 
-from cats_eye import db, secrets, store
+from cats_eye import db, secrets, store, stored_secrets
 from cats_eye.clock import utc
 from cats_eye.model import Job, State
 from cats_eye.secret_files import FileProblem
@@ -640,6 +640,15 @@ def test_each_start_replaces_the_jobs_record(home: Path):
     assert [(u.env_name, u.run_id) for u in uses["other"]] == [("C", None)]
     store.record_secret_uses(conn, "report", [], later, 3)
     assert "report" not in store.secret_uses(conn)
+
+
+def test_a_value_is_never_in_a_repr(home: Path, fake_keyring: FakeKeyring):
+    act = Act("set", "report-token", value="tok-123")
+    assert "tok-123" not in repr(act)
+    conn = conn_for(home)
+    plan = stored_secrets._plan(conn, act)  # pyright: ignore[reportPrivateUsage]
+    conn.close()
+    assert plan.value == "tok-123" and "tok-123" not in repr(plan)
 
 
 def test_a_name_not_given_is_taken_out_of_the_environment():

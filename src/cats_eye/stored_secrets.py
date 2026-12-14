@@ -12,7 +12,7 @@ with `preview`. When a job or its check starts, `give` resolves the values it is
 import os
 import sqlite3
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from cats_eye import db, secret_files, secrets, store
 from cats_eye.model import SECRET_NAME
@@ -56,7 +56,7 @@ class Act:
 
     kind: str
     name: str
-    value: str | None = None
+    value: str | None = field(default=None, repr=False)
     file: str | None = None
     key: str | None = None
 
@@ -71,7 +71,7 @@ class _Plan:
     forget the kept copy, and the lines that say it before and after."""
 
     after: Secret | None
-    value: str | None
+    value: str | None = field(repr=False)
     forget: bool
     will: tuple[str, ...]
     done: tuple[str, ...]
