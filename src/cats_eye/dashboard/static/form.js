@@ -177,6 +177,8 @@ function entryOf() {
   const box = byId("f-env").value;
   const env = box === envFilled ? (doc.entry.env ?? null) : envOf(box);
   if (env !== null) entry.env = env;
+  // The form has no box for the stored secrets a job is given: they go as they came.
+  if (doc.entry.secrets !== undefined) entry.secrets = doc.entry.secrets;
   const start = startOf();
   if (start !== null) entry.start = start;
   // Each once: the ticked ones, then the one typed when it is not among them.

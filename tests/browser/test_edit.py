@@ -253,6 +253,23 @@ def test_a_value_with_a_line_break_is_kept_when_only_the_time_changes(served, pa
     assert report is not None and dict(report.env) == {"MODE": "quick"}
 
 
+def test_a_jobs_secrets_are_kept_when_its_form_is_saved(served, page):
+    """The form has no box for them yet: they go as they came."""
+    url, _, home = served
+    secrets = {"REPORT_TOKEN": "report-token", "EXPORT_KEY": "export-key"}
+    entry = {"name": "Report", "command": "true", "folder": ".", "secrets": secrets}
+    stored(home, "report", entry)
+    page.goto(f"{url}/jobs/report/edit")
+    expect(page.locator("#f-command")).to_have_value("true")
+    page.fill("#f-command", "python report2.py")
+    page.get_by_role("button", name="Save").click()
+    saved_from_the_dialog(page, "Report will be saved.", "Report is saved.")
+    with closing(db.connect(home)) as conn:
+        report = store.get_job(conn, "report")
+    assert report is not None
+    assert (report.command, dict(report.secrets)) == ("python report2.py", secrets)
+
+
 def test_the_shared_things_sentence_reads_right_when_there_are_none(home, page):
     db.connect(home).close()
     with served_from(home) as (url, _, _):
