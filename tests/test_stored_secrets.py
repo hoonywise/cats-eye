@@ -233,7 +233,6 @@ _BAD_NAME = (
     "a stored secret's name uses lowercase letters, digits and single hyphens, like report-token"
 )
 _NOTHING_LEFT = "it would have nothing left to give; remove it instead"
-_TASK_3 = pytest.mark.xfail(strict=True, reason="Job.secrets arrives in Task 3")
 
 
 def _used_by_one(conn: sqlite3.Connection, file: str) -> None:
@@ -247,8 +246,8 @@ def _used_by_two(conn: sqlite3.Connection, file: str) -> None:
     named = {"REPORT_TOKEN": "report-token"}
     _save_jobs(
         conn,
-        job("report-refresh", name="Report refresh", secrets=named),
-        job("report-export", name="Report export", secrets={"TOKEN": "report-token", **named}),
+        job("a-refresh", name="Report refresh", secrets=named),
+        job("b-export", name="Report export", secrets={"TOKEN": "report-token", **named}),
     )
 
 
@@ -342,14 +341,12 @@ _REFUSALS = [
         Act("remove", "report-token"),
         '"report-token" is used by Report refresh; change that job first',
         id="used by one job",
-        marks=_TASK_3,
     ),
     pytest.param(
         _used_by_two,
         Act("remove", "report-token"),
         '"report-token" is used by Report export, Report refresh; change those jobs first',
         id="used by two jobs",
-        marks=_TASK_3,
     ),
 ]
 

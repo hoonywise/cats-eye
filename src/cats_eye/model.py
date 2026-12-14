@@ -81,6 +81,8 @@ class Job:
     folder: str
     on: bool = True
     env: Mapping[str, str] = field(default_factory=dict)
+    # Environment name -> the name of a stored secret that gives its value when the job starts.
+    secrets: Mapping[str, str] = field(default_factory=dict)
     start: At | Every | After | None = None
     shares: tuple[str, ...] = ()
     waits_for: Check | None = None

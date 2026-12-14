@@ -89,6 +89,23 @@ def test_a_missing_folder_is_a_warning_when_loading(home: Path, tmp_path: Path):
     assert out.count("Warning:") == 4 and out.endswith("4 jobs loaded.\n")
 
 
+def test_loading_a_job_whose_secret_is_not_set_up_warns_and_loads(home: Path, tmp_path: Path):
+    file = tmp_path / "jobs.toml"
+    file.write_text(
+        "[jobs.report-refresh]\n"
+        'name = "Report refresh"\n'
+        'command = "python -m refresh"\n'
+        f"folder = '{tmp_path}'\n"
+        'secrets = { REPORT_TOKEN = "report-token" }\n'
+    )
+    code, out = run_cli(home, "jobs", "load", str(file))
+    assert (code, out) == (
+        0,
+        'Warning: Report refresh refers to the stored secret "report-token", '
+        "which is not set up here.\n1 job loaded.\n",
+    )
+
+
 def test_with_no_scheduler_running_changes_still_take_effect(home: Path, tmp_path: Path):
     loaded(home, tmp_path)
     assert run_cli(home, "off", "dashboard-refresh") == (0, "Dashboard refresh is off.\n")

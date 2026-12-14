@@ -251,6 +251,15 @@ def _jobs_load(args: argparse.Namespace) -> int:
     for job in parsed.jobs.values():
         if not Path(job.folder).is_dir():
             print(f"Warning: the folder of {job.name} does not exist: {job.folder}")
+    with _database(args) as conn:
+        set_up = store.stored_secrets(conn)
+    for job in parsed.jobs.values():
+        for secret in job.secrets.values():
+            if secret not in set_up:
+                print(
+                    f'Warning: {job.name} refers to the stored secret "{secret}", '
+                    "which is not set up here."
+                )
     # The file as it was read, not `jobsfile.to_dict(parsed)`: that drops defaults, and a reload
     # turns a job back on only when the file says `on = true`.
     request = Request("load_jobs", None, {"file": tomllib.loads(text), "replace": args.replace})

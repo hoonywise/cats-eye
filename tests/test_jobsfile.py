@@ -174,6 +174,29 @@ def test_defaults_are_not_written():
             "vendor-load: it cannot start after itself",
         ),
         (('too_long = "2h"', 'too_long = "soon"'), None),
+        (
+            ('too_long = "2h"', 'secrets = "report-token"'),
+            'warehouse-build: secrets must be a table like { NAME = "report-token" }',
+        ),
+        (
+            ('too_long = "2h"', 'secrets = { "A=B" = "report-token" }'),
+            'warehouse-build: secrets name "A=B" cannot be empty or contain =',
+        ),
+        (
+            ('too_long = "2h"', "secrets = { REPORT_TOKEN = 5 }"),
+            'warehouse-build: secrets "REPORT_TOKEN" must name a stored secret, like report-token',
+        ),
+        (
+            ('too_long = "2h"', 'secrets = { REPORT_TOKEN = "Report Token" }'),
+            'warehouse-build: secrets "REPORT_TOKEN" must name a stored secret, like report-token',
+        ),
+        (
+            (
+                'too_long = "2h"',
+                'env = { REPORT_TOKEN = "x" }\nsecrets = { REPORT_TOKEN = "report-token" }',
+            ),
+            'warehouse-build: "REPORT_TOKEN" is both in env and in secrets',
+        ),
     ],
 )
 def test_a_mistake_is_named(change, problem):
@@ -185,6 +208,20 @@ def test_a_mistake_is_named(change, problem):
         )
     else:
         assert problem in found.value.problems
+
+
+def test_a_jobs_secrets_are_read_and_written_inline():
+    text = EXAMPLE.replace(
+        'too_long = "2h"',
+        'too_long = "2h"\nenv = { REGION = "west" }\nsecrets = { REPORT_TOKEN = "report-token" }',
+    )
+    parsed = jobsfile.parse(text)
+    assert parsed.jobs["warehouse-build"].secrets == {"REPORT_TOKEN": "report-token"}
+    assert (
+        "env = { REGION = 'west' }\nsecrets = { REPORT_TOKEN = 'report-token' }\n"
+        in jobsfile.dump(parsed)
+    )
+    assert jobsfile.parse(jobsfile.dump(parsed)) == parsed
 
 
 def test_every_problem_is_reported_at_once():
