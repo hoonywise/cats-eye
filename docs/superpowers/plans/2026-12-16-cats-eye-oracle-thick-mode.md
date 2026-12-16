@@ -59,8 +59,9 @@
 - **`sql.url_for`:** for a thick connection, the connect arguments no longer carry `config_dir`, because it moves to `thick_mode`. Thin connections are unchanged.
 - **`sql.engine_for`:**
   - For a thick connection it calls `sqlalchemy.create_engine(url, connect_args=args, poolclass=NullPool, thick_mode=<thick_mode_for(c)>)`. An empty dict is passed as `True`, because SQLAlchemy calls `init_oracle_client()` for a truthy value or a dict.
-  - A `ModuleNotFoundError` from that call is re-raised unchanged.
-  - Any other exception from that call raises `ClientNotLoaded(f"the Oracle Client could not be loaded ({where}): {error}")`, where `where` is `from <client_folder>` or `from PATH`. It is raised `from` the original error.
+  - An `ImportError` (including `ModuleNotFoundError`) from that call is re-raised unchanged.
+  - An exception raised by the driver itself (its class's `__module__` starts with `oracledb`) raises `ClientNotLoaded(f"the Oracle Client could not be loaded ({where}): {error}")`, where `where` is `from <client_folder>`, or with no client folder `from PATH` on Windows and `from the system's library search path` elsewhere. It is raised `from` the original error.
+  - Any other exception is re-raised unchanged.
 - **`sql.ClientNotLoaded(Exception)`:** `_why` returns its text as it is. `_Lines` already makes it one line and masks the password.
 - **CLI:** `connections add` and `connections change` take `--thick` (`action="store_true"`; the parser passes `True`, or `None` when it is absent) and `--client-folder` (help: `the Oracle Client folder, for thick mode`). `_connection_from` passes both.
 

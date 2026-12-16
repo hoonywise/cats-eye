@@ -137,7 +137,12 @@ def engine_for(c: Connection, password: str | None) -> sqlalchemy.Engine:
     except ImportError:
         raise  # no oracledb, or a broken install of it: said as the driver's failure
     except Exception as error:
-        where = f"from {c.client_folder}" if c.client_folder else "from PATH"
+        if not type(error).__module__.startswith("oracledb"):
+            raise  # not the driver's own: said as what it is
+        if c.client_folder:
+            where = f"from {c.client_folder}"
+        else:  # Windows looks in PATH; the others in the system's library search path
+            where = "from PATH" if os.name == "nt" else "from the system's library search path"
         raise ClientNotLoaded(
             f"the Oracle Client could not be loaded ({where}): {error}"
         ) from error
@@ -241,9 +246,9 @@ def _ask[T](
     line = _Lines(out, password)
     engine = None
     try:
-        engine = engine_for(c, password)
         if announce:
             line(f'connecting to "{c.name}" ({describe(c)}).')
+        engine = engine_for(c, password)
         with engine.connect() as connection:
             try:
                 return work(line, connection)

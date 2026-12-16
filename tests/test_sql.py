@@ -606,12 +606,18 @@ def test_thick_mode_takes_the_tns_folder_not_the_connect_arguments():
     assert _url(thin)[2] == {"config_dir": "/srv/tns"}
 
 
+class _DriverError(Exception):
+    """Stands in for an error of python-oracledb, whose classes live in oracledb.exceptions."""
+
+    __module__ = "oracledb.exceptions"
+
+
 def _client_will_not_load(monkeypatch) -> None:
     real = sqlalchemy.create_engine
 
     def create_engine(*args, **kwargs):
         if "thick_mode" in kwargs:
-            raise Exception(
+            raise _DriverError(
                 "DPI-1047: Cannot locate a 64-bit Oracle Client library: "
                 '"The specified module could not be found".\n'
                 "See https://example.invalid/help"
@@ -636,12 +642,14 @@ def test_a_client_that_cannot_be_loaded_is_said_in_one_line(tmp_path, monkeypatc
         1,
         f"cats-eye: the Oracle Client could not be loaded (from {folder}): {said}\n",
     )
+    monkeypatch.setattr(sql.os, "name", "nt")
+    search = "PATH"
     home2, _run = set_up(
         tmp_path / "two", "select 1 from dual", connection=replace(c, client_folder=None)
     )
     assert do(sql.test, home2, "warehouse") == (
         1,
-        f"cats-eye: the Oracle Client could not be loaded (from PATH): {said}\n",
+        f"cats-eye: the Oracle Client could not be loaded (from {search}): {said}\n",
     )
 
 
@@ -699,3 +707,39 @@ def test_engine_for_hands_the_thick_mode_to_sqlalchemy(monkeypatch):
     assert seen[0]["connect_args"] == {}
     assert seen[1]["thick_mode"] is True
     assert seen[1]["connect_args"] == {}
+
+
+def test_without_a_client_folder_the_line_says_where_the_system_looks(tmp_path, monkeypatch):
+    _client_will_not_load(monkeypatch)
+    c = Connection("warehouse", "oracle", tns="WH", thick=True)
+    home, _run = set_up(tmp_path, "select 1 from dual", connection=c)
+    monkeypatch.setattr(sql.os, "name", "posix")
+    _code, out = do(sql.test, home, "warehouse")
+    assert "(from the system's library search path)" in out
+    monkeypatch.setattr(sql.os, "name", "nt")
+    _code, out = do(sql.test, home, "warehouse")
+    assert "(from PATH)" in out
+
+
+def test_an_error_that_is_not_the_drivers_is_not_a_client_failure(tmp_path, monkeypatch):
+    def create_engine(*args, **kwargs):
+        raise ValueError("bad thing")
+
+    monkeypatch.setattr(sql.sqlalchemy, "create_engine", create_engine)
+    c = Connection("warehouse", "oracle", tns="WH", thick=True)
+    home, _run = set_up(tmp_path, "select 1 from dual", connection=c)
+    assert do(sql.test, home, "warehouse") == (1, "cats-eye: it failed: ValueError: bad thing.\n")
+
+
+def test_an_export_names_the_connection_before_a_client_fails_to_load(tmp_path, monkeypatch):
+    _client_will_not_load(monkeypatch)
+    c = Connection("warehouse", "oracle", user="report_user", tns="WH", thick=True)
+    home, run_id = set_up(tmp_path, "select 1 from dual", connection=c)
+    code, out = do(sql.export, home, run_id)
+    lines = out.splitlines()
+    assert code == 1
+    assert lines[0] == (
+        'cats-eye: connecting to "warehouse" (Oracle, TNS name WH, thick mode, as report_user).'
+    )
+    assert lines[1].startswith("cats-eye: the Oracle Client could not be loaded (from ")
+    assert len(lines) == 2
