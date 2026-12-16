@@ -156,9 +156,11 @@ function fillShares(shares) {
   );
 }
 
+// A query check has no command: the box is left empty, never "undefined" (the server refuses to
+// save a job that runs SQL until the form knows it).
 function fillCheck(check) {
   setChecked("check", "command");
-  byId("f-check-command").value = check.command;
+  byId("f-check-command").value = check.command ?? "";
   if (check.every !== undefined) byId("f-check-every").value = check.every;
   if (check.up_to !== undefined) byId("f-check-up-to").value = check.up_to;
   if (check.then !== undefined) setChecked("check-then", check.then);

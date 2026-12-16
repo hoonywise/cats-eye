@@ -12,7 +12,7 @@ import pytest
 from cats_eye import db, jobsfile, paths, store, stored_secrets
 from cats_eye.clock import FakeClock
 from cats_eye.dashboard import app, forms, pane
-from cats_eye.model import Request
+from cats_eye.model import Check, Job, Request, SqlExport
 from cats_eye.proc import Lock
 from tests.builders import LA, WED, World, after, at, every, job, local
 from tests.cli_helpers import morning_in_the_database, saved
@@ -211,6 +211,73 @@ def test_a_secret_named_twice_is_one_mistake(home, tmp_path, fake_keyring):
     mistake = '"no-such" is not set up here; add it on the settings page first'
     asked = post(client_for(home), "/api/preview", save(entry)).get_json()
     assert asked == {"refusal": mistake, "mistakes": [mistake], "lines": []}
+
+
+SQL_ON_THE_PAGE = "This job runs SQL; the page cannot change it yet. Change it in a jobs file."
+
+
+def _runs_sql(home, tmp_path, how: str) -> Job:
+    """The job report runs SQL, as a jobs file would have it: an export, or a wait for a query.
+    Gives it as stored."""
+    with closing(db.connect(home)) as conn:
+        state = store.load_state(conn, local(9, 30))
+        report = state.jobs["report"]
+        if how == "export":
+            spec = SqlExport("warehouse", "select 1", str(tmp_path), "orders_{date}.csv")
+            changed = replace(report, command="", folder="", sql=spec)
+        else:
+            changed = replace(report, waits_for=Check("", connection="warehouse", query="select 1"))
+        jobs = {**state.jobs, "report": changed}
+        with db.transaction(conn):
+            store.save_state(conn, state, replace(state, jobs=jobs), local(9, 30))
+        found = store.get_job(conn, "report")
+    assert found is not None
+    return found
+
+
+@pytest.mark.parametrize("how", ["export", "query check"])
+def test_a_job_that_runs_sql_is_not_saved_from_the_page(home, tmp_path, how):
+    """Until the page knows SQL, its form would lose a job's SQL (a query check came back as a
+    command named "undefined"): a save of such a job is refused, its preview too, and the job is
+    left as it is."""
+    morning_in_the_database(home).close()
+    before = _runs_sql(home, tmp_path, how)
+    client = client_for(home)
+    opened = client.get("/api/jobs/report/entry").get_json()["entry"]
+    as_the_form_sends = {
+        **{k: v for k, v in opened.items() if k not in ("sql", "waits_for")},
+        "command": "undefined",
+        "folder": str(tmp_path),
+    }
+    for entry in (as_the_form_sends, opened):
+        body = save(entry, was=opened)
+        assert post(client, "/api/preview", body).get_json() == {
+            "refusal": SQL_ON_THE_PAGE,
+            "mistakes": [SQL_ON_THE_PAGE],
+            "lines": [],
+        }
+        assert post(client, "/api/requests", body).get_json() == {
+            "outcome": "refused",
+            "lines": [f"Not done: {SQL_ON_THE_PAGE}"],
+        }
+    with closing(db.connect(home)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+        assert store.get_job(conn, "report") == before
+
+
+def test_a_job_that_would_run_sql_is_not_saved_from_the_page(home, tmp_path):
+    """Nor can the page make a job run SQL: a new entry with SQL in it is refused the same way."""
+    morning_in_the_database(home).close()
+    client = client_for(home)
+    sql = {"connection": "warehouse", "query": "select 1", "folder": str(tmp_path), "file": "o.csv"}
+    query = {"connection": "warehouse", "query": "select 1"}
+    command = {"name": "Orders export", "command": "true", "folder": str(tmp_path)}
+    for entry in ({"name": "Orders export", "sql": sql}, {**command, "waits_for": query}):
+        body = save(entry, key="orders-export", new=True)
+        assert post(client, "/api/preview", body).get_json()["refusal"] == SQL_ON_THE_PAGE
+        assert post(client, "/api/requests", body).get_json()["outcome"] == "refused"
+    with closing(db.connect(home)) as conn:
+        assert store.get_job(conn, "orders-export") is None
 
 
 @pytest.mark.parametrize("typed", ["Report_Token", ""])

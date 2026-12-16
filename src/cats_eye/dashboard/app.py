@@ -99,6 +99,8 @@ NOT_MAIL_SETTINGS = (
     '"password".'
 )
 NOT_A_SECRET_CHANGE = "That is not a stored secret change."
+# Until the job form knows SQL (stage 4, pull request B), it would lose a job's SQL: refused.
+SQL_ON_THE_PAGE = "This job runs SQL; the page cannot change it yet. Change it in a jobs file."
 NO_PATH = "The keys cannot be read: no path was given."
 # How long the settings document waits, in all, for the states of the stored secrets, and the keys
 # route for the keys of a file: a file on a share that does not answer must not hold one of the
@@ -345,6 +347,24 @@ def _unknown_secrets(conn: sqlite3.Connection, asked: Request) -> list[str]:
     if not isinstance(job, Mapping):
         return []
     return forms.unknown_secrets(job, store.stored_secrets(conn))
+
+
+def _runs_sql(conn: sqlite3.Connection, asked: Request) -> bool:
+    """Whether the request is a job saved from the page that runs SQL, as it is stored or as it
+    is sent: an export (`sql`), or a wait for a query. The form does not know SQL yet, and would
+    turn a query check into a command. Only a save as the page sends it: a drag's retime is made
+    from the job as it is stored, its SQL kept."""
+    if asked.kind != "save_job":
+        return False
+    entry = asked.args.get("job")
+    if isinstance(entry, Mapping):
+        waits = entry.get("waits_for")
+        if "sql" in entry or (isinstance(waits, Mapping) and "query" in waits):
+            return True
+    job = store.jobs(conn).get(asked.job_key or "")
+    if job is None:
+        return False
+    return job.sql is not None or (job.waits_for is not None and job.waits_for.query is not None)
 
 
 def _entry_document(conn: sqlite3.Connection, key: str) -> dict[str, Any] | None:
@@ -618,6 +638,8 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         conn = db.connect(home)
         try:
             with store.one_reading(conn):
+                if _runs_sql(conn, asked):
+                    return {"refusal": SQL_ON_THE_PAGE, "mistakes": [SQL_ON_THE_PAGE], "lines": []}
                 unknown = _unknown_secrets(conn, asked)
                 if unknown:
                     return {"refusal": "; ".join(unknown), "mistakes": unknown, "lines": []}
@@ -663,6 +685,8 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             return {"error": asked}, 400
         conn = db.connect(home)
         try:
+            if _runs_sql(conn, asked):
+                return {"outcome": "refused", "lines": [f"Not done: {SQL_ON_THE_PAGE}"]}
             unknown = _unknown_secrets(conn, asked)
             if unknown:
                 return {
