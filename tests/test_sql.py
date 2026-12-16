@@ -581,3 +581,78 @@ def test_sqlalchemy_is_imported_only_by_the_sql_program():
     )
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "False"
+
+
+def test_thick_mode_is_none_for_a_thin_connection():
+    assert sql.thick_mode_for(Connection("warehouse", "oracle", tns="WH")) is None
+    assert (
+        sql.thick_mode_for(Connection("warehouse", "postgresql", server="s", database="d")) is None
+    )
+
+
+def test_thick_mode_takes_the_client_folder():
+    c = Connection("warehouse", "oracle", tns="WH", thick=True)
+    assert sql.thick_mode_for(replace(c, client_folder="C:\\Oracle\\instantclient")) == {
+        "lib_dir": "C:\\Oracle\\instantclient"
+    }
+    assert sql.thick_mode_for(c) == {}
+
+
+def test_thick_mode_takes_the_tns_folder_not_the_connect_arguments():
+    thin = Connection("warehouse", "oracle", user="report_user", tns="WH", tns_folder="/srv/tns")
+    thick = replace(thin, thick=True)
+    assert sql.thick_mode_for(thick) == {"config_dir": "/srv/tns"}
+    assert _url(thick)[2] == {}
+    assert _url(thin)[2] == {"config_dir": "/srv/tns"}
+
+
+def _client_will_not_load(monkeypatch) -> None:
+    real = sqlalchemy.create_engine
+
+    def create_engine(*args, **kwargs):
+        if "thick_mode" in kwargs:
+            raise Exception(
+                "DPI-1047: Cannot locate a 64-bit Oracle Client library: "
+                '"The specified module could not be found".\n'
+                "See https://example.invalid/help"
+            )
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sql.sqlalchemy, "create_engine", create_engine)
+
+
+def test_a_client_that_cannot_be_loaded_is_said_in_one_line(tmp_path, monkeypatch):
+    _client_will_not_load(monkeypatch)
+    folder = str(tmp_path / "instantclient")
+    said = (
+        "DPI-1047: Cannot locate a 64-bit Oracle Client library: "
+        '"The specified module could not be found". See https://example.invalid/help.'
+    )
+    c = Connection(
+        "warehouse", "oracle", user="report_user", tns="WH", thick=True, client_folder=folder
+    )
+    home, _run = set_up(tmp_path, "select 1 from dual", connection=c)
+    assert do(sql.test, home, "warehouse") == (
+        1,
+        f"cats-eye: the Oracle Client could not be loaded (from {folder}): {said}\n",
+    )
+    home2, _run = set_up(
+        tmp_path / "two", "select 1 from dual", connection=replace(c, client_folder=None)
+    )
+    assert do(sql.test, home2, "warehouse") == (
+        1,
+        f"cats-eye: the Oracle Client could not be loaded (from PATH): {said}\n",
+    )
+
+
+def test_a_missing_driver_on_a_thick_connection_is_still_said_as_a_missing_driver(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setitem(sys.modules, "oracledb", None)
+    c = Connection("warehouse", "oracle", user="report_user", tns="WH", thick=True)
+    home, _run = set_up(tmp_path, "select 1 from dual", connection=c)
+    assert do(sql.test, home, "warehouse") == (
+        1,
+        "cats-eye: the driver oracledb is not installed in cats-eye's Python; "
+        f'install it with: "{sys.executable}" -m pip install oracledb.\n',
+    )

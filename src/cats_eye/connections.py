@@ -37,13 +37,36 @@ _BAD_NAME = (
 )
 # The fields each kind uses, besides its name and kind; in the order a refusal looks at them.
 _USES: dict[str, tuple[str, ...]] = {
-    "oracle": ("user", "password", "server", "port", "database", "tns", "tns_folder"),
+    "oracle": (
+        "user",
+        "password",
+        "server",
+        "port",
+        "database",
+        "tns",
+        "tns_folder",
+        "thick",
+        "client_folder",
+    ),
     "postgresql": ("user", "password", "server", "port", "database"),
     "mysql": ("user", "password", "server", "port", "database"),
     "sqlite": ("database",),
     "other": ("url", "password"),  # its user is in the URL
 }
-_CHECKED = ("url", "tns", "tns_folder", "server", "port", "database", "user", "password")
+_CHECKED = (
+    "url",
+    "tns",
+    "tns_folder",
+    "thick",
+    "client_folder",
+    "server",
+    "port",
+    "database",
+    "user",
+    "password",
+)
+# How a refusal names a field that is not spelled as its attribute.
+_FIELD_WORDS = {"thick": "thick mode"}
 # A secret in an Other URL's query: a key of its own, or a key inside an ODBC connection string,
 # whose name holds one of these words (any case), such as sslpassword or access_token.
 _SECRET_WORDS = ("password", "passwd", "pwd", "secret", "token")
@@ -66,6 +89,8 @@ class Connection:
     tns: str | None = None
     tns_folder: str | None = None
     url: str | None = None
+    thick: bool | None = None  # True: python-oracledb's thick mode (the Oracle Client libraries)
+    client_folder: str | None = None  # the Oracle Client's folder, for thick mode
 
 
 @dataclass(frozen=True)
@@ -115,6 +140,10 @@ def describe(c: Connection) -> str:
             where += f" in {c.tns_folder}"
     else:
         where = f"{words}, {c.server}:{c.port or PORTS[c.kind]}/{c.database}"
+    if c.thick:
+        where += ", thick mode"
+        if c.client_folder is not None:
+            where += f" (client {c.client_folder})"
     return where if c.user is None else f"{where}, as {c.user}"
 
 
@@ -203,11 +232,15 @@ def _clean(c: Connection) -> Connection:
         tns=_text(c.tns),
         tns_folder=_text(c.tns_folder),
         url=_text(c.url),
+        thick=True if c.thick else None,
+        client_folder=_text(c.client_folder),
     )
     if c.kind == "sqlite" and c.database is not None:
         c = replace(c, database=_text(clean_path(c.database)))
     if c.tns_folder is not None:
         c = replace(c, tns_folder=_text(clean_path(c.tns_folder)))
+    if c.client_folder is not None:
+        c = replace(c, client_folder=_text(clean_path(c.client_folder)))
     return c
 
 
@@ -217,7 +250,8 @@ def _check(conn: sqlite3.Connection, c: Connection) -> None:
         raise Refused(f"the kind must be one of {', '.join(KINDS)}")
     for field in _CHECKED:
         if getattr(c, field) is not None and field not in _USES[c.kind]:
-            raise Refused(f"{field.replace('_', ' ')} is not used by {a_kind(c.kind)} connection")
+            words = _FIELD_WORDS.get(field, field.replace("_", " "))
+            raise Refused(f"{words} is not used by {a_kind(c.kind)} connection")
     if c.kind == "oracle":
         if (c.tns is None) == (c.server is None):
             raise Refused(
@@ -232,6 +266,11 @@ def _check(conn: sqlite3.Connection, c: Connection) -> None:
                 raise Refused("a TNS folder goes with a TNS name")
             if not is_full(c.tns_folder):
                 raise Refused("the TNS folder must be given as a full path")
+        if c.client_folder is not None:
+            if not c.thick:
+                raise Refused("a client folder goes with thick mode")
+            if not is_full(c.client_folder):
+                raise Refused("the client folder must be given as a full path")
     elif c.kind in ("postgresql", "mysql"):
         if c.server is None or c.database is None:
             raise Refused(f"{a_kind(c.kind)} connection needs a server and a database")

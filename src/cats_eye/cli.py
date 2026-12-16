@@ -263,6 +263,8 @@ def _connection_from(args: argparse.Namespace) -> connections.Connection:
         tns=args.tns,
         tns_folder=args.tns_folder,
         url=args.url,
+        thick=args.thick,
+        client_folder=args.client_folder,
     )
 
 
@@ -848,6 +850,13 @@ def build_parser() -> argparse.ArgumentParser:
         one.add_argument("--kind", required=True, choices=KINDS)
         one.add_argument("--tns", help="an Oracle TNS name")
         one.add_argument("--tns-folder", help="the folder holding tnsnames.ora")
+        one.add_argument(
+            "--thick",
+            action="store_true",
+            default=None,
+            help="use Oracle's thick mode (the Oracle Client libraries)",
+        )
+        one.add_argument("--client-folder", help="the Oracle Client folder, for thick mode")
         one.add_argument("--server")
         one.add_argument("--port", type=int)
         one.add_argument("--database", help="the service name, database or SQLite file")

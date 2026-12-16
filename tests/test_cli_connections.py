@@ -106,3 +106,19 @@ def test_test_says_the_password_secret_gave_no_value(home: Path, tmp_path: Path)
         1,
         f"the stored secret warehouse-password gave no value: the file {missing} is not there\n",
     )
+
+
+def test_add_a_thick_connection_on_the_command_line(home: Path, tmp_path: Path):
+    folder = str(tmp_path)
+    code, out = run_cli(
+        home,
+        *("connections", "add", "warehouse", "--kind", "oracle", "--tns", "WH"),
+        *("--user", "report_user", "--thick", "--client-folder", folder),
+    )
+    assert (code, out) == (0, "warehouse is added.\n")
+    assert run_cli(home, "connections", "list") == (
+        0,
+        f"warehouse: Oracle, TNS name WH, thick mode (client {folder}), as report_user\n"
+        "  password: none\n"
+        "  used by: no job\n",
+    )

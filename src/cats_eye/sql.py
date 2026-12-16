@@ -75,7 +75,8 @@ def url_for(c: Connection, password: str | None) -> tuple[URL, dict[str, str]]:
     if c.kind == "oracle":
         if c.tns is not None:
             url = URL.create("oracle+oracledb", username=c.user, password=password, host=c.tns)
-            return url, ({"config_dir": c.tns_folder} if c.tns_folder else {})
+            thin_folder = c.tns_folder and not c.thick  # a thick one's goes to `thick_mode`
+            return url, ({"config_dir": c.tns_folder} if thin_folder and c.tns_folder else {})
         url = URL.create(
             "oracle+oracledb",
             username=c.user,
@@ -97,6 +98,23 @@ def url_for(c: Connection, password: str | None) -> tuple[URL, dict[str, str]]:
     return url, {}
 
 
+def thick_mode_for(c: Connection) -> dict[str, str] | None:
+    """SQLAlchemy's `thick_mode` for the connection: None unless it is a thick Oracle one, else
+    the Oracle Client's folder (`lib_dir`) and the TNS folder (`config_dir`), each when set."""
+    if c.kind != "oracle" or not c.thick:
+        return None
+    mode: dict[str, str] = {}
+    if c.client_folder:
+        mode["lib_dir"] = c.client_folder
+    if c.tns_folder:
+        mode["config_dir"] = c.tns_folder
+    return mode
+
+
+class ClientNotLoaded(Exception):
+    """The Oracle Client could not be loaded for a thick connection. The text is the reason."""
+
+
 def engine_for(c: Connection, password: str | None) -> sqlalchemy.Engine:
     """The engine for the connection. It makes no connection until it is used, and keeps none."""
     url, args = url_for(c, password)
@@ -107,7 +125,21 @@ def engine_for(c: Connection, password: str | None) -> sqlalchemy.Engine:
             return sqlite3.connect(Path(database).as_uri() + "?mode=ro", uri=True)
 
         return sqlalchemy.create_engine(url, creator=creator, poolclass=NullPool)
-    return sqlalchemy.create_engine(url, connect_args=args, poolclass=NullPool)
+    thick = thick_mode_for(c)
+    if thick is None:
+        return sqlalchemy.create_engine(url, connect_args=args, poolclass=NullPool)
+    try:
+        # An empty dict is passed as True: SQLAlchemy initialises the client for either.
+        return sqlalchemy.create_engine(
+            url, connect_args=args, poolclass=NullPool, thick_mode=thick or True
+        )
+    except ModuleNotFoundError:
+        raise  # no oracledb: said as a missing driver
+    except Exception as error:
+        where = f"from {c.client_folder}" if c.client_folder else "from PATH"
+        raise ClientNotLoaded(
+            f"the Oracle Client could not be loaded ({where}): {error}"
+        ) from error
 
 
 def one_line(text: str) -> str:
@@ -142,6 +174,8 @@ def _reason(error: Exception) -> str:
 
 
 def _why(error: Exception) -> str:
+    if isinstance(error, ClientNotLoaded):
+        return str(error)
     if isinstance(error, ModuleNotFoundError):
         if error.name is None:
             return "the driver is not installed in cats-eye's Python"
