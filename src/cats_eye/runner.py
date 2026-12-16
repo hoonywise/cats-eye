@@ -102,10 +102,13 @@ def _run(
         if found.trouble is not None:
             log.warning("run %s try %s: %s", run_id, number, found.trouble)
         _record(conn, job.key, found, started, run_id, number, log)
+    add, drop = {**job.env, **found.values}, found.drop
+    if job.sql is not None:
+        add, drop = sql_launch.environment(job.sql.connection, job.env, found)
     try:
         _begin_output(output, stored_secrets.output_lines(found.given))
         began = monotonic()  # the time limit counts from the command's start
-        child = _start(command, folder, {**job.env, **found.values}, found.drop, output)
+        child = _start(command, folder, add, drop, output)
     except _NotStarted as problem:
         # The try is recorded, so it must end: as a command that could not start, whose job's
         # tries then apply.

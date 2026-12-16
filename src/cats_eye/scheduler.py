@@ -568,11 +568,14 @@ class Scheduler:
             found = stored_secrets.look_up(self.home, wanted, within_s=CHECK_LOOKUP_S)
             self._say_check_secrets(run_id, job.key, found, now, output)
             started = self.clock.now()  # its CHECK_LIMIT_S counts from here
+        add, drop = {**job.env, **found.values}, found.drop
+        if check.query is not None:
+            add, drop = sql_launch.environment(check.connection or "", job.env, found)
         try:
             child = proc.Child.start(
                 command,
                 cwd=cwd,
-                env=stored_secrets.environment(os.environ, {**job.env, **found.values}, found.drop),
+                env=stored_secrets.environment(os.environ, add, drop),
                 output=output,
             )
         except proc.CannotStart as problem:

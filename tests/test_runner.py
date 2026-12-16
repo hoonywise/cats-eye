@@ -922,3 +922,50 @@ def test_a_timed_out_export_leaves_the_earlier_file_and_no_partial(home, tmp_pat
     assert seen, "the export never began its partial file"
     assert target.read_bytes() == b"old"
     assert not partial.exists()
+
+
+def envs_given(monkeypatch) -> list[dict[str, str]]:
+    """The environment each command or program is started with, from here on."""
+    seen: list[dict[str, str]] = []
+    real = proc.Child.start
+
+    def start(cls, command, **kwargs):
+        seen.append(dict(kwargs["env"]))
+        return real(command, **kwargs)
+
+    monkeypatch.setattr(proc.Child, "start", classmethod(start))
+    return seen
+
+
+@pytest.mark.parametrize("kept", [True, False], ids=["no-password", "no-connection"])
+def test_an_inherited_password_variable_never_reaches_an_export(home, tmp_path, monkeypatch, kept):
+    """The connection names no password, or is not there: the account's own variable of that
+    name, and one in the job's values, are taken out all the same (stage 3 spec 5.4)."""
+    folder = warehouse(home, tmp_path)
+    if not kept:
+        conn = db.connect(home)
+        store.delete_connection(conn, "warehouse")
+        conn.close()
+    monkeypatch.setenv("CATS_EYE_DB_PASSWORD_WAREHOUSE", "inherited")
+    seen = envs_given(monkeypatch)
+    a_job = export_job(folder, "select region from orders")
+    ran(home, replace(a_job, env={"CATS_EYE_DB_PASSWORD_WAREHOUSE": "from-job", "REGION": "x"}))
+    (env,) = seen
+    assert not {k for k in env if k.upper() == "CATS_EYE_DB_PASSWORD_WAREHOUSE"}
+    assert env["REGION"] == "x"
+
+
+def test_a_password_secret_not_found_is_not_made_up_from_the_jobs_values(
+    home, tmp_path, fake_keyring: FakeKeyring, monkeypatch
+):
+    folder = warehouse(home, tmp_path, password="warehouse-password")  # no such stored secret
+    monkeypatch.setenv("CATS_EYE_DB_PASSWORD_WAREHOUSE", "inherited")
+    seen = envs_given(monkeypatch)
+    a_job = export_job(folder, "select region from orders")
+    run = ran(home, replace(a_job, env={"CATS_EYE_DB_PASSWORD_WAREHOUSE": "from-job"}))
+    (env,) = seen
+    assert not {k for k in env if k.upper() == "CATS_EYE_DB_PASSWORD_WAREHOUSE"}
+    assert output_of(home, run).splitlines()[0] == (
+        b"cats-eye: CATS_EYE_DB_PASSWORD_WAREHOUSE was not given: "
+        b'there is no stored secret "warehouse-password" here.'
+    )

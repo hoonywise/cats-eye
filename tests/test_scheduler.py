@@ -239,7 +239,7 @@ def test_a_check_is_given_the_jobs_secrets_too(home, tmp_path):
     ]
 
 
-def query_checked(home: Path, tmp_path: Path, done: int) -> scheduler.Scheduler:
+def query_checked(home: Path, tmp_path: Path, done: int, **settings) -> scheduler.Scheduler:
     """A scheduler with one job, due now, that waits for `select done from load_log` to say yes
     on the SQLite connection `warehouse`, where `load_log.done` is `done`."""
     path = tmp_path / "warehouse.db"
@@ -255,7 +255,8 @@ def query_checked(home: Path, tmp_path: Path, done: int) -> scheduler.Scheduler:
         conn.close()
     check = Check("", every_s=1, connection="warehouse", query="select done from load_log")
     return scheduler_with(
-        home, job("a", command=script("exit_with.py", 0), start=at_now(), waits_for=check)
+        home,
+        job("a", command=script("exit_with.py", 0), start=at_now(), waits_for=check, **settings),
     )
 
 
@@ -277,6 +278,28 @@ def test_a_query_check_that_says_no_keeps_its_job_waiting(home, tmp_path):
     said = b'cats-eye: asked "warehouse": not yet, the first value is zero.'
     ticking(s, lambda: said in check_log_so_far(home).splitlines())
     assert state_of(home, "a") == "waiting_check"
+
+
+def test_an_inherited_password_variable_never_reaches_a_query_check(home, tmp_path, monkeypatch):
+    """The connection names no password: the account's own variable of that name, and one in the
+    job's values, are taken out all the same (stage 3 spec 5.4)."""
+    monkeypatch.setenv("CATS_EYE_DB_PASSWORD_WAREHOUSE", "inherited")
+    seen: list[dict[str, str]] = []
+    real = proc.Child.start
+
+    def start(cls, command, **kwargs):
+        seen.append(dict(kwargs["env"]))
+        return real(command, **kwargs)
+
+    monkeypatch.setattr(proc.Child, "start", classmethod(start))
+    s = query_checked(
+        home, tmp_path, 1, env={"CATS_EYE_DB_PASSWORD_WAREHOUSE": "from-job", "REGION": "x"}
+    )
+    ticking(s, lambda: state_of(home, "a") == "succeeded")
+    assert seen
+    for env in seen:
+        assert not {k for k in env if k.upper() == "CATS_EYE_DB_PASSWORD_WAREHOUSE"}
+        assert env["REGION"] == "x"
 
 
 def test_a_check_is_asked_when_the_record_of_its_secrets_cannot_be_written(
