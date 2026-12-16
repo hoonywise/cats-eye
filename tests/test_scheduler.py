@@ -18,11 +18,11 @@ from zoneinfo import ZoneInfoNotFoundError
 
 import pytest
 
-from cats_eye import alerts, db, jobsfile, proc, rules, scheduler, store
+from cats_eye import alerts, db, jobsfile, proc, rules, scheduler, store, today
 from cats_eye.clock import FakeClock, to_text
 from cats_eye.connections import Connection
 from cats_eye.model import Change, Check, JobsFile, Request, Run, RunState, State
-from cats_eye.stored_secrets import Secret
+from cats_eye.stored_secrets import FILE, Given, Secret
 from tests.builders import LA, WED, after, at, job, local
 from tests.conftest import FakeKeyring
 from tests.helpers import (
@@ -417,6 +417,54 @@ def test_a_check_of_a_job_without_secrets_reads_and_records_nothing_about_them(h
     s.tick()  # asks the check
     assert (home / "output" / str(latest(home, "a").id) / "check.log").exists()
     assert touched == []
+
+
+def test_a_query_check_leaves_the_record_of_its_jobs_own_secrets(home, tmp_path):
+    """A job's command is given its own secrets and its query check its connection's password:
+    an ask records the password, and leaves the record of the job's own secrets, and their
+    notice, as the job's last start left them."""
+    password_file = tmp_path / "warehouse" / ".env"
+    password_file.parent.mkdir()
+    password_file.write_text("WAREHOUSE_PASSWORD=pw-123\n")
+    path = tmp_path / "warehouse.db"
+    sqlite3.connect(path).close()
+    conn = db.connect(home)
+    try:
+        secret = Secret("warehouse-password", False, str(password_file), "WAREHOUSE_PASSWORD")
+        store.put_stored_secret(conn, secret)
+        c = Connection("warehouse", "sqlite", password="warehouse-password", database=str(path))
+        store.put_connection(conn, c)  # stored as is: SQLite ignores the password
+    finally:
+        conn.close()
+    a = job(
+        "a",
+        name="Report refresh",
+        start=at("08:00"),
+        secrets={"REPORT_TOKEN": "report-token"},
+        waits_for=Check("", every_s=600, connection="warehouse", query="select 1"),
+    )
+    s = scheduler_with(home, a, clock=FakeClock(local(8)), spawn=fake_spawn)
+    conn = db.connect(home)
+    try:  # its last start got report-token from the file: the kept copy was missing
+        reason = 'the stored secret "report-token" has no kept copy here'
+        fell_back = Given("REPORT_TOKEN", "report-token", FILE, reason, "line")
+        store.record_secret_uses(conn, "a", [fell_back], local(7), None)
+        before = today.secret_notices(conn, LA)
+    finally:
+        conn.close()
+    assert [key for key, _ in before] == ["a"]
+    s.tick()  # asks the check
+    conn = db.connect(home)
+    try:
+        uses = store.secret_uses(conn)["a"]
+        after = today.secret_notices(conn, LA)
+    finally:
+        conn.close()
+    assert [(use.env_name, use.source) for use in uses] == [
+        ("REPORT_TOKEN", FILE),
+        ("CATS_EYE_DB_PASSWORD_WAREHOUSE", FILE),
+    ]
+    assert after == before
 
 
 def test_a_checks_own_time_counts_from_after_its_lookup(home, tmp_path, monkeypatch):

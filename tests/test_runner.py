@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from cats_eye import db, proc, runner, sql_files, store
-from cats_eye.clock import SystemClock, local_zone
+from cats_eye import db, proc, runner, sql_files, store, today
+from cats_eye.clock import SystemClock, local_zone, show
 from cats_eye.connections import Connection
 from cats_eye.model import Job, Run, RunState, SqlExport, State
 from cats_eye.stored_secrets import Act, Secret, change
@@ -883,6 +883,39 @@ def test_an_exports_password_comes_from_its_connections_secret(
         "warehouse-password",
         "file",
     )
+
+
+def test_an_exports_password_from_the_file_in_place_of_its_kept_copy_is_a_notice(
+    home, tmp_path, fake_keyring: FakeKeyring
+):
+    """The connection's password works as any stored secret: no kept copy here, so it came from
+    the file, and the home page and `today` say so."""
+    folder = warehouse(home, tmp_path, password="warehouse-password")
+    env_file = tmp_path / "reports" / ".env"
+    env_file.parent.mkdir()
+    env_file.write_text("WAREHOUSE_PASSWORD=pw-123\n")
+    conn = db.connect(home)
+    try:
+        secret = Secret("warehouse-password", True, str(env_file), "WAREHOUSE_PASSWORD")
+        store.put_stored_secret(conn, secret)
+    finally:
+        conn.close()
+    run = ran(home, export_job(folder, "select region from orders"))
+    assert run.state == "succeeded", output_of(home, run)
+    conn = db.connect(home)
+    try:
+        notices = today.secret_notices(conn, local_zone())
+    finally:
+        conn.close()
+    (use,) = uses_of(home)
+    when = show(use.at, local_zone())  # when the try started
+    assert notices == [
+        (
+            "a",
+            f"Orders export did not get the kept copy of warehouse-password when it last "
+            f"started ({when}); it used the file.",
+        )
+    ]
 
 
 # Rows that come slowly: each one counts to 20,000 (the `n.i` keeps SQLite from counting once).

@@ -249,9 +249,15 @@ def record_secret_uses(
     at: datetime,
     run_id: int | None,
 ) -> None:
-    """Replace the job's record with what this start gave, in one transaction."""
+    """Replace the job's record of the names in `given` with what this start gave, in one
+    transaction. The record of its other names is left as it is: a job's command is given its own
+    secrets and its query check its connection's password, and an ask must not wipe the record of
+    the job's last start (`today.secret_notices` reads only the names the job now wants)."""
     with db.transaction(conn):
-        conn.execute("DELETE FROM secret_uses WHERE job_key = ?", (job_key,))
+        conn.executemany(
+            "DELETE FROM secret_uses WHERE job_key = ? AND env_name = ?",
+            [(job_key, one.env_name) for one in given],
+        )
         conn.executemany(
             "INSERT INTO secret_uses (job_key, env_name, secret, source, reason, at, run_id) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -263,7 +269,7 @@ def record_secret_uses(
 
 
 def secret_uses(conn: sqlite3.Connection) -> dict[str, list[Use]]:
-    """Each job's record, by job key, in the order its secrets were given."""
+    """Each job's record, by job key, in the order it was written."""
     uses: dict[str, list[Use]] = {}
     for row in conn.execute("SELECT * FROM secret_uses ORDER BY job_key, rowid"):
         uses.setdefault(row["job_key"], []).append(

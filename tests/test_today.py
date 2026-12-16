@@ -367,3 +367,31 @@ def test_the_notice_goes_at_the_next_start_from_the_usual_source(home):
     assert today.secret_notices(conn, LA)
     record(conn, stored_secrets.KEPT, None, local(8, 50))
     assert today.secret_notices(conn, LA) == []
+
+
+def test_a_connections_password_is_noticed_only_while_the_job_still_looks_it_up(home):
+    """A query check's password that fell back to its file is a notice; once its connection
+    names no password, the record of the last ask is not read."""
+    from cats_eye.connections import Connection
+
+    check = Check("", connection="warehouse", query="select 1")
+    conn = saved(home, World(job("report", name="Report refresh", waits_for=check), start=local(7)))
+    c = Connection("warehouse", "sqlite", password="warehouse-password", database="/w.db")
+    store.put_connection(conn, c)  # stored as is: SQLite ignores the password
+    one = stored_secrets.Given(
+        "CATS_EYE_DB_PASSWORD_WAREHOUSE",
+        "warehouse-password",
+        stored_secrets.FILE,
+        "it has no kept copy here",
+        "line",
+    )
+    store.record_secret_uses(conn, "report", [one], local(8, 45), None)
+    assert today.secret_notices(conn, LA) == [
+        (
+            "report",
+            "Report refresh did not get the kept copy of warehouse-password when it last "
+            "started (Tue Dec 8, 8:45 AM); it used the file.",
+        )
+    ]
+    store.put_connection(conn, Connection("warehouse", "sqlite", database="/w.db"))
+    assert today.secret_notices(conn, LA) == []

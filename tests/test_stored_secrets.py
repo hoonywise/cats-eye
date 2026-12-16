@@ -747,7 +747,10 @@ def test_give_never_raises_and_never_repeats_an_errors_text():
     assert one.reason == "the password store failed: Exception"
 
 
-def test_each_start_replaces_the_jobs_record(home: Path):
+def test_each_start_replaces_the_record_of_the_names_it_gave(home: Path):
+    """A job's command and its query check are given different names (its own secrets, and its
+    connection's password): each start replaces the record of the names it gave, and leaves the
+    others as the last start that gave them left them."""
     conn = conn_for(home)
     defined = {"report-token": Secret("report-token", False, ENV_FILE, "TOKEN")}
 
@@ -755,19 +758,22 @@ def test_each_start_replaces_the_jobs_record(home: Path):
         return give(wanted, defined, read_kept=_never, read_file=_from_file)[1]
 
     store.record_secret_uses(conn, "other", given({"C": "c-token"}), NOW, None)
-    store.record_secret_uses(conn, "report", given({"A": "a-token"}), NOW, 1)
+    store.record_secret_uses(
+        conn, "report", given({"A": "a-token", "REPORT_TOKEN": "a-token"}), NOW, 1
+    )
     later = utc(2026, 12, 13, 17)
     store.record_secret_uses(
         conn, "report", given({"REPORT_TOKEN": "report-token", "B": "b-token"}), later, 2
     )
     uses = store.secret_uses(conn)
     assert [(u.env_name, u.secret, u.source, u.reason, u.at, u.run_id) for u in uses["report"]] == [
+        ("A", "a-token", UNKNOWN, 'there is no stored secret "a-token" here', NOW, 1),
         ("REPORT_TOKEN", "report-token", FILE, None, later, 2),
         ("B", "b-token", UNKNOWN, 'there is no stored secret "b-token" here', later, 2),
     ]
     assert [(u.env_name, u.run_id) for u in uses["other"]] == [("C", None)]
     store.record_secret_uses(conn, "report", [], later, 3)
-    assert "report" not in store.secret_uses(conn)
+    assert store.secret_uses(conn) == uses
 
 
 def test_a_value_is_never_in_a_repr(home: Path, fake_keyring: FakeKeyring):
