@@ -1,13 +1,15 @@
 """The SQL program: `python -m cats_eye --home HOME sql export|check|test TARGET`.
 
-The runner starts `export` and `check` for a run, and the command line starts `test` for a
-connection. It is the only module that imports SQLAlchemy at module level. It reads its run and
-connection from the database and the password from its environment, as `password_env(name)`.
+The runner starts `export` for a run, the scheduler starts `check` for a run waiting for a query,
+and `connections test` and `doctor` start `test` for a connection (`sql_launch.test`). It is the
+only module that imports SQLAlchemy at module level. It reads its run and connection from the
+database and the password from its environment, as `password_env(name)`.
 
 Every line it writes has the password's text replaced with `***`. Rows go only into the export
 file: a check says the kind of answer, never the value. Nothing is committed: every connection is
 rolled back and closed."""
 
+import contextlib
 import os
 import sqlite3
 import sys
@@ -22,7 +24,7 @@ from sqlalchemy.engine import URL, make_url
 from sqlalchemy.pool import NullPool
 
 from cats_eye import clock, db, sql_files, store
-from cats_eye.connections import PORTS, Connection, describe, password_env
+from cats_eye.connections import DRIVERS, PORTS, Connection, describe, password_env
 from cats_eye.model import Job, Run
 
 BATCH = 1000
@@ -143,9 +145,15 @@ def _why(error: Exception) -> str:
     if isinstance(error, ModuleNotFoundError):
         if error.name is None:
             return "the driver is not installed in cats-eye's Python"
+        package = error.name.split(".")[0]
+        if package not in DRIVERS.values():  # its module's name need not be its package's
+            return (
+                f"the Python module {error.name} is not installed in cats-eye's Python; "
+                "install the driver package that provides it"
+            )
         return (
-            f"the driver {error.name} is not installed in cats-eye's Python; "
-            f'install it with: "{sys.executable}" -m pip install {error.name}'
+            f"the driver {package} is not installed in cats-eye's Python; "
+            f'install it with: "{sys.executable}" -m pip install {package}'
         )
     if isinstance(error, exc.NoSuchModuleError):
         drivername = str(error).rsplit(":", 1)[-1].strip()
@@ -170,10 +178,12 @@ def _connection_of(home: Path, name: str) -> Connection | None:
 
 
 def _run_and_job(home: Path, run_id: int) -> tuple[Run, Job] | None:
+    """The run and its job, a removed one too, as the runner reads it: the rules keep a removed
+    job's running run going."""
     conn = db.connect(home)
     try:
         run = store.get_run(conn, run_id)
-        job = None if run is None else store.jobs(conn).get(run.job_key)
+        job = None if run is None else store.get_job(conn, run.job_key)
     finally:
         conn.close()
     return None if run is None or job is None else (run, job)
@@ -189,7 +199,9 @@ def _ask[T](
     failed: Callable[[_Lines, str], None] | None = None,
 ) -> T | None:
     """Connect, call `work(line, connection)`, and always roll back and close. None when it
-    failed: the reason has then been said."""
+    failed: the reason has then been said. A rollback that fails is let go: nothing was
+    committed, and the connection is closed anyway, so the work's own result, or its own
+    failure, stands."""
     password = environ.get(password_env(c.name)) or None
     line = _Lines(out, password)
     engine = None
@@ -201,7 +213,8 @@ def _ask[T](
             try:
                 return work(line, connection)
             finally:
-                connection.rollback()
+                with contextlib.suppress(Exception):
+                    connection.rollback()
     except Exception as error:
         reason = _reason(error)
         if failed is None:
@@ -271,13 +284,13 @@ def check(home: Path, run_id: int, out: TextIO, environ: Mapping[str, str]) -> i
     query = waits.query or ""
 
     def work(line: _Lines, connection: sqlalchemy.Connection) -> bool:
-        row = (
-            connection.execution_options(
-                stream_results=True, no_parameters=True, driver_column_names=True
-            )
-            .exec_driver_sql(clean_query(query))
-            .first()
-        )
+        result = connection.execution_options(
+            stream_results=True, no_parameters=True, driver_column_names=True
+        ).exec_driver_sql(clean_query(query))
+        if not result.returns_rows:
+            line(f'asked "{name}": not yet: the statement gives no rows; a check needs a query.')
+            return False
+        row = result.first()
         if row is None:
             line(f'asked "{name}": not yet, no rows.')
             return False

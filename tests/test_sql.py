@@ -5,19 +5,29 @@ import subprocess
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
+import sqlalchemy
 from sqlalchemy import exc
 
-from cats_eye import db, sql, store
+from cats_eye import clock, db, sql, store
+from cats_eye.clock import to_text
 from cats_eye.connections import Connection, password_env
-from cats_eye.model import Check, Job, Run, RunState, SqlExport, State
-from tests.builders import job
+from cats_eye.model import Check, Run, RunState, SqlExport, State
+from tests.builders import LA, job
 from tests.cli_helpers import KEYRING_OFF
 from tests.helpers import load
 
 DUE = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def _in_los_angeles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The file is named by the run's day in the local zone: pinned, so DUE is 2026-12-16 on any
+    machine (in Auckland it would be the 17th)."""
+    monkeypatch.setattr(clock, "local_zone", lambda: LA)
 
 
 def orders_db(tmp_path: Path) -> Path:
@@ -85,10 +95,32 @@ def test_an_export_writes_the_rows_and_says_how_many(tmp_path):
     assert "wrote 2 rows and 2 columns to" in out
 
 
-def test_a_trailing_semicolon_and_blank_lines_are_dropped(tmp_path):
+def _statements_sent(monkeypatch) -> list[str]:
+    """The text of each statement the driver is given, from here on."""
+    from sqlalchemy.dialects.sqlite.pysqlite import SQLiteDialect_pysqlite as Dialect
+
+    sent: list[str] = []
+    original = Dialect.do_execute_no_params
+
+    def spy(self, cursor, statement, context=None):
+        sent.append(statement)
+        return original(self, cursor, statement, context)
+
+    monkeypatch.setattr(Dialect, "do_execute_no_params", spy)
+    return sent
+
+
+def test_a_trailing_semicolon_and_blank_lines_are_dropped(tmp_path, monkeypatch):
+    """SQLite would take the `;`, Oracle's driver refuses it: what the driver is given is looked
+    at, not whether SQLite ran it."""
+    sent = _statements_sent(monkeypatch)
     home, run_id = set_up(tmp_path, "\n  select region from orders;  \n\n")
     code, out = do(sql.export, home, run_id)
     assert code == 0, out
+    assert sent == ["select region from orders"]
+    home, run_id = set_up(tmp_path / "c", "select done from load_log ;\n", export=False)
+    assert do(sql.check, home, run_id)[0] == 0
+    assert sent[1:] == ["select done from load_log"]
 
 
 def test_a_query_is_sent_as_written(tmp_path):
@@ -135,6 +167,73 @@ def test_the_password_never_reaches_a_line(tmp_path):
     assert code == 1
     assert "no such table: ***" in out
     assert "tok-123" not in out
+
+
+def test_an_export_whose_job_was_removed_while_it_ran_still_writes(tmp_path):
+    """The rules keep a removed job's running run going (a reload while its password was looked
+    up): the program reads the job as the runner does, a removed one too."""
+    home, run_id = set_up(tmp_path, "select region from orders order by region")
+    conn = db.connect(home)
+    try:
+        with db.transaction(conn):
+            conn.execute("UPDATE jobs SET removed_at = ? WHERE key = 'orders'", (to_text(DUE),))
+        assert "orders" not in store.jobs(conn)
+    finally:
+        conn.close()
+    code, out = do(sql.export, home, run_id)
+    assert code == 0, out
+    assert (tmp_path / "out" / "orders_2026-12-16.csv").exists()
+
+
+def test_a_check_whose_job_was_removed_is_still_asked(tmp_path):
+    home, run_id = set_up(tmp_path, "select done from load_log", export=False)
+    conn = db.connect(home)
+    try:
+        with db.transaction(conn):
+            conn.execute("UPDATE jobs SET removed_at = ? WHERE key = 'orders'", (to_text(DUE),))
+    finally:
+        conn.close()
+    assert do(sql.check, home, run_id) == (0, 'cats-eye: asked "warehouse": yes.\n')
+
+
+def _rollback_fails(monkeypatch) -> None:
+    """Every rollback fails, as on a connection dropped just after the last fetch."""
+
+    def broken(self):
+        raise exc.OperationalError("ROLLBACK", None, Exception("the server went away"))
+
+    monkeypatch.setattr(sqlalchemy.Connection, "rollback", broken)
+
+
+def test_a_rollback_that_fails_once_the_work_is_done_leaves_its_result(tmp_path, monkeypatch):
+    """cats-eye never commits, and the connection is closed anyway: a finished export stands."""
+    _rollback_fails(monkeypatch)
+    home, run_id = set_up(tmp_path, "select region from orders order by region")
+    code, out = do(sql.export, home, run_id)
+    assert code == 0, out
+    assert "cats-eye: wrote 2 rows and 1 column to " in out
+    assert "went away" not in out
+    assert (tmp_path / "out" / "orders_2026-12-16.csv").exists()
+    home, run_id = set_up(tmp_path / "c", "select done from load_log", export=False)
+    assert do(sql.check, home, run_id) == (0, 'cats-eye: asked "warehouse": yes.\n')
+
+
+def test_a_rollback_that_fails_after_failed_work_leaves_the_works_reason(tmp_path, monkeypatch):
+    _rollback_fails(monkeypatch)
+    home, run_id = set_up(tmp_path, "select * from nowhere", export=False)
+    assert do(sql.check, home, run_id) == (
+        1,
+        'cats-eye: asked "warehouse": not yet: the database said: no such table: nowhere.\n',
+    )
+
+
+def test_a_check_whose_statement_gives_no_rows_says_it_needs_a_query(tmp_path):
+    home, run_id = set_up(tmp_path, "create temp table t (x)", export=False)
+    assert do(sql.check, home, run_id) == (
+        1,
+        'cats-eye: asked "warehouse": not yet: the statement gives no rows; '
+        "a check needs a query.\n",
+    )
 
 
 def test_a_missing_driver_is_said_with_the_install_line(tmp_path, monkeypatch):
@@ -227,11 +326,44 @@ def test_the_program_runs_from_the_command_line(tmp_path):
     assert 'asked "warehouse": yes.' in done.stdout
 
 
-def test_clean_query_and_passes():
+class _Lob:
+    """A large value as a driver gives it: its text comes from `read()`."""
+
+    def __init__(self, text: str | None) -> None:
+        self._text = text
+
+    def read(self) -> str | None:
+        return self._text
+
+
+def test_clean_query():
     assert sql.clean_query(" select 1 ; ") == "select 1"
-    assert sql.passes(False) == "is false"
-    assert sql.passes(True) is None
-    assert sql.passes(Job) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "word"),
+    [
+        (False, "is false"),
+        (True, None),
+        (None, "is NULL"),
+        (0, "is zero"),
+        (0.0, "is zero"),
+        (Decimal("0"), "is zero"),
+        (Decimal("0.00"), "is zero"),
+        (Decimal("0.5"), None),
+        ("", "is empty"),
+        ("  ", "is empty"),
+        (b"  ", "is empty"),
+        (b"x", None),
+        (_Lob(""), "is empty"),
+        (_Lob(None), "is NULL"),
+        (_Lob("done"), None),
+        ("x", None),
+        (datetime(2026, 12, 16), None),
+    ],
+)
+def test_passes_only_a_real_value(value, word):
+    assert sql.passes(value) == word
 
 
 def test_a_query_is_sent_without_parameters(tmp_path, monkeypatch):
@@ -301,6 +433,30 @@ def test_a_reason_of_two_lines_is_said_on_one_with_one_full_stop(tmp_path, monke
     assert do(sql.test, home, "warehouse") == (
         1,
         "cats-eye: it failed: RuntimeError: first line second line.\n",
+    )
+
+
+def test_a_missing_module_cats_eye_does_not_name_gets_no_install_line(tmp_path, monkeypatch):
+    """An Other URL's driver: its module's name need not be its package's (MySQLdb comes from
+    mysqlclient), so no pip line is made up."""
+    _refused_with(monkeypatch, ModuleNotFoundError("No module named 'MySQLdb'", name="MySQLdb"))
+    home, _ = set_up(tmp_path, "select 1")
+    assert do(sql.test, home, "warehouse") == (
+        1,
+        "cats-eye: the Python module MySQLdb is not installed in cats-eye's Python; "
+        "install the driver package that provides it.\n",
+    )
+
+
+def test_a_missing_part_of_a_named_driver_gets_the_drivers_install_line(tmp_path, monkeypatch):
+    _refused_with(
+        monkeypatch, ModuleNotFoundError("No module named 'psycopg.pq'", name="psycopg.pq")
+    )
+    home, _ = set_up(tmp_path, "select 1")
+    assert do(sql.test, home, "warehouse") == (
+        1,
+        "cats-eye: the driver psycopg is not installed in cats-eye's Python; "
+        f'install it with: "{sys.executable}" -m pip install psycopg.\n',
     )
 
 
