@@ -914,7 +914,7 @@ def test_a_timed_out_export_leaves_the_earlier_file_and_no_partial(home, tmp_pat
     watcher = threading.Thread(target=watch)
     watcher.start()
     try:
-        run = ran(home, export_job(folder, SLOW_ROWS, too_long_s=2))
+        run = ran(home, export_job(folder, SLOW_ROWS, too_long_s=5))
     finally:
         watching.set()
         watcher.join()

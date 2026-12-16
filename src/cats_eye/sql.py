@@ -61,25 +61,19 @@ def _is_zero(value: object) -> bool:
         return False
 
 
-def engine_for(c: Connection, password: str | None) -> sqlalchemy.Engine:
-    """The engine for the connection. It makes no connection until it is used, and keeps none."""
+def url_for(c: Connection, password: str | None) -> tuple[URL, dict[str, str]]:
+    """The SQLAlchemy URL for the connection, and the arguments its driver is given when it
+    connects. Neither imports a driver. A URL masks its password when it is shown (`str`,
+    `repr`). SQLite's URL names no file: `engine_for` opens it read-only itself."""
     if c.kind == "sqlite":
-        database = c.database or ""
-
-        def creator() -> sqlite3.Connection:
-            return sqlite3.connect(Path(database).as_uri() + "?mode=ro", uri=True)
-
-        return sqlalchemy.create_engine("sqlite://", creator=creator, poolclass=NullPool)
+        return make_url("sqlite://"), {}
     if c.kind == "other":
         url = make_url(c.url or "")
-        if password:
-            url = url.set(password=password)
-        return sqlalchemy.create_engine(url, poolclass=NullPool)
+        return (url.set(password=password) if password else url), {}
     if c.kind == "oracle":
         if c.tns is not None:
             url = URL.create("oracle+oracledb", username=c.user, password=password, host=c.tns)
-            args = {"config_dir": c.tns_folder} if c.tns_folder else {}
-            return sqlalchemy.create_engine(url, connect_args=args, poolclass=NullPool)
+            return url, ({"config_dir": c.tns_folder} if c.tns_folder else {})
         url = URL.create(
             "oracle+oracledb",
             username=c.user,
@@ -88,7 +82,7 @@ def engine_for(c: Connection, password: str | None) -> sqlalchemy.Engine:
             port=c.port or PORTS["oracle"],
             query={"service_name": c.database or ""},
         )
-        return sqlalchemy.create_engine(url, poolclass=NullPool)
+        return url, {}
     driver = {"postgresql": "postgresql+psycopg", "mysql": "mysql+pymysql"}[c.kind]
     url = URL.create(
         driver,
@@ -98,11 +92,31 @@ def engine_for(c: Connection, password: str | None) -> sqlalchemy.Engine:
         port=c.port or PORTS[c.kind],
         database=c.database,
     )
-    return sqlalchemy.create_engine(url, poolclass=NullPool)
+    return url, {}
+
+
+def engine_for(c: Connection, password: str | None) -> sqlalchemy.Engine:
+    """The engine for the connection. It makes no connection until it is used, and keeps none."""
+    url, args = url_for(c, password)
+    if c.kind == "sqlite":
+        database = c.database or ""
+
+        def creator() -> sqlite3.Connection:
+            return sqlite3.connect(Path(database).as_uri() + "?mode=ro", uri=True)
+
+        return sqlalchemy.create_engine(url, creator=creator, poolclass=NullPool)
+    return sqlalchemy.create_engine(url, connect_args=args, poolclass=NullPool)
+
+
+def one_line(text: str) -> str:
+    """The text's lines joined into one, each without the spaces around it; blank ones left out.
+    A driver can put a cause or a help link on a line of its own."""
+    return " ".join(part.strip() for part in text.splitlines() if part.strip())
 
 
 class _Lines:
-    """Writes lines to `out`, with the password's text replaced by `***`."""
+    """Writes lines to `out`, with the password's text replaced by `***`, each one line: a
+    message of several lines is joined into one, so every line starts with `cats-eye:`."""
 
     def __init__(self, out: TextIO, password: str | None) -> None:
         self._out = out
@@ -110,7 +124,8 @@ class _Lines:
 
     def __call__(self, text: str) -> None:
         if self._password:
-            text = text.replace(self._password, "***")
+            text = text.replace(self._password, "***")  # first: a password could hold a line break
+        text = one_line(text)
         try:
             self._out.write(f"cats-eye: {text}\n")
             self._out.flush()
@@ -119,11 +134,18 @@ class _Lines:
 
 
 def _reason(error: Exception) -> str:
+    """Why it failed, without a full stop at its end: the line it goes in adds one. It may hold
+    line breaks, from the database's message: the line joins them (`_Lines`)."""
+    return _why(error).rstrip().removesuffix(".")
+
+
+def _why(error: Exception) -> str:
     if isinstance(error, ModuleNotFoundError):
-        module = error.name or "the driver"
+        if error.name is None:
+            return "the driver is not installed in cats-eye's Python"
         return (
-            f"the driver {module} is not installed in cats-eye's Python; "
-            f'install it with: "{sys.executable}" -m pip install {module}'
+            f"the driver {error.name} is not installed in cats-eye's Python; "
+            f'install it with: "{sys.executable}" -m pip install {error.name}'
         )
     if isinstance(error, exc.NoSuchModuleError):
         drivername = str(error).rsplit(":", 1)[-1].strip()
@@ -204,14 +226,19 @@ def export(home: Path, run_id: int, out: TextIO, environ: Mapping[str, str]) -> 
     if c is None:
         _Lines(out, None)(f'there is no database connection "{spec.connection}" here.')
         return 1
-    path = Path(spec.folder) / sql_files.file_name(
-        spec.file, run.due_at.astimezone(clock.local_zone())
-    )
+    folder = Path(spec.folder)
+    if not folder.is_dir():  # said before connecting, as the write would say it
+        _Lines(out, environ.get(password_env(c.name)) or None)(
+            f"the folder does not exist: {folder}."
+        )
+        return 1
+    path = folder / sql_files.file_name(spec.file, run.due_at.astimezone(clock.local_zone()))
     started = time.monotonic()
 
     def work(line: _Lines, connection: sqlalchemy.Connection) -> bool:
+        # The column names as the driver gives them: Oracle's dialect would turn REGION into region.
         result = connection.execution_options(
-            stream_results=True, no_parameters=True
+            stream_results=True, no_parameters=True, driver_column_names=True
         ).exec_driver_sql(clean_query(spec.query))
         if not result.returns_rows:
             line("the statement gives no rows to save; a SQL export needs a query.")
@@ -245,7 +272,9 @@ def check(home: Path, run_id: int, out: TextIO, environ: Mapping[str, str]) -> i
 
     def work(line: _Lines, connection: sqlalchemy.Connection) -> bool:
         row = (
-            connection.execution_options(stream_results=True, no_parameters=True)
+            connection.execution_options(
+                stream_results=True, no_parameters=True, driver_column_names=True
+            )
             .exec_driver_sql(clean_query(query))
             .first()
         )

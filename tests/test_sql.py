@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from sqlalchemy import exc
 
 from cats_eye import db, sql, store
 from cats_eye.connections import Connection, password_env
@@ -234,13 +235,16 @@ def test_clean_query_and_passes():
 
 
 def test_a_query_is_sent_without_parameters(tmp_path, monkeypatch):
+    """Sent as written, with no parameters, and asking for the column names as the driver gives
+    them (`driver_column_names`), for an export and a check alike."""
     from sqlalchemy.dialects.sqlite.pysqlite import SQLiteDialect_pysqlite as Dialect
 
     calls = []
     original = Dialect.do_execute_no_params
 
     def spy(self, cursor, statement, context=None):
-        calls.append(statement)
+        assert context is not None
+        calls.append((statement, context.execution_options.get("driver_column_names")))
         return original(self, cursor, statement, context)
 
     monkeypatch.setattr(Dialect, "do_execute_no_params", spy)
@@ -248,7 +252,135 @@ def test_a_query_is_sent_without_parameters(tmp_path, monkeypatch):
     assert do(sql.export, home, run_id)[0] == 0
     home, run_id = set_up(tmp_path / "c", "select 'a' like 'a%'", export=False)
     assert do(sql.check, home, run_id)[0] == 0
-    assert len(calls) == 2
+    assert [named for _, named in calls] == [True, True]
+
+
+def test_the_header_holds_the_column_names_as_the_database_gives_them(tmp_path, monkeypatch):
+    """Oracle's dialect turns a name in capitals into lower case (`requires_name_normalize`):
+    SQLite is made to do the same here, and the header still says REGION."""
+    from sqlalchemy.dialects.sqlite.pysqlite import SQLiteDialect_pysqlite as Dialect
+
+    monkeypatch.setattr(Dialect, "requires_name_normalize", True)
+    query = 'select region as REGION, amount as "Mixed", 1 as lower_one from orders'
+    home, run_id = set_up(tmp_path, query)
+    code, out = do(sql.export, home, run_id)
+    assert code == 0, out
+    text = (tmp_path / "out" / "orders_2026-12-16.csv").read_text("utf-8-sig")
+    assert text.splitlines()[0] == "REGION,Mixed,lower_one"
+
+
+def _refused_with(monkeypatch, error: Exception) -> None:
+    """Every engine made from here on fails with `error`, as a driver does when it connects."""
+
+    def refuse(c, password):
+        raise error
+
+    monkeypatch.setattr(sql, "engine_for", refuse)
+
+
+SAID_ON_TWO_LINES = (
+    "DPY-6005: cannot connect to database.\nHelp: https://docs.example.com/dpy-6005."
+)
+
+
+def test_a_reason_of_two_lines_is_said_on_one_with_one_full_stop(tmp_path, monkeypatch):
+    """python-oracledb puts the cause, and Oracle a help link, on a line of their own: each line
+    the program writes is still one line, and a reason that ends in a full stop gets no second."""
+    _refused_with(monkeypatch, exc.OperationalError(None, None, Exception(SAID_ON_TWO_LINES)))
+    one_line = (
+        "the database said: DPY-6005: cannot connect to database. "
+        "Help: https://docs.example.com/dpy-6005."
+    )
+    home, run_id = set_up(tmp_path, "select 1", export=False)
+    assert do(sql.check, home, run_id) == (
+        1,
+        f'cats-eye: asked "warehouse": not yet: {one_line}\n',
+    )
+    assert do(sql.test, home, "warehouse") == (1, f"cats-eye: {one_line}\n")
+    _refused_with(monkeypatch, RuntimeError("first line\n\n  second line.\n"))
+    assert do(sql.test, home, "warehouse") == (
+        1,
+        "cats-eye: it failed: RuntimeError: first line second line.\n",
+    )
+
+
+def test_a_missing_driver_with_no_name_is_said_once(tmp_path, monkeypatch):
+    _refused_with(monkeypatch, ModuleNotFoundError("No module named the driver"))
+    home, _ = set_up(tmp_path, "select 1")
+    assert do(sql.test, home, "warehouse") == (
+        1,
+        "cats-eye: the driver is not installed in cats-eye's Python.\n",
+    )
+
+
+def test_a_missing_folder_fails_before_connecting(tmp_path, monkeypatch):
+    """Said at once, by its name: the driver, which is not installed here, is never reached."""
+    monkeypatch.setitem(sys.modules, "oracledb", None)
+    c = Connection("warehouse", "oracle", user="report_user", tns="WH")
+    home, run_id = set_up(tmp_path, "select 1 from dual", connection=c)
+    folder = tmp_path / "out"
+    folder.rmdir()
+    assert do(sql.export, home, run_id) == (
+        1,
+        f"cats-eye: the folder does not exist: {folder}.\n",
+    )
+
+
+PASSWORD = "pw-123"
+
+
+def _url(c: Connection, password: str | None = PASSWORD):
+    url, args = sql.url_for(c, password)
+    assert PASSWORD not in str(url) and PASSWORD not in repr(url)
+    shown = (url.drivername, url.username, url.password, url.host, url.port, url.database)
+    return shown, dict(url.query), args
+
+
+def test_the_url_of_an_oracle_connection_by_tns_name():
+    by_tns = Connection("warehouse", "oracle", user="report_user", tns="WH")
+    assert _url(by_tns) == (
+        ("oracle+oracledb", "report_user", PASSWORD, "WH", None, None),
+        {},
+        {},
+    )
+    in_folder = replace(by_tns, tns_folder="/srv/tns")
+    assert _url(in_folder, None) == (
+        ("oracle+oracledb", "report_user", None, "WH", None, None),
+        {},
+        {"config_dir": "/srv/tns"},
+    )
+
+
+def test_the_url_of_an_oracle_connection_by_server():
+    by_server = Connection(
+        "warehouse", "oracle", user="report_user", server="db.example.com", database="WH"
+    )
+    assert _url(by_server) == (
+        ("oracle+oracledb", "report_user", PASSWORD, "db.example.com", 1521, None),
+        {"service_name": "WH"},
+        {},
+    )
+    assert _url(replace(by_server, port=1522))[0][4] == 1522
+
+
+@pytest.mark.parametrize(
+    ("kind", "driver", "port"),
+    [("postgresql", "postgresql+psycopg", 5432), ("mysql", "mysql+pymysql", 3306)],
+)
+def test_the_url_of_a_server_connection(kind, driver, port):
+    c = Connection("warehouse", kind, user="report_user", server="db.example.com", database="sales")
+    assert _url(c) == ((driver, "report_user", PASSWORD, "db.example.com", port, "sales"), {}, {})
+    assert _url(replace(c, port=6000))[0][4] == 6000
+
+
+def test_the_url_of_an_other_connection_takes_its_password():
+    c = Connection("warehouse", "other", url="mssql+pymssql://report_user@db.example.com/sales")
+    assert _url(c) == (
+        ("mssql+pymssql", "report_user", PASSWORD, "db.example.com", None, "sales"),
+        {},
+        {},
+    )
+    assert _url(c, None)[0][2] is None
 
 
 def test_a_line_that_cannot_be_written_leaks_nothing(tmp_path, capsys):

@@ -1,3 +1,5 @@
+import errno
+import io
 import os
 import sys
 from datetime import date, datetime, timedelta, timezone
@@ -33,6 +35,7 @@ def test_the_name_holds_the_runs_day():
             'the file name cannot hold \\ / : * ? " < > | or a control character',
         ),
         ("orders.", "the file name cannot end with a space or a dot"),
+        ("{date:}", "the file name cannot be empty"),
     ],
 )
 def test_a_bad_name_is_refused_in_words(pattern: str, sentence: str):
@@ -134,5 +137,57 @@ def test_a_file_really_held_open_is_said_and_kept(tmp_path: Path):
         with pytest.raises(WriteFailed) as caught:
             sql_files.write(p, ["id"], [[(1,)]])
     assert str(caught.value) == f"{p} is open in another program, so it was not replaced"
+    assert p.read_bytes() == b"old"
+    assert not partial_path(p).exists()
+
+
+def _refused_on_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise PermissionError(errno.EACCES, "Permission denied")
+
+    monkeypatch.setattr(sql_files, "open", refuse, raising=False)
+
+
+def test_a_folder_that_cannot_be_written_in_is_not_said_to_be_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Only a refused replace means the file is open in another program: a partial file that
+    cannot be made is a file that could not be written."""
+    p = tmp_path / "out.csv"
+    p.write_bytes(b"old")
+    _refused_on_open(monkeypatch)
+    with pytest.raises(WriteFailed) as caught:
+        sql_files.write(p, ["id"], [[(1,)]])
+    assert str(caught.value) == f"{p} could not be written (PermissionError)"
+    assert p.read_bytes() == b"old"
+
+
+class _FullDisk(io.StringIO):
+    def write(self, text: str) -> int:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+
+def test_a_write_that_fails_midway_is_said_by_its_kind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    p = tmp_path / "out.csv"
+    monkeypatch.setattr(sql_files, "open", lambda *args, **kwargs: _FullDisk(), raising=False)
+    with pytest.raises(WriteFailed) as caught:
+        sql_files.write(p, ["id"], [[(1,)]])
+    assert str(caught.value) == f"{p} could not be written (OSError)"
+
+
+def test_an_error_from_the_database_goes_on_up_as_it_is(tmp_path: Path):
+    """A batch the database fails to give (a dropped connection is an OSError too) is the
+    database's failure, not the file's: it goes on up unchanged, and the partial file is gone."""
+    p = tmp_path / "out.csv"
+    p.write_bytes(b"old")
+
+    def batches():
+        yield [(1,)]
+        raise ConnectionResetError(errno.ECONNRESET, "the server went away")
+
+    with pytest.raises(ConnectionResetError):
+        sql_files.write(p, ["id"], batches())
     assert p.read_bytes() == b"old"
     assert not partial_path(p).exists()
