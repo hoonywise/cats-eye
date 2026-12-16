@@ -656,3 +656,46 @@ def test_a_missing_driver_on_a_thick_connection_is_still_said_as_a_missing_drive
         "cats-eye: the driver oracledb is not installed in cats-eye's Python; "
         f'install it with: "{sys.executable}" -m pip install oracledb.\n',
     )
+
+
+def test_a_broken_driver_import_on_a_thick_connection_is_not_a_client_failure(
+    tmp_path, monkeypatch
+):
+    def create_engine(*args, **kwargs):
+        raise ImportError("DLL load failed while importing base_impl")
+
+    monkeypatch.setattr(sql.sqlalchemy, "create_engine", create_engine)
+    c = Connection("warehouse", "oracle", user="report_user", tns="WH", thick=True)
+    home, _run = set_up(tmp_path, "select 1 from dual", connection=c)
+    code, out = do(sql.test, home, "warehouse")
+    assert code == 1
+    assert out.startswith("cats-eye: ")
+    assert not out.startswith("cats-eye: the Oracle Client could not be loaded")
+    assert "DLL load failed while importing base_impl" in out
+
+
+def test_engine_for_hands_the_thick_mode_to_sqlalchemy(monkeypatch):
+    seen: list[dict] = []
+
+    def create_engine(*args, **kwargs):
+        seen.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(sql.sqlalchemy, "create_engine", create_engine)
+    full = Connection(
+        "warehouse",
+        "oracle",
+        tns="WH",
+        thick=True,
+        client_folder="C:\\Oracle\\instantclient",
+        tns_folder="/srv/tns",
+    )
+    sql.engine_for(full, None)
+    sql.engine_for(replace(full, client_folder=None, tns_folder=None), None)
+    assert seen[0]["thick_mode"] == {
+        "lib_dir": "C:\\Oracle\\instantclient",
+        "config_dir": "/srv/tns",
+    }
+    assert seen[0]["connect_args"] == {}
+    assert seen[1]["thick_mode"] is True
+    assert seen[1]["connect_args"] == {}

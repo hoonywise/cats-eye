@@ -75,8 +75,8 @@ def url_for(c: Connection, password: str | None) -> tuple[URL, dict[str, str]]:
     if c.kind == "oracle":
         if c.tns is not None:
             url = URL.create("oracle+oracledb", username=c.user, password=password, host=c.tns)
-            thin_folder = c.tns_folder and not c.thick  # a thick one's goes to `thick_mode`
-            return url, ({"config_dir": c.tns_folder} if thin_folder and c.tns_folder else {})
+            # A thick connection's TNS folder goes to `thick_mode`, not to the connect arguments.
+            return url, ({"config_dir": c.tns_folder} if c.tns_folder and not c.thick else {})
         url = URL.create(
             "oracle+oracledb",
             username=c.user,
@@ -116,7 +116,8 @@ class ClientNotLoaded(Exception):
 
 
 def engine_for(c: Connection, password: str | None) -> sqlalchemy.Engine:
-    """The engine for the connection. It makes no connection until it is used, and keeps none."""
+    """The engine for the connection. It makes no connection until it is used, and keeps none. For
+    a thick connection it loads the Oracle Client, and raises `ClientNotLoaded` if that fails."""
     url, args = url_for(c, password)
     if c.kind == "sqlite":
         database = c.database or ""
@@ -133,8 +134,8 @@ def engine_for(c: Connection, password: str | None) -> sqlalchemy.Engine:
         return sqlalchemy.create_engine(
             url, connect_args=args, poolclass=NullPool, thick_mode=thick or True
         )
-    except ModuleNotFoundError:
-        raise  # no oracledb: said as a missing driver
+    except ImportError:
+        raise  # no oracledb, or a broken install of it: said as the driver's failure
     except Exception as error:
         where = f"from {c.client_folder}" if c.client_folder else "from PATH"
         raise ClientNotLoaded(
