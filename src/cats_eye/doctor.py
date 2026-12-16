@@ -26,6 +26,7 @@ from cats_eye import (
     paths,
     scheduler,
     secrets,
+    sql_launch,
     store,
 )
 from cats_eye.clock import Clock, from_text, local_zone, show
@@ -414,6 +415,34 @@ def _stored_secrets(conn: sqlite3.Connection) -> list[Result]:
     return results
 
 
+def _connections(home: Path, conn: sqlite3.Connection) -> list[Result]:
+    """One line for each database connection, from a real test of it, and one for each a job
+    uses that is not set up here."""
+    defined = store.connections(conn)
+    results: list[Result] = []
+    for name in defined:
+        ok, sentence = sql_launch.test(home, name)
+        line = f"Database connection {name}: {sentence}"
+        results.append(_ok(line) if ok else _warn(line))
+    users: dict[str, list[str]] = {}
+    for job in store.jobs(conn).values():
+        for name in (job.sql.connection if job.sql else None, _check_connection(job)):
+            if name is not None and name not in defined:
+                if job.name not in users.setdefault(name, []):
+                    users[name].append(job.name)
+    for name in sorted(users):
+        uses = "uses" if len(users[name]) == 1 else "use"
+        jobs = ", ".join(users[name])
+        results.append(
+            _warn(f"Database connection {name}: {jobs} {uses} it, but it is not set up here")
+        )
+    return results
+
+
+def _check_connection(job: Job) -> str | None:
+    return job.waits_for.connection if job.waits_for is not None else None
+
+
 def _unsent(conn: sqlite3.Connection) -> list[Result]:
     count, error = alerts.waiting(conn)
     return [_warn(alerts.unsent_sentence(count, error))] if count else []
@@ -480,6 +509,7 @@ def checks(
     needs_db("Password store", _password_store)
     needs_db("Mail", lambda conn: _mail(conn, smtp))
     needs_db("Stored secrets", _stored_secrets)
+    needs_db("Database connections", lambda conn: _connections(home, conn))
     needs_db("Jobs", lambda conn: check_jobs(store.jobs(conn)))
     needs_db("Unsent alerts", _unsent)
     needs_db("Recorded problems", _problems)

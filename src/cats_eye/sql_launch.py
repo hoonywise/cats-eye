@@ -2,10 +2,13 @@
 arguments, and the stored secret its connection's password comes from. It does not import
 SQLAlchemy: only the program itself does."""
 
+import os
 import sys
+import time
 from collections.abc import Mapping
 from pathlib import Path
 
+from cats_eye import db, paths, proc, store, stored_secrets
 from cats_eye.connections import Connection, password_env
 from cats_eye.stored_secrets import Found
 
@@ -36,3 +39,42 @@ def environment(
     add.update(found.values)
     drop = found.drop if key in found.values else (*found.drop, key)
     return add, drop
+
+
+def test(home: Path, name: str, *, within_s: float = 30.0) -> tuple[bool, str]:
+    """Test the connection `name` as an export or a check would reach it: the SQL program is
+    started with the password from its stored secret, and its last line is the sentence. Whether
+    it connected, and the sentence."""
+    conn = db.connect(home)
+    try:
+        c = store.connections(conn).get(name)
+    finally:
+        conn.close()
+    found = stored_secrets.look_up(home, wanted(c), within_s=10)
+    add, drop = environment(name, {}, found)
+    logs = paths.logs_dir(home)
+    logs.mkdir(parents=True, exist_ok=True)
+    output = logs / f"connection-test-{os.getpid()}-{time.monotonic_ns()}.txt"
+    try:
+        try:
+            child = proc.Child.start(
+                args(home, "test", name),
+                cwd=str(home),
+                env=stored_secrets.environment(os.environ, add, drop),
+                output=output,
+            )
+        except proc.CannotStart as error:
+            return False, f"the SQL program could not be started: {error}"
+        limit = time.monotonic() + within_s
+        while (code := child.poll()) is None:
+            if time.monotonic() >= limit:
+                child.kill_tree()
+                return False, f"it did not answer within {within_s:g} seconds"
+            time.sleep(0.05)
+        text = output.read_text(encoding="utf-8", errors="replace")
+    finally:
+        output.unlink(missing_ok=True)
+    lines = [line for line in text.splitlines() if line.strip()]
+    sentence = lines[-1] if lines else "the SQL program said nothing"
+    sentence = sentence.removeprefix("cats-eye: ").removesuffix(".")
+    return code == 0, sentence

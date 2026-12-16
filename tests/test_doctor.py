@@ -22,7 +22,7 @@ from cats_eye import (
     stored_secrets,
 )
 from cats_eye.clock import FakeClock, utc
-from cats_eye.model import SqlExport
+from cats_eye.model import Check, SqlExport
 from tests.builders import World, after, job, local
 from tests.cli_helpers import saved
 from tests.conftest import FakeKeyring, RaisingKeyring
@@ -689,3 +689,65 @@ def test_a_secret_one_job_names_that_is_not_set_up_reads_right(
 
 def test_no_secret_line_when_no_job_names_one(home: Path, fake_keyring: FakeKeyring) -> None:
     assert secret_lines(home) == []
+
+
+def connection_lines(home: Path) -> list[doctor.Result]:
+    results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
+    return [r for r in results if r.text.startswith("Database connection ")]
+
+
+def _put_connections(home: Path, w: World, *names: str, tmp_path: Path) -> None:
+    import sqlite3
+
+    from cats_eye.connections import Connection
+
+    conn = saved(home, w)
+    for name in names:
+        file = tmp_path / f"{name}.db"
+        if name == "warehouse":
+            sqlite3.connect(file).close()
+        store.put_connection(conn, Connection(name, "sqlite", database=str(file)))
+    conn.close()
+
+
+def test_doctor_reports_each_connection(
+    home: Path, tmp_path: Path, fake_keyring: FakeKeyring
+) -> None:
+    _put_connections(home, World(job("a"), start=local(7)), "gone", "warehouse", tmp_path=tmp_path)
+    lines = connection_lines(home)
+    assert [(r.level, r.text.split(":")[0]) for r in lines] == [
+        ("warn", "Database connection gone"),
+        ("ok", "Database connection warehouse"),
+    ]
+    assert lines[1].text.startswith('Database connection warehouse: connected to "warehouse"')
+
+
+def test_doctor_warns_of_a_connection_a_job_uses_but_is_not_set_up(
+    home: Path, tmp_path: Path, fake_keyring: FakeKeyring
+) -> None:
+    export = SqlExport("warehouse", "select 1", str(tmp_path), "o_{date}.csv")
+    w = World(
+        job("a", name="Orders export", command="", folder="", sql=export),
+        job("b", name="Load data", waits_for=Check("", connection="warehouse", query="select 1")),
+        job("c", name="Report refresh", waits_for=Check("", connection="other-db", query="x")),
+        start=local(7),
+    )
+    saved(home, w).close()
+    assert connection_lines(home) == [
+        doctor.Result(
+            "warn",
+            "Database connection other-db: Report refresh uses it, but it is not set up here",
+        ),
+        doctor.Result(
+            "warn",
+            "Database connection warehouse: Load data, Orders export use it,"
+            " but it is not set up here",
+        ),
+    ]
+
+
+def test_doctor_says_nothing_of_connections_when_there_are_none(
+    home: Path, fake_keyring: FakeKeyring
+) -> None:
+    saved(home, World(job("a"), start=local(7))).close()
+    assert connection_lines(home) == []
