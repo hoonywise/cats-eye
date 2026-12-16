@@ -776,6 +776,52 @@ def test_each_start_replaces_the_record_of_the_names_it_gave(home: Path):
     assert store.secret_uses(conn) == uses
 
 
+def test_a_start_forgets_the_names_its_job_no_longer_wants(home: Path):
+    """Given the names the job now wants, a start also drops the record of any other: taken off
+    the job and put back later, a name brings back no notice of an old start."""
+    conn = conn_for(home)
+    defined = {"report-token": Secret("report-token", False, ENV_FILE, "TOKEN")}
+
+    def given(wanted: dict[str, str]) -> list[Given]:
+        return give(wanted, defined, read_kept=_never, read_file=_from_file)[1]
+
+    both = {"REPORT_TOKEN": "report-token", "API_KEY": "api-key"}
+    store.record_secret_uses(conn, "report", given(both), NOW, 1)
+    store.record_secret_uses(conn, "other", given({"API_KEY": "api-key"}), NOW, 2)
+    later = utc(2026, 12, 14, 8)
+    wanted = {"REPORT_TOKEN": "report-token", "CATS_EYE_DB_PASSWORD_WAREHOUSE": "x"}
+    store.record_secret_uses(
+        conn, "report", given({"REPORT_TOKEN": "report-token"}), later, 3, wanted=wanted
+    )
+    uses = store.secret_uses(conn)
+    assert [(u.env_name, u.run_id) for u in uses["report"]] == [("REPORT_TOKEN", 3)]
+    assert [(u.env_name, u.run_id) for u in uses["other"]] == [("API_KEY", 2)]
+
+
+def test_a_label_names_an_entry_in_its_line_and_the_record_keeps_its_name():
+    """A connection's password is said by its connection's name (spec 5.3), not by the name of
+    the environment value it is handed over in."""
+    defined = {"warehouse-password": Secret("warehouse-password", False, ENV_FILE, "TOKEN")}
+    label = 'the password of the database connection "warehouse"'
+    env_name = "CATS_EYE_DB_PASSWORD_WAREHOUSE"
+    _, (found,) = give(
+        {env_name: "warehouse-password"},
+        defined,
+        read_kept=_never,
+        read_file=_from_file,
+        labels={env_name: label},
+    )
+    assert (found.env_name, found.line) == (
+        env_name,
+        f"cats-eye: {label} comes from the file {ENV_FILE}.",
+    )
+    _, (missing,) = give({env_name: "nowhere"}, defined, labels={env_name: label})
+    assert (missing.env_name, missing.line) == (
+        env_name,
+        f'cats-eye: {label} was not given: there is no stored secret "nowhere" here.',
+    )
+
+
 def test_a_value_is_never_in_a_repr(home: Path, fake_keyring: FakeKeyring):
     act = Act("set", "report-token", value="tok-123")
     assert "tok-123" not in repr(act)

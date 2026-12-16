@@ -16,6 +16,7 @@ from cats_eye import durations, sql_files
 from cats_eye.model import (
     ALL_DAYS,
     EVENTS,
+    PASSWORD_ENV_PREFIX,
     SECRET_NAME,
     After,
     At,
@@ -56,6 +57,7 @@ _START_SETTINGS = ("at", "every", "after", "from", "days", "until_success", "onl
 _SQL_SETTINGS = ("connection", "query", "folder", "file")
 _CHECK_SETTINGS = ("command", "connection", "query", "every", "up_to", "then")
 _FAILS_SETTINGS = ("tries", "wait")
+_KEPT_FOR_CATS_EYE = f"names starting with {PASSWORD_ENV_PREFIX} are kept for cats-eye"
 _DEFAULTS = Job("", "", "", "")
 
 
@@ -161,6 +163,13 @@ def in_env_and_secrets(
         given = {name.upper() for name in secrets}
         return sorted(name for name in env if name.upper() in given)
     return sorted(set(env) & set(secrets))
+
+
+def kept_for_cats_eye(name: str, *, any_case: bool = os.name == "nt") -> bool:
+    """Whether the name starts as a connection's password is handed over (`PASSWORD_ENV_PREFIX`):
+    a job's own value or secret of that name would be taken for it. With `any_case`, as on
+    Windows, in any case."""
+    return (name.upper() if any_case else name).startswith(PASSWORD_ENV_PREFIX)
 
 
 def case_twins(names: Iterable[str], *, any_case: bool = os.name == "nt") -> list[tuple[str, str]]:
@@ -295,6 +304,8 @@ class _Reader:
         for name, text in value.items():
             if not name or "=" in name:
                 self.bad(f'env name "{name}" cannot be empty or contain =')
+            elif kept_for_cats_eye(name):
+                self.bad(f'env name "{name}": {_KEPT_FOR_CATS_EYE}')
             elif not isinstance(text, str):
                 self.bad(f'env "{name}" must be text')
             else:
@@ -309,6 +320,8 @@ class _Reader:
         for name, secret in value.items():
             if not name or "=" in name:
                 self.bad(f'secrets name "{name}" cannot be empty or contain =')
+            elif kept_for_cats_eye(name):
+                self.bad(f'secrets name "{name}": {_KEPT_FOR_CATS_EYE}')
             elif not isinstance(secret, str) or not SECRET_NAME.fullmatch(secret):
                 self.bad(f'secrets "{name}" must name a stored secret, like report-token')
             else:
@@ -402,12 +415,13 @@ class _Reader:
             self.bad("waits_for must be a table like { command = ... }")
             return None
         self.unknown_keys("waits_for", value, _CHECK_SETTINGS)
+        # A command or a query given at all counts: one that is not text is never dropped.
         command = value.get("command")
         has_command = isinstance(command, str) and bool(command.strip())
         query = value.get("query")
         has_query = isinstance(query, str) and bool(query.strip())
         connection: str | None = None
-        if has_command and has_query:
+        if "command" in value and "query" in value:
             self.bad("waits_for needs a command or a query, not both")
         elif has_query:
             connection = self.connection(

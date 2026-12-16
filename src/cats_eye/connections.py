@@ -15,7 +15,7 @@ from dataclasses import dataclass, fields, replace
 from typing import Any
 
 from cats_eye import db, store
-from cats_eye.model import SECRET_NAME, Job
+from cats_eye.model import PASSWORD_ENV_PREFIX, SECRET_NAME, Job
 from cats_eye.paths import is_full
 from cats_eye.stored_secrets import clean_path
 
@@ -120,7 +120,13 @@ def describe(c: Connection) -> str:
 
 def password_env(name: str) -> str:
     """The environment name the SQL program reads the connection's password in."""
-    return "CATS_EYE_DB_PASSWORD_" + name.upper().replace("-", "_")
+    return PASSWORD_ENV_PREFIX + name.upper().replace("-", "_")
+
+
+def password_label(name: str) -> str:
+    """How a line names the connection's password (spec 5.3): by the connection, never by
+    `password_env`, a name the user has never seen."""
+    return f'the password of the database connection "{name}"'
 
 
 def used_by(

@@ -16,14 +16,17 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Collection, Hashable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from cats_eye import db, secret_files, secrets, store
-from cats_eye.model import SECRET_NAME
+from cats_eye.model import SECRET_NAME, Job
 from cats_eye.paths import is_full
+
+if TYPE_CHECKING:  # connections imports this module
+    from cats_eye.connections import Connection
 
 NAME = SECRET_NAME  # used with fullmatch
 # The most a value may hold, in bytes as Windows Credential Manager keeps it: UTF-16, two bytes a
@@ -228,6 +231,13 @@ def _set(act: Act, before: Secret | None) -> _Plan:
         wills.append(f"{name} will be read from {source}{when}.")
         dones.append(f"The file of {name} is saved.")
     return _Plan(after, value, False, tuple(wills), tuple(dones), first_copy=not before.keep)
+
+
+def users(name: str, jobs: Iterable[Job], defined: Iterable["Connection"]) -> list[str]:
+    """Who uses the stored secret, as a list says it: the jobs that name it, in their order, then
+    each database connection whose password it is, as `the database connection warehouse`."""
+    named = [job.name for job in jobs if name in job.secrets.values()]
+    return named + [f"the database connection {c.name}" for c in defined if c.password == name]
 
 
 def _refuse_if_used(conn: sqlite3.Connection, name: str) -> None:
@@ -465,14 +475,16 @@ def give(
     *,
     read_kept: Callable[[str], str | None] = secrets.get,
     read_file: Callable[[str, str], str] = secret_files.read,
+    labels: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, str], list[Given]]:
     """The values to add to the environment, by environment name, and one `Given` per entry of
     `wanted` (environment name → secret name), in its order. Each comes from the kept copy if the
     secret keeps one, else from its file if it has one, else not at all. It never raises: a
-    source that fails is a reason, named by the kind of error only."""
+    source that fails is a reason, named by the kind of error only. A line names an entry by its
+    label in `labels` (environment name → words), if it has one, else by its environment name."""
     values: dict[str, str] = {}
     given: list[Given] = []
-    for value, one in _each(wanted, defined, read_kept, read_file):
+    for value, one in _each(wanted, defined, read_kept, read_file, labels or {}):
         if value is not None:
             values[one.env_name] = value
         given.append(one)
@@ -484,14 +496,16 @@ def _each(
     defined: Mapping[str, Secret],
     read_kept: Callable[[str], str | None],
     read_file: Callable[[str, str], str],
+    labels: Mapping[str, str],
 ) -> Iterator[tuple[str | None, Given]]:
     """`give`'s value (None: not given) and `Given` for each entry, one at a time, in order."""
     for env_name, name in wanted.items():
-        yield _give_one(env_name, name, defined.get(name), read_kept, read_file)
+        label = labels.get(env_name, env_name)
+        yield _give_one(env_name, name, defined.get(name), read_kept, read_file, label)
 
 
-def _not_given(env_name: str, name: str, source: str, reason: str) -> Given:
-    return Given(env_name, name, source, reason, f"cats-eye: {env_name} was not given: {reason}.")
+def _not_given(env_name: str, name: str, source: str, reason: str, label: str) -> Given:
+    return Given(env_name, name, source, reason, f"cats-eye: {label} was not given: {reason}.")
 
 
 def _give_one(
@@ -500,10 +514,12 @@ def _give_one(
     secret: Secret | None,
     read_kept: Callable[[str], str | None],
     read_file: Callable[[str, str], str],
+    label: str,
 ) -> tuple[str | None, Given]:
-    said = f"cats-eye: {env_name}"
+    said = f"cats-eye: {label}"
     if secret is None:
-        return None, _not_given(env_name, name, UNKNOWN, f'there is no stored secret "{name}" here')
+        why = f'there is no stored secret "{name}" here'
+        return None, _not_given(env_name, name, UNKNOWN, why, label)
     reasons: list[str] = []
     if secret.keep:
         try:
@@ -532,7 +548,7 @@ def _give_one(
             return value, Given(env_name, name, FILE, None, line)
     if not reasons:  # neither source: `change` never leaves a secret so
         reasons.append(f'the stored secret "{name}" has no kept copy here')
-    return None, _not_given(env_name, name, NONE, " and ".join(reasons))
+    return None, _not_given(env_name, name, NONE, " and ".join(reasons), label)
 
 
 # ---------------------------------------------------------------- looking them up at start
@@ -553,26 +569,38 @@ class Found:
 NOTHING = Found({}, (), ())  # a job that names no stored secret: nothing is looked up
 
 
-def look_up(home: Path, wanted: Mapping[str, str], *, within_s: float) -> Found:
+def look_up(
+    home: Path,
+    wanted: Mapping[str, str],
+    *,
+    within_s: float,
+    labels: Mapping[str, str] | None = None,
+) -> Found:
     """The values of `wanted` (environment name → secret name), as the scheduler starts a check,
     waiting at most `within_s` seconds, so that its tick is never held up for long. An entry not
-    looked up by then is not given, saying so; the lookup is left to end on its own."""
-    lookup = _Lookup(home, wanted)
+    looked up by then is not given, saying so; the lookup is left to end on its own. A line names
+    an entry by its label in `labels`, if it has one (`give`)."""
+    lookup = _Lookup(home, wanted, labels or {})
     if lookup.done.wait(within_s):
         return lookup.found(None)
     return lookup.found(f"{within_s:g} seconds")
 
 
 def look_up_while(
-    home: Path, wanted: Mapping[str, str], go_on: Callable[[], bool], *, every_s: float
+    home: Path,
+    wanted: Mapping[str, str],
+    go_on: Callable[[], bool],
+    *,
+    every_s: float,
+    labels: Mapping[str, str] | None = None,
 ) -> Found | None:
     """The values of `wanted`, as a runner starts a try, for as long as they take. `go_on` is
     called first and then every `every_s` seconds while they are looked up; it keeps the run's
     heartbeat and looks for a stop request. None, at once, when it says not to go on: the try is
-    not to start."""
+    not to start. A line names an entry by its label in `labels`, if it has one (`give`)."""
     if not go_on():
         return None
-    lookup = _Lookup(home, wanted)
+    lookup = _Lookup(home, wanted, labels or {})
     while not lookup.done.wait(every_s):
         if not go_on():
             return None
@@ -590,8 +618,9 @@ class _Lookup:
     keeps its heartbeat or stops waiting: a file on a share that does not answer, or a password
     store waiting on a dialog, can hold a read for a long time. The thread only reads."""
 
-    def __init__(self, home: Path, wanted: Mapping[str, str]) -> None:
+    def __init__(self, home: Path, wanted: Mapping[str, str], labels: Mapping[str, str]) -> None:
         self._wanted = dict(wanted)
+        self._labels = dict(labels)
         self._got: list[tuple[str | None, Given]] = []  # in the order of `wanted`
         self._trouble: str | None = None
         self._lock = threading.Lock()
@@ -608,10 +637,11 @@ class _Lookup:
                 with self._lock:
                     self._trouble = f"the stored secrets could not be read ({kind})"
                     for env_name, name in self._wanted.items():
-                        self._got.append((None, _not_given(env_name, name, NONE, reason)))
+                        one = _not_given(env_name, name, NONE, reason, self._label(env_name))
+                        self._got.append((None, one))
                 return
             # The readers as they are now, not as `give` bound them: a test can stand in for one.
-            for pair in _each(self._wanted, defined, secrets.get, secret_files.read):
+            for pair in _each(self._wanted, defined, secrets.get, secret_files.read, self._labels):
                 with self._lock:
                     self._got.append(pair)
         finally:
@@ -630,9 +660,15 @@ class _Lookup:
             if waited is not None:
                 why = f"looking it up took longer than {waited}"
                 trouble = f"looking them up took longer than {waited}"
-            given += [_not_given(env_name, name, NONE, why) for env_name, name in rest]
+            given += [
+                _not_given(env_name, name, NONE, why, self._label(env_name))
+                for env_name, name in rest
+            ]
         drop = tuple(env_name for env_name in self._wanted if env_name not in values)
         return Found(values, tuple(given), drop, trouble)
+
+    def _label(self, env_name: str) -> str:
+        return self._labels.get(env_name, env_name)
 
 
 def _defined(home: Path) -> dict[str, Secret]:

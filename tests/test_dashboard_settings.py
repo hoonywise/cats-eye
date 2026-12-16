@@ -452,6 +452,21 @@ def test_a_refused_change_is_said(home, fake_keyring):
     assert one["name"] == "report-token" and one["used_by"] == ["Report refresh"]
 
 
+def test_a_secret_a_connection_names_is_used_by_that_connection(home, fake_keyring, tmp_path):
+    """Not "No job uses it": removing it is refused while the connection names it."""
+    from cats_eye.connections import Connection
+
+    path = env_file(tmp_path, "WH_PASSWORD=x\n")
+    with closing(db.connect(home)) as conn:
+        secret = stored_secrets.Secret("warehouse-password", False, str(path), "WH_PASSWORD")
+        store.put_stored_secret(conn, secret)
+        c = Connection("warehouse", "oracle", password="warehouse-password", tns="WH")
+        store.put_connection(conn, c)
+    (one,) = secrets_of(client_for(home))
+    assert one["name"] == "warehouse-password"
+    assert one["used_by"] == ["the database connection warehouse"]
+
+
 def test_a_set_that_gives_no_value_is_refused_not_an_error(home, fake_keyring):
     body = {"act": "set", "name": "report-token", "value": "  "}
     assert post(client_for(home), SECRETS, body).get_json() == {

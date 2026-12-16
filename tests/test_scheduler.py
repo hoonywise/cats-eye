@@ -26,6 +26,7 @@ from cats_eye.stored_secrets import FILE, Given, Secret
 from tests.builders import LA, WED, after, at, job, local
 from tests.conftest import FakeKeyring
 from tests.helpers import (
+    OWN_PASSWORD_VALUE,
     at_now,
     fake_spawn,
     is_alive,
@@ -292,9 +293,7 @@ def test_an_inherited_password_variable_never_reaches_a_query_check(home, tmp_pa
         return real(command, **kwargs)
 
     monkeypatch.setattr(proc.Child, "start", classmethod(start))
-    s = query_checked(
-        home, tmp_path, 1, env={"CATS_EYE_DB_PASSWORD_WAREHOUSE": "from-job", "REGION": "x"}
-    )
+    s = query_checked(home, tmp_path, 1, env={**OWN_PASSWORD_VALUE, "REGION": "x"})
     ticking(s, lambda: state_of(home, "a") == "succeeded")
     assert seen
     for env in seen:
@@ -465,6 +464,10 @@ def test_a_query_check_leaves_the_record_of_its_jobs_own_secrets(home, tmp_path)
         ("CATS_EYE_DB_PASSWORD_WAREHOUSE", FILE),
     ]
     assert after == before
+    assert check_log(home).splitlines()[0] == (
+        f'cats-eye: the password of the database connection "warehouse" comes from the file '
+        f"{password_file}.".encode()
+    )
 
 
 def test_a_checks_own_time_counts_from_after_its_lookup(home, tmp_path, monkeypatch):

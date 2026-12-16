@@ -395,3 +395,25 @@ def test_a_connections_password_is_noticed_only_while_the_job_still_looks_it_up(
     ]
     store.put_connection(conn, Connection("warehouse", "sqlite", database="/w.db"))
     assert today.secret_notices(conn, LA) == []
+
+
+def test_a_connections_password_not_given_is_named_by_its_connection(home):
+    """Spec 5.3: worded with the connection's name; the record keeps the environment name."""
+    from cats_eye.connections import Connection
+
+    check = Check("", connection="warehouse", query="select 1")
+    conn = saved(home, World(job("report", name="Report refresh", waits_for=check), start=local(7)))
+    c = Connection("warehouse", "sqlite", password="warehouse-password", database="/w.db")
+    store.put_connection(conn, c)  # stored as is: SQLite ignores the password
+    reason = 'the stored secret "warehouse-password" has no kept copy here'
+    one = stored_secrets.Given(
+        "CATS_EYE_DB_PASSWORD_WAREHOUSE", "warehouse-password", stored_secrets.NONE, reason, "line"
+    )
+    store.record_secret_uses(conn, "report", [one], local(8, 45), None)
+    assert today.secret_notices(conn, LA) == [
+        (
+            "report",
+            'Report refresh was not given the password of the database connection "warehouse" '
+            f"when it last started (Tue Dec 8, 8:45 AM): {reason}.",
+        )
+    ]

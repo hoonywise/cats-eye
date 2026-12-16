@@ -14,7 +14,7 @@ from cats_eye.model import Job, Run, RunState, SqlExport, State
 from cats_eye.stored_secrets import Act, Secret, change
 from tests.builders import job
 from tests.conftest import FakeKeyring, RaisingKeyring
-from tests.helpers import is_alive, script, wait_until
+from tests.helpers import OWN_PASSWORD_VALUE, is_alive, script, wait_until
 
 NOW = SystemClock().now()
 EMPTY = State({}, (), (), NOW, NOW)
@@ -875,7 +875,8 @@ def test_an_exports_password_comes_from_its_connections_secret(
     lines = output_of(home, run).splitlines()
     assert run.state == "succeeded", lines
     assert lines[0] == (
-        f"cats-eye: CATS_EYE_DB_PASSWORD_WAREHOUSE comes from the file {env_file}.".encode()
+        f'cats-eye: the password of the database connection "warehouse" comes from the file '
+        f"{env_file}.".encode()
     )
     (use,) = uses_of(home)
     assert (use.env_name, use.secret, use.source) == (
@@ -1005,7 +1006,7 @@ def test_an_inherited_password_variable_never_reaches_an_export(home, tmp_path, 
     monkeypatch.setenv("CATS_EYE_DB_PASSWORD_WAREHOUSE", "inherited")
     seen = envs_given(monkeypatch)
     a_job = export_job(folder, "select region from orders")
-    ran(home, replace(a_job, env={"CATS_EYE_DB_PASSWORD_WAREHOUSE": "from-job", "REGION": "x"}))
+    ran(home, replace(a_job, env={**OWN_PASSWORD_VALUE, "REGION": "x"}))
     (env,) = seen
     assert not {k for k in env if k.upper() == "CATS_EYE_DB_PASSWORD_WAREHOUSE"}
     assert env["REGION"] == "x"
@@ -1018,10 +1019,79 @@ def test_a_password_secret_not_found_is_not_made_up_from_the_jobs_values(
     monkeypatch.setenv("CATS_EYE_DB_PASSWORD_WAREHOUSE", "inherited")
     seen = envs_given(monkeypatch)
     a_job = export_job(folder, "select region from orders")
-    run = ran(home, replace(a_job, env={"CATS_EYE_DB_PASSWORD_WAREHOUSE": "from-job"}))
+    run = ran(home, replace(a_job, env=OWN_PASSWORD_VALUE))
     (env,) = seen
     assert not {k for k in env if k.upper() == "CATS_EYE_DB_PASSWORD_WAREHOUSE"}
     assert output_of(home, run).splitlines()[0] == (
-        b"cats-eye: CATS_EYE_DB_PASSWORD_WAREHOUSE was not given: "
+        b'cats-eye: the password of the database connection "warehouse" was not given: '
         b'there is no stored secret "warehouse-password" here.'
     )
+
+
+def notices_now(home: Path) -> list[tuple[str, str]]:
+    conn = db.connect(home)
+    try:
+        return today.secret_notices(conn, local_zone())
+    finally:
+        conn.close()
+
+
+def test_a_secret_taken_off_a_job_and_put_back_brings_back_no_old_notice(
+    home, tmp_path, fake_keyring: FakeKeyring
+):
+    """Monday's start got no value for API_KEY. It is taken off the job, which starts again on
+    Tuesday; once it is put back, the home page says nothing of Monday's start."""
+    env_file = tmp_path / "reports" / ".env"
+    env_file.parent.mkdir()
+    env_file.write_text("REPORT_TOKEN=tok-123\n")
+    conn = db.connect(home)
+    try:
+        store.put_stored_secret(conn, Secret("report-token", False, str(env_file), "REPORT_TOKEN"))
+    finally:
+        conn.close()
+    both = job(
+        "a",
+        name="Report",
+        command=script("exit_with.py", 0),
+        secrets={"REPORT_TOKEN": "report-token", "API_KEY": "api-key"},  # api-key: not set up
+    )
+    ran(home, both)
+    assert [sentence.split(" when ")[0] for _, sentence in notices_now(home)] == [
+        "Report was not given API_KEY"
+    ]
+    ran(home, replace(both, secrets={"REPORT_TOKEN": "report-token"}))
+    save(home, both)  # API_KEY is back, and the job has not started since
+    assert notices_now(home) == []
+
+
+def test_an_export_moved_to_another_connection_and_back_brings_back_no_old_notice(
+    home, tmp_path, fake_keyring: FakeKeyring
+):
+    """Its start on warehouse fell back to the file; it then starts on reporting; once it is back
+    on warehouse, the home page says nothing of that old start."""
+    folder = warehouse(home, tmp_path, password="warehouse-password")
+    env_file = tmp_path / "reports" / ".env"
+    env_file.parent.mkdir()
+    env_file.write_text("WAREHOUSE_PASSWORD=pw-123\nREPORTING_PASSWORD=pw-456\n")
+    conn = db.connect(home)
+    try:
+        kept = Secret("warehouse-password", True, str(env_file), "WAREHOUSE_PASSWORD")
+        store.put_stored_secret(conn, kept)  # no kept copy here: the file is used, and said
+        filed = Secret("reporting-password", False, str(env_file), "REPORTING_PASSWORD")
+        store.put_stored_secret(conn, filed)
+        database = str(tmp_path / "warehouse.db")
+        reporting = Connection(
+            "reporting", "sqlite", password="reporting-password", database=database
+        )
+        store.put_connection(conn, reporting)
+    finally:
+        conn.close()
+    on_warehouse = export_job(folder, "select region from orders")
+    assert ran(home, on_warehouse).state == "succeeded"
+    assert [key for key, _ in notices_now(home)] == ["a"]
+    spec = on_warehouse.sql
+    assert spec is not None
+    on_reporting = replace(on_warehouse, sql=replace(spec, connection="reporting"))
+    assert ran(home, on_reporting).state == "succeeded"
+    save(home, on_warehouse)  # back on warehouse, and not started since
+    assert notices_now(home) == []

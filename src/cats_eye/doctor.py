@@ -28,6 +28,7 @@ from cats_eye import (
     secrets,
     sql_launch,
     store,
+    stored_secrets,
 )
 from cats_eye.clock import Clock, from_text, local_zone, show
 from cats_eye.model import After, Job
@@ -388,22 +389,23 @@ def _mail(conn: sqlite3.Connection, smtp: Callable[..., Any]) -> list[Result]:
 
 
 def _stored_secrets(conn: sqlite3.Connection) -> list[Result]:
-    """One line for each stored secret a job names: whether a value would come. It calls `give`
-    only to see whether one comes back, and never shows it."""
+    """One line for each stored secret a job or a database connection names: whether a value
+    would come. It calls `give` only to see whether one comes back, and never shows it."""
     defined = store.stored_secrets(conn)
-    users: dict[str, list[str]] = {}
-    for job in store.jobs(conn).values():
-        for name in job.secrets.values():
-            if job.name not in users.setdefault(name, []):
-                users[name].append(job.name)
+    jobs = store.jobs(conn).values()
+    connected = store.connections(conn).values()
+    named = {name for job in jobs for name in job.secrets.values()}
+    named |= {c.password for c in connected if c.password}
     results: list[Result] = []
-    for name in sorted(users):
+    for name in sorted(named):
         label = f"Stored secret {name}"
         _, (one,) = give({"X": name}, defined)
         if name not in defined:
-            refer = "refers" if len(users[name]) == 1 else "refer"
-            jobs = ", ".join(users[name])
-            results.append(_warn(f"{label}: {jobs} {refer} to it, but it is not set up here"))
+            users = stored_secrets.users(name, jobs, connected)
+            refer = "refers" if len(users) == 1 else "refer"
+            results.append(
+                _warn(f"{label}: {', '.join(users)} {refer} to it, but it is not set up here")
+            )
         elif one.source == KEPT:
             results.append(_ok(f"{label}: the kept copy can be read"))
         elif one.source == FILE and one.reason is None:
@@ -426,10 +428,9 @@ def _connections(home: Path, conn: sqlite3.Connection) -> list[Result]:
         results.append(_ok(line) if ok else _warn(line))
     users: dict[str, list[str]] = {}
     for job in store.jobs(conn).values():
-        for name in (job.sql.connection if job.sql else None, _check_connection(job)):
-            if name is not None and name not in defined:
-                if job.name not in users.setdefault(name, []):
-                    users[name].append(job.name)
+        for name in job.connection_names():
+            if name not in defined:
+                users.setdefault(name, []).append(job.name)
     for name in sorted(users):
         uses = "uses" if len(users[name]) == 1 else "use"
         jobs = ", ".join(users[name])
@@ -437,10 +438,6 @@ def _connections(home: Path, conn: sqlite3.Connection) -> list[Result]:
             _warn(f"Database connection {name}: {jobs} {uses} it, but it is not set up here")
         )
     return results
-
-
-def _check_connection(job: Job) -> str | None:
-    return job.waits_for.connection if job.waits_for is not None else None
 
 
 def _unsent(conn: sqlite3.Connection) -> list[Result]:

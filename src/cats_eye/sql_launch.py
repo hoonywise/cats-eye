@@ -3,15 +3,17 @@ arguments, and the stored secret its connection's password comes from. It does n
 SQLAlchemy: only the program itself does at module level (and `connections`, inside the function
 that checks an Other URL)."""
 
+import logging
 import os
 import sqlite3
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 
 from cats_eye import db, paths, proc, sql_files, store, stored_secrets
-from cats_eye.connections import Connection, password_env
+from cats_eye.connections import Connection, password_env, password_label
+from cats_eye.model import Job
 from cats_eye.stored_secrets import NONE, UNKNOWN, Found
 
 _OWN = "cats-eye: "  # how each line the SQL program writes starts
@@ -32,6 +34,41 @@ def wanted(c: Connection | None) -> dict[str, str]:
     if c is None or not c.password:
         return {}
     return {password_env(c.name): c.password}
+
+
+def wanted_names(job: Job, defined: Mapping[str, Connection]) -> list[str]:
+    """The environment names a job's starts look up in stored secrets, in order: its own
+    secrets, then the password of its export's connection, then that of its query check's
+    (`wanted`). A connection that is not set up here, or names no password, looks up none."""
+    names = list(job.secrets)
+    for name in job.connection_names():
+        names.extend(wanted(defined.get(name)))
+    return list(dict.fromkeys(names))
+
+
+def labels(defined: Iterable[Connection]) -> dict[str, str]:
+    """How a line names each connection's password: environment name → words
+    (`connections.password_label`)."""
+    return {password_env(c.name): password_label(c.name) for c in defined}
+
+
+def connections_for(
+    conn: sqlite3.Connection, job: Job, log: logging.Logger, who: str
+) -> dict[str, Connection]:
+    """The database connections the job uses that are set up here, by name: read only when it
+    uses one. None when they cannot be read: the SQL program then says so itself. A failure is
+    logged by its kind, after `who` (such as "run 7 try 1")."""
+    names = job.connection_names()
+    if not names:
+        return {}
+    try:
+        defined = store.connections(conn)
+    except Exception as error:
+        log.warning(
+            "%s: the database connections could not be read (%s)", who, type(error).__name__
+        )
+        return {}
+    return {name: defined[name] for name in names if name in defined}
 
 
 def environment(

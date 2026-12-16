@@ -555,6 +555,15 @@ def test_a_sql_table_mistake_is_named(change, problem, tmp_path):
         ),
         ("{ every = '5m' }", "a: waits_for needs a command or a query"),
         ("{ command = '' }", "a: waits_for needs a command or a query"),
+        *(
+            (
+                f"{{ command = {command}, query = 'select 1', connection = 'w' }}",
+                "a: waits_for needs a command or a query, not both",
+            )
+            for command in ("5", "''", "['a']", "'  '")
+        ),
+        ("{ command = 5 }", "a: waits_for needs a command or a query"),
+        ("{ command = '  ' }", "a: waits_for needs a command or a query"),
         ("{ connection = 'w' }", "a: waits_for has a connection but no query"),
         ("{ query = 'select 1' }", "a: a query in waits_for needs a connection, like warehouse"),
         (
@@ -568,3 +577,26 @@ def test_a_wait_mistake_is_named(check, problem):
     with pytest.raises(jobsfile.Problems) as found:
         jobsfile.parse(text)
     assert problem in found.value.problems
+
+
+@pytest.mark.parametrize(("table", "value"), [("env", "'x'"), ("secrets", "'report-token'")])
+@pytest.mark.parametrize("name", ["CATS_EYE_DB_PASSWORD_WAREHOUSE", "CATS_EYE_DB_PASSWORD_"])
+def test_a_name_cats_eye_keeps_for_a_connections_password_is_refused(table, value, name):
+    """A command's own value or secret of that name would be taken for a connection's password,
+    and share its record."""
+    text = (
+        f"[jobs.a]\nname = 'A'\ncommand = 'true'\nfolder = '.'\n{table} = {{ {name} = {value} }}\n"
+    )
+    with pytest.raises(jobsfile.Problems) as found:
+        jobsfile.parse(text)
+    assert (
+        f'a: {table} name "{name}": names starting with CATS_EYE_DB_PASSWORD_ are kept for cats-eye'
+    ) in found.value.problems
+
+
+def test_the_name_kept_for_cats_eye_is_any_case_where_names_are():
+    assert jobsfile.kept_for_cats_eye("CATS_EYE_DB_PASSWORD_WH", any_case=False)
+    assert jobsfile.kept_for_cats_eye("cats_eye_db_password_wh", any_case=True)
+    assert not jobsfile.kept_for_cats_eye("cats_eye_db_password_wh", any_case=False)
+    assert not jobsfile.kept_for_cats_eye("CATS_EYE_DB_PASSWORDS", any_case=True)
+    assert not jobsfile.kept_for_cats_eye("MY_CATS_EYE_DB_PASSWORD_WH", any_case=True)

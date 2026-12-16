@@ -11,7 +11,7 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, tzinfo
@@ -33,7 +33,6 @@ from cats_eye import (
     times,
 )
 from cats_eye.clock import Clock, from_text, local_zone, show, to_text
-from cats_eye.connections import Connection
 from cats_eye.model import (
     ACTIVE,
     Alert,
@@ -556,17 +555,24 @@ class Scheduler:
         # whatever becomes of the record and the lines: the rules have already moved its next ask
         # on by its interval. A query check looks up only its connection's password, and starts
         # the SQL program in the data folder.
+        defined = sql_launch.connections_for(self.conn, job, self.log, f"run {run_id}")
         wanted: Mapping[str, str] = job.secrets
         command: str | Sequence[str] = check.command
         cwd = job.folder
         if check.query is not None:
-            wanted = sql_launch.wanted(self._connection(run_id, check.connection or ""))
+            wanted = sql_launch.wanted(defined.get(check.connection or ""))
             command = sql_launch.args(self.home, "check", str(run_id))
             cwd = str(self.home)
         found, started = stored_secrets.NOTHING, now
         if wanted:
-            found = stored_secrets.look_up(self.home, wanted, within_s=CHECK_LOOKUP_S)
-            self._say_check_secrets(run_id, job.key, found, now, output)
+            found = stored_secrets.look_up(
+                self.home,
+                wanted,
+                within_s=CHECK_LOOKUP_S,
+                labels=sql_launch.labels(defined.values()),
+            )
+            keep = sql_launch.wanted_names(job, defined)
+            self._say_check_secrets(run_id, job.key, found, now, output, keep)
             started = self.clock.now()  # its CHECK_LIMIT_S counts from here
         add, drop = {**job.env, **found.values}, found.drop
         if check.query is not None:
@@ -585,28 +591,22 @@ class Scheduler:
             return
         self._checks[run_id] = _CheckGoing(child, now, started)
 
-    def _connection(self, run_id: int, name: str) -> Connection | None:
-        """A query check's connection, or None when there is none of that name or it cannot be
-        read: the SQL program then says so itself. A failure is logged by its kind."""
-        try:
-            return store.connections(self.conn).get(name)
-        except Exception as error:
-            self.log.warning(
-                "run %s: the database connections could not be read (%s)",
-                run_id,
-                type(error).__name__,
-            )
-            return None
-
     def _say_check_secrets(
-        self, run_id: int, job_key: str, found: stored_secrets.Found, now: datetime, output: Path
+        self,
+        run_id: int,
+        job_key: str,
+        found: stored_secrets.Found,
+        now: datetime,
+        output: Path,
+        wanted: Collection[str],
     ) -> None:
-        """Log why some of a check's secrets were not looked up, record where each came from, and
-        write their lines at the top of its output. A failure of either is logged, by its kind."""
+        """Log why some of a check's secrets were not looked up, record where each came from
+        (dropping the record of names its job no longer wants: `wanted`), and write their lines
+        at the top of its output. A failure of either is logged, by its kind."""
         if found.trouble is not None:
             self.log.warning("run %s: its check's secrets: %s", run_id, found.trouble)
         try:
-            store.record_secret_uses(self.conn, job_key, found.given, now, run_id)
+            store.record_secret_uses(self.conn, job_key, found.given, now, run_id, wanted=wanted)
         except sqlite3.Error as error:
             self.log.warning(
                 "run %s: the record of its check's secrets was not written (%s)",

@@ -15,7 +15,6 @@ from typing import NamedTuple
 
 from cats_eye import db, logs, paths, proc, rules, sql_files, sql_launch, store, stored_secrets
 from cats_eye.clock import Clock, local_zone
-from cats_eye.connections import Connection
 from cats_eye.model import Job, Run, RunState
 
 RETRY_EVERY_S = 3.0
@@ -83,17 +82,26 @@ def _run(
     # start (spec 5.4). Looking them up can take a while (a file on a share that does not
     # answer), so meanwhile the heartbeat goes on and a stop request is looked for. A SQL export
     # looks up its connection's password instead, and starts the SQL program in the data folder.
+    # Its connections are read only when it uses one, its query check's too: the record keeps
+    # that one's password as one the job still wants.
+    defined = sql_launch.connections_for(conn, job, log, f"run {run_id} try {number}")
     wanted: Mapping[str, str] = job.secrets
     command: str | Sequence[str] = job.command
     folder = job.folder
     if job.sql is not None:
-        wanted = sql_launch.wanted(_connection(conn, job.sql.connection, run_id, number, log))
+        wanted = sql_launch.wanted(defined.get(job.sql.connection))
         command = sql_launch.args(home, "export", str(run_id))
         folder = str(home)
     found = stored_secrets.NOTHING
     if wanted:
         waiting = _Waiting(conn, run_id, number, clock, beat_every, log)
-        looked = stored_secrets.look_up_while(home, wanted, waiting.go_on, every_s=poll_every)
+        looked = stored_secrets.look_up_while(
+            home,
+            wanted,
+            waiting.go_on,
+            every_s=poll_every,
+            labels=sql_launch.labels(defined.values()),
+        )
         if looked is None:
             log.info("run %s try %s: %s before it started", run_id, number, waiting.why)
             _finish(conn, run_id, number, try_id, clock, sleep, log, waiting.outcome)
@@ -101,7 +109,8 @@ def _run(
         found = looked
         if found.trouble is not None:
             log.warning("run %s try %s: %s", run_id, number, found.trouble)
-        _record(conn, job.key, found, started, run_id, number, log)
+        keep = sql_launch.wanted_names(job, defined)
+        _record(conn, job.key, found, started, run_id, number, log, keep)
     add, drop = {**job.env, **found.values}, found.drop
     if job.sql is not None:
         add, drop = sql_launch.environment(job.sql.connection, job.env, found)
@@ -204,11 +213,13 @@ def _record(
     run_id: int,
     number: int,
     log: logging.Logger,
+    wanted: Collection[str],
 ) -> None:
-    """Record where each value came from. A running job is worth more than that record: a
-    database error is logged, and the job goes on."""
+    """Record where each value came from, and drop the record of names the job no longer wants
+    (`wanted`). A running job is worth more than that record: a database error is logged, and
+    the job goes on."""
     try:
-        store.record_secret_uses(conn, job_key, found.given, started, run_id)
+        store.record_secret_uses(conn, job_key, found.given, started, run_id, wanted=wanted)
     except sqlite3.OperationalError as busy:
         log.warning(
             "run %s try %s: the database is busy (%s); no secret record", run_id, number, busy
@@ -220,23 +231,6 @@ def _record(
             number,
             type(error).__name__,
         )
-
-
-def _connection(
-    conn: sqlite3.Connection, name: str, run_id: int, number: int, log: logging.Logger
-) -> Connection | None:
-    """The export's connection, or None when there is none of that name or it cannot be read: the
-    SQL program then says so itself. A failure is logged by its kind."""
-    try:
-        return store.connections(conn).get(name)
-    except Exception as error:
-        log.warning(
-            "run %s try %s: the database connections could not be read (%s)",
-            run_id,
-            number,
-            type(error).__name__,
-        )
-        return None
 
 
 def _drop_partial(job: Job, run: Run, log: logging.Logger) -> None:

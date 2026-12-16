@@ -237,11 +237,12 @@ def _secrets_list(args: argparse.Namespace) -> int:
     with _database(args) as conn, store.one_reading(conn):
         defined = store.stored_secrets(conn)
         jobs = store.jobs(conn).values()
+        connected = store.connections(conn).values()
     if not defined:
         print("There are no stored secrets.")
         return 0
     for name, secret in defined.items():
-        users = [job.name for job in jobs if name in job.secrets.values()]
+        users = stored_secrets.users(name, jobs, connected)
         print(name)
         print(f"  kept copy: {_kept_copy_words(secret)}")
         if secret.file is not None:
@@ -438,11 +439,7 @@ def _jobs_load(args: argparse.Namespace) -> int:
                     )
         connected = store.connections(conn)
         for job in parsed.jobs.values():
-            named = (
-                job.sql.connection if job.sql else None,
-                job.waits_for and job.waits_for.connection,
-            )
-            for connection in dict.fromkeys(n for n in named if n is not None):
+            for connection in job.connection_names():
                 if connection not in connected:
                     print(
                         f'Warning: {job.name} uses the database connection "{connection}", '

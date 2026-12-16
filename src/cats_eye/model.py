@@ -10,6 +10,9 @@ from typing import Any
 # A stored secret's name; used with fullmatch. Here, not in stored_secrets, so jobsfile can use it
 # without importing the store.
 SECRET_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+# How the environment name a connection's password is handed over in starts. Here, not in
+# connections, so jobsfile can keep it from a job's own names without importing the store.
+PASSWORD_ENV_PREFIX = "CATS_EYE_DB_PASSWORD_"
 
 
 class RunState(StrEnum):

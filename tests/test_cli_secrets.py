@@ -236,6 +236,40 @@ def test_list_says_each_state_and_never_a_value(
     assert VALUE not in out
 
 
+def test_list_counts_a_connection_that_names_the_secret(
+    home: Path, fake_keyring: FakeKeyring, tmp_path: Path
+):
+    """A connection's password is a use too: a secret only a connection names is not unused."""
+    from cats_eye.connections import Connection
+
+    env = tmp_path / ".env"
+    env.write_text("WH_PASSWORD=x\nRP_PASSWORD=y\n")
+    assert run_cli(home, "secrets", "file", "warehouse-password", str(env), "WH_PASSWORD")[0] == 0
+    assert run_cli(home, "secrets", "file", "reporting-password", str(env), "RP_PASSWORD")[0] == 0
+    conn = db.connect(home)
+    try:
+        for name, secret in (
+            ("warehouse", "warehouse-password"),
+            ("reporting", "reporting-password"),
+        ):
+            store.put_connection(conn, Connection(name, "oracle", password=secret, tns="WH"))
+    finally:
+        conn.close()
+    _save_jobs(home, job("orders", name="Orders export", secrets={"T": "warehouse-password"}))
+    code, out = run_cli(home, "secrets", "list")
+    assert code == 0
+    assert out == (
+        "reporting-password\n"
+        "  kept copy: none\n"
+        f"  file: {env}, key RP_PASSWORD (found)\n"
+        "  used by: the database connection reporting\n"
+        "warehouse-password\n"
+        "  kept copy: none\n"
+        f"  file: {env}, key WH_PASSWORD (found)\n"
+        "  used by: Orders export, the database connection warehouse\n"
+    )
+
+
 def test_list_prints_in_a_code_page_without_arrows(
     home: Path, fake_keyring: FakeKeyring, tmp_path: Path
 ):

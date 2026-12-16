@@ -691,6 +691,33 @@ def test_no_secret_line_when_no_job_names_one(home: Path, fake_keyring: FakeKeyr
     assert secret_lines(home) == []
 
 
+def test_each_stored_secret_a_connection_names_has_a_line(
+    home: Path, fake_keyring: FakeKeyring, tmp_path: Path
+) -> None:
+    from cats_eye.connections import Connection
+
+    env = tmp_path / ".env"
+    env.write_text("WH_PASSWORD=pw-not-shown\n")
+    conn = saved(home, World(job("a"), start=local(7)))
+    store.put_stored_secret(
+        conn, stored_secrets.Secret("warehouse-password", False, str(env), "WH_PASSWORD")
+    )
+    for name, secret in (("warehouse", "warehouse-password"), ("reporting", "ghost")):
+        c = Connection(name, "sqlite", password=secret, database=str(tmp_path / f"{name}.db"))
+        store.put_connection(conn, c)  # stored as is: ghost is not set up here
+    conn.close()
+    lines = secret_lines(home)
+    assert lines == [
+        doctor.Result(
+            "warn",
+            "Stored secret ghost: the database connection reporting refers to it, but it is not "
+            "set up here",
+        ),
+        doctor.Result("ok", "Stored secret warehouse-password: its file gives the value"),
+    ]
+    assert not any("not-shown" in r.text for r in lines)
+
+
 def connection_lines(home: Path) -> list[doctor.Result]:
     results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
     return [r for r in results if r.text.startswith("Database connection ")]

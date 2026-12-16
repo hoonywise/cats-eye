@@ -36,6 +36,7 @@ from cats_eye import (
     whatif,
 )
 from cats_eye.clock import Clock, from_text, show, show_time
+from cats_eye.connections import Connection
 from cats_eye.dashboard import HOST, address, day, forms, pane
 from cats_eye.model import WORDS, Job, Request, RunState, State
 
@@ -291,10 +292,11 @@ def _secrets_document(
     defined: dict[str, stored_secrets.Secret],
     states: Mapping[str, tuple[str | None, str | None]],
     jobs: dict[str, Job],
+    connected: Mapping[str, Connection],
 ) -> list[dict[str, Any]]:
     """Each stored secret with the state of its kept copy and of its file (`states`, each read on
-    its own: a kept copy never hides the file's state), and the names of the jobs that use it. No
-    value."""
+    its own: a kept copy never hides the file's state), and who uses it: the jobs that name it,
+    then the database connections whose password it is (`stored_secrets.users`). No value."""
     return [
         {
             "name": name,
@@ -302,7 +304,7 @@ def _secrets_document(
             "file": secret.file,
             "key": secret.file_key,
             "found": states[name][1],
-            "used_by": [job.name for job in jobs.values() if name in job.secrets.values()],
+            "used_by": stored_secrets.users(name, jobs.values(), connected.values()),
         }
         for name, secret in defined.items()
     ]
@@ -361,8 +363,9 @@ def _runs_sql(conn: sqlite3.Connection, asked: Request) -> bool:
         waits = entry.get("waits_for")
         if "sql" in entry or (isinstance(waits, Mapping) and "query" in waits):
             return True
-    job = store.jobs(conn).get(asked.job_key or "")
-    if job is None:
+    key = asked.job_key or ""
+    job = store.get_job(conn, key)
+    if job is None or store.removed_at(conn, key) is not None:
         return False
     return job.sql is not None or (job.waits_for is not None and job.waits_for.query is not None)
 
@@ -639,7 +642,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         try:
             with store.one_reading(conn):
                 if _runs_sql(conn, asked):
-                    return {"refusal": SQL_ON_THE_PAGE, "mistakes": [SQL_ON_THE_PAGE], "lines": []}
+                    return _refused(SQL_ON_THE_PAGE)
                 unknown = _unknown_secrets(conn, asked)
                 if unknown:
                     return {"refusal": "; ".join(unknown), "mistakes": unknown, "lines": []}
@@ -743,13 +746,14 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
                 saved = mail.load(conn)
                 things, jobs = store.shared(conn), store.jobs(conn)
                 defined = store.stored_secrets(conn)
+                connected = store.connections(conn)
         finally:
             conn.close()
         states = secret_states.of(defined, within_s=app.config["SECRET_STATES_WAIT_S"])
         return {
             "mail": None if saved is None else _mail_document(saved),
             "shared": _shared_document(things, jobs),
-            "secrets": _secrets_document(defined, states, jobs),
+            "secrets": _secrets_document(defined, states, jobs, connected),
             "address": address(port),
         }
 

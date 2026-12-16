@@ -248,12 +248,26 @@ def record_secret_uses(
     given: "Sequence[Given]",
     at: datetime,
     run_id: int | None,
+    *,
+    wanted: Collection[str] | None = None,
 ) -> None:
     """Replace the job's record of the names in `given` with what this start gave, in one
-    transaction. The record of its other names is left as it is: a job's command is given its own
-    secrets and its query check its connection's password, and an ask must not wipe the record of
-    the job's last start (`today.secret_notices` reads only the names the job now wants)."""
+    transaction. The record of its other names the job still wants (`wanted`, the names its
+    starts look up: `sql_launch.wanted_names`) is left as it is: a job's command is given its own
+    secrets and its query check its connection's password, and an ask must not wipe the record
+    of the job's last start. The record of a name it no longer wants is dropped, so a name put
+    back later brings back no notice of an old start. With no `wanted`, only the names in
+    `given` are touched."""
     with db.transaction(conn):
+        if wanted is not None:
+            kept = {*wanted, *(one.env_name for one in given)}
+            recorded = conn.execute(
+                "SELECT env_name FROM secret_uses WHERE job_key = ?", (job_key,)
+            ).fetchall()
+            conn.executemany(
+                "DELETE FROM secret_uses WHERE job_key = ? AND env_name = ?",
+                [(job_key, row["env_name"]) for row in recorded if row["env_name"] not in kept],
+            )
         conn.executemany(
             "DELETE FROM secret_uses WHERE job_key = ? AND env_name = ?",
             [(job_key, one.env_name) for one in given],
