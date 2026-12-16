@@ -46,3 +46,9 @@ def logs_dir(home: Path) -> Path:
 
 def lock_file(home: Path) -> Path:
     return home / "scheduler.lock"
+
+
+def is_full(path: str) -> bool:
+    """A full path. On Windows it starts with a drive or a share: `\\reports\\.env` alone would
+    be read on whatever drive is current."""
+    return os.path.isabs(path) and (os.name != "nt" or bool(os.path.splitdrive(path)[0]))

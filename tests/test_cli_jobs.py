@@ -20,7 +20,7 @@ from tests.cli_helpers import (
     saved,
 )
 from tests.helpers import state_of, wait_until
-from tests.test_jobsfile import EXAMPLE
+from tests.test_jobsfile import EXAMPLE, an_export_file
 
 
 def test_load_then_save_gives_the_same_jobs(home: Path, tmp_path: Path):
@@ -87,6 +87,17 @@ def test_a_missing_folder_is_a_warning_when_loading(home: Path, tmp_path: Path):
     assert code == 0
     assert "Warning: the folder of Warehouse build does not exist: /nowhere/at/all" in out
     assert out.count("Warning:") == 4 and out.endswith("4 jobs loaded.\n")
+
+
+def test_loading_a_sql_export_whose_folder_is_missing_warns_and_loads(home: Path, tmp_path: Path):
+    gone = tmp_path / "gone"
+    file = tmp_path / "jobs.toml"
+    file.write_text(an_export_file(gone))
+    code, out = run_cli(home, "jobs", "load", str(file))
+    assert (code, out) == (
+        0,
+        f"Warning: the folder of Orders export does not exist: {gone}\n1 job loaded.\n",
+    )
 
 
 def test_loading_a_job_whose_secret_is_not_set_up_warns_and_loads(home: Path, tmp_path: Path):

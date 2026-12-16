@@ -343,8 +343,9 @@ def _jobs_load(args: argparse.Namespace) -> int:
         )
         return 2
     for job in parsed.jobs.values():
-        if not Path(job.folder).is_dir():
-            print(f"Warning: the folder of {job.name} does not exist: {job.folder}")
+        folder = jobsfile.folder_of(job)
+        if not Path(folder).is_dir():
+            print(f"Warning: the folder of {job.name} does not exist: {folder}")
     # The file as it was read, not `jobsfile.to_dict(parsed)`: that drops defaults, and a reload
     # turns a job back on only when the file says `on = true`.
     request = Request("load_jobs", None, {"file": tomllib.loads(text), "replace": args.replace})

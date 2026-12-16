@@ -22,6 +22,7 @@ from cats_eye import (
     stored_secrets,
 )
 from cats_eye.clock import FakeClock, utc
+from cats_eye.model import SqlExport
 from tests.builders import World, after, job, local
 from tests.cli_helpers import saved
 from tests.conftest import FakeKeyring, RaisingKeyring
@@ -561,6 +562,15 @@ def test_jobs_with_something_wrong(tmp_path: Path) -> None:
     texts = [(r.level, r.text) for r in doctor.check_jobs(jobs)]
     assert ("fail", f"The folder of A does not exist: {tmp_path / 'gone'}") in texts
     assert ("warn", "C waits for a job that is off: B") in texts
+
+
+def test_check_jobs_looks_at_a_sql_exports_folder(tmp_path: Path) -> None:
+    export = SqlExport("warehouse", "select 1", str(tmp_path / "gone"), "o_{date}.csv")
+    jobs = {"a": job("a", command="", folder="", sql=export)}
+    results = doctor.check_jobs(jobs)
+    assert [(r.level, r.text) for r in results] == [
+        ("fail", f"The folder of A does not exist: {tmp_path / 'gone'}")
+    ]
 
 
 def test_jobs_with_nothing_wrong_say_how_many_are_loaded(tmp_path: Path) -> None:

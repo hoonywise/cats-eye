@@ -20,6 +20,7 @@ from cats_eye import (
     dashboard,
     db,
     durations,
+    jobsfile,
     keeper,
     mail,
     paths,
@@ -364,8 +365,9 @@ def check_jobs(jobs: Mapping[str, Job]) -> list[Result]:
         return [_warn("Jobs: none are loaded; run python -m cats_eye jobs load")]
     results: list[Result] = []
     for job in jobs.values():
-        if not Path(job.folder).is_dir():
-            results.append(_fail(f"The folder of {job.name} does not exist: {job.folder}"))
+        folder = jobsfile.folder_of(job)
+        if not Path(folder).is_dir():
+            results.append(_fail(f"The folder of {job.name} does not exist: {folder}"))
         start = job.start
         if isinstance(start, After) and start.job in jobs and not jobs[start.job].on:
             results.append(_warn(f"{job.name} waits for a job that is off: {jobs[start.job].name}"))

@@ -23,6 +23,7 @@ from typing import cast
 
 from cats_eye import db, secret_files, secrets, store
 from cats_eye.model import SECRET_NAME
+from cats_eye.paths import is_full
 
 NAME = SECRET_NAME  # used with fullmatch
 # The most a value may hold, in bytes as Windows Credential Manager keeps it: UTF-16, two bytes a
@@ -256,12 +257,6 @@ def clean_path(typed: str) -> str:
     if len(path) >= 2 and path[0] == path[-1] == '"':
         path = path[1:-1]
     return path
-
-
-def is_full(path: str) -> bool:
-    """A full path. On Windows it starts with a drive or a share: `\\reports\\.env` alone would
-    be read on whatever drive is current."""
-    return os.path.isabs(path) and (os.name != "nt" or bool(os.path.splitdrive(path)[0]))
 
 
 def kept_state(secret: Secret) -> str | None:
