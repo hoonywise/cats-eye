@@ -2,6 +2,7 @@ import json
 import sqlite3
 import tempfile
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -208,6 +209,30 @@ _REFUSALS = [
         Act("add", _c("oracle", tns="WH", tns_folder="relative/folder")),
         "the TNS folder must be given as a full path",
         "folder not full",
+    ),
+    _refusal(
+        _nothing,
+        Act("add", _c("postgresql", thick=True, **_BY_SERVER)),
+        "thick mode is not used by a PostgreSQL connection",
+        "thick on postgresql",
+    ),
+    _refusal(
+        _nothing,
+        Act("add", _c("sqlite", database=FULL, client_folder=FULL_FOLDER)),
+        "client folder is not used by a SQLite connection",
+        "client folder on sqlite",
+    ),
+    _refusal(
+        _nothing,
+        Act("add", _c("oracle", tns="WH", client_folder=FULL_FOLDER)),
+        "a client folder goes with thick mode",
+        "client folder without thick",
+    ),
+    _refusal(
+        _nothing,
+        Act("add", _c("oracle", tns="WH", thick=True, client_folder="instantclient")),
+        "the client folder must be given as a full path",
+        "client folder not full",
     ),
     _refusal(
         _nothing,
@@ -485,3 +510,50 @@ def test_used_by_names_the_jobs_and_how(conn):
         ("Orders export", "export"),
         ("Report refresh", "check"),
     ]
+
+
+def test_a_thick_connection_is_kept_and_described(conn):
+    thick = Connection(
+        "warehouse", "oracle", user="report_user", tns="WH", thick=True, client_folder=FULL_FOLDER
+    )
+    assert change(conn, Act("add", thick)) == ["warehouse is added."]
+    ((_name, spec),) = _specs(conn)
+    assert json.loads(spec) == {
+        "kind": "oracle",
+        "user": "report_user",
+        "tns": "WH",
+        "thick": True,
+        "client_folder": FULL_FOLDER,
+    }
+    assert describe(thick) == (
+        f"Oracle, TNS name WH, thick mode (client {FULL_FOLDER}), as report_user"
+    )
+    assert describe(replace(thick, client_folder=None)) == (
+        "Oracle, TNS name WH, thick mode, as report_user"
+    )
+
+
+def test_a_quoted_client_folder_loses_its_quotes(conn):
+    change(
+        conn,
+        Act(
+            "add", Connection("c", "oracle", tns="WH", thick=True, client_folder=f'"{FULL_FOLDER}"')
+        ),
+    )
+    assert store.connections(conn)["c"].client_folder == FULL_FOLDER
+
+
+def test_change_without_thick_makes_the_connection_thin_again(conn):
+    thick = Connection(
+        "warehouse", "oracle", user="report_user", tns="WH", thick=True, client_folder=FULL_FOLDER
+    )
+    change(conn, Act("add", thick))
+    thin = Connection("warehouse", "oracle", user="report_user", tns="WH")
+    change(conn, Act("change", thin))
+    ((_name, spec),) = _specs(conn)
+    assert json.loads(spec) == {"kind": "oracle", "user": "report_user", "tns": "WH"}
+
+
+def test_a_connection_kept_before_thick_mode_reads_back_thin():
+    c = connections.from_spec("warehouse", {"kind": "oracle", "tns": "WH"})
+    assert c.thick is None and c.client_folder is None
