@@ -111,8 +111,11 @@ class _Lines:
     def __call__(self, text: str) -> None:
         if self._password:
             text = text.replace(self._password, "***")
-        self._out.write(f"cats-eye: {text}\n")
-        self._out.flush()
+        try:
+            self._out.write(f"cats-eye: {text}\n")
+            self._out.flush()
+        except (OSError, ValueError):  # includes UnicodeEncodeError: a line lost is not a traceback
+            pass
 
 
 def _reason(error: Exception) -> str:
@@ -207,9 +210,9 @@ def export(home: Path, run_id: int, out: TextIO, environ: Mapping[str, str]) -> 
     started = time.monotonic()
 
     def work(line: _Lines, connection: sqlalchemy.Connection) -> bool:
-        result = connection.execution_options(stream_results=True).exec_driver_sql(
-            clean_query(spec.query)
-        )
+        result = connection.execution_options(
+            stream_results=True, no_parameters=True
+        ).exec_driver_sql(clean_query(spec.query))
         if not result.returns_rows:
             line("the statement gives no rows to save; a SQL export needs a query.")
             return False
@@ -234,13 +237,15 @@ def check(home: Path, run_id: int, out: TextIO, environ: Mapping[str, str]) -> i
     name = waits.connection or ""
     c = _connection_of(home, name)
     if c is None:
-        _Lines(out, None)(f'there is no database connection "{name}" here.')
+        _Lines(out, None)(
+            f'asked "{name}": not yet: there is no database connection "{name}" here.'
+        )
         return 1
     query = waits.query or ""
 
     def work(line: _Lines, connection: sqlalchemy.Connection) -> bool:
         row = (
-            connection.execution_options(stream_results=True)
+            connection.execution_options(stream_results=True, no_parameters=True)
             .exec_driver_sql(clean_query(query))
             .first()
         )
@@ -277,6 +282,9 @@ def test(home: Path, name: str, out: TextIO, environ: Mapping[str, str]) -> int:
 
 
 def main(home: Path, what: str, target: str) -> int:
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(encoding="utf-8", errors="replace")
     if what == "test":
         return test(home, target, sys.stdout, os.environ)
     try:

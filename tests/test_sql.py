@@ -197,6 +197,17 @@ def test_test_connects_and_says_so(tmp_path):
     assert out.endswith(" s.\n")
 
 
+def test_a_check_of_an_unknown_connection_is_not_yet(tmp_path):
+    home, run_id = set_up(tmp_path, "select 1", export=False)
+    conn = db.connect(home)
+    store.delete_connection(conn, "warehouse")
+    conn.close()
+    assert do(sql.check, home, run_id) == (
+        1,
+        'cats-eye: asked "warehouse": not yet: there is no database connection "warehouse" here.\n',
+    )
+
+
 def test_an_unknown_connection_is_said(tmp_path):
     home, _ = set_up(tmp_path, "select 1")
     code, out = do(sql.test, home, "nowhere")
@@ -220,3 +231,34 @@ def test_clean_query_and_passes():
     assert sql.passes(False) == "is false"
     assert sql.passes(True) is None
     assert sql.passes(Job) is None
+
+
+def test_a_query_is_sent_without_parameters(tmp_path, monkeypatch):
+    from sqlalchemy.dialects.sqlite.pysqlite import SQLiteDialect_pysqlite as Dialect
+
+    calls = []
+    original = Dialect.do_execute_no_params
+
+    def spy(self, cursor, statement, context=None):
+        calls.append(statement)
+        return original(self, cursor, statement, context)
+
+    monkeypatch.setattr(Dialect, "do_execute_no_params", spy)
+    home, run_id = set_up(tmp_path, "select region from orders where region like 'n%'")
+    assert do(sql.export, home, run_id)[0] == 0
+    home, run_id = set_up(tmp_path / "c", "select 'a' like 'a%'", export=False)
+    assert do(sql.check, home, run_id)[0] == 0
+    assert len(calls) == 2
+
+
+def test_a_line_that_cannot_be_written_leaks_nothing(tmp_path, capsys):
+    class Broken(io.StringIO):
+        def write(self, text):
+            raise UnicodeEncodeError("charmap", text, 0, 1, "cannot encode")
+
+    home, run_id = set_up(tmp_path, 'select * from "tok-123"')
+    code = sql.export(home, run_id, Broken(), {password_env("warehouse"): "tok-123"})
+    assert code == 1
+    seen = capsys.readouterr()
+    assert "tok-123" not in seen.out + seen.err
+    assert "Traceback" not in seen.err
