@@ -10,12 +10,12 @@ The command line changes them only through `change`, and says first what it will
 
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields, replace
 from typing import Any
 
 from cats_eye import db, store
-from cats_eye.model import SECRET_NAME
+from cats_eye.model import SECRET_NAME, Job
 from cats_eye.paths import is_full
 from cats_eye.stored_secrets import clean_path
 
@@ -41,12 +41,13 @@ _USES: dict[str, tuple[str, ...]] = {
     "postgresql": ("user", "password", "server", "port", "database"),
     "mysql": ("user", "password", "server", "port", "database"),
     "sqlite": ("database",),
-    "other": ("url",),
+    "other": ("url", "password"),  # its user is in the URL
 }
 _CHECKED = ("url", "tns", "tns_folder", "server", "port", "database", "user", "password")
-# A password in an Other URL's query: a key of its own, or a key inside an ODBC connection string.
-_PASSWORD_KEYS = frozenset({"password", "pwd"})
-_ODBC_PASSWORD = re.compile(r"(?:^|;)\s*(?:pwd|password)\s*=", re.IGNORECASE)
+# A secret in an Other URL's query: a key of its own, or a key inside an ODBC connection string,
+# whose name holds one of these words (any case), such as sslpassword or access_token.
+_SECRET_WORDS = ("password", "passwd", "pwd", "secret", "token")
+_ODBC_KEY = re.compile(r"(?:^|;)\s*([^=;]*?)\s*=")
 _NO_PASSWORD_IN_URL = "keep the password as a stored secret, not in the URL"
 
 
@@ -122,16 +123,15 @@ def password_env(name: str) -> str:
     return "CATS_EYE_DB_PASSWORD_" + name.upper().replace("-", "_")
 
 
-def used_by(conn: sqlite3.Connection, name: str) -> list[tuple[str, str]]:
+def used_by(
+    conn: sqlite3.Connection, name: str, jobs: Iterable[Job] | None = None
+) -> list[tuple[str, str]]:
     """The jobs that use the connection, as `(job name, "export" | "check")`: in order of name,
-    a job's export before its check."""
-    users: list[tuple[str, str]] = []
-    for job in store.jobs(conn).values():
-        if job.sql is not None and job.sql.connection == name:
-            users.append((job.name, "export"))
-        if job.waits_for is not None and job.waits_for.connection == name:
-            users.append((job.name, "check"))
-    return users
+    a job's export before its check. `jobs` are the jobs as `store.jobs` gives them, when they
+    have been read already."""
+    if jobs is None:
+        jobs = store.jobs(conn).values()
+    return [(job.name, how) for job in jobs for used, how in job.connection_uses() if used == name]
 
 
 def preview(conn: sqlite3.Connection, act: Act) -> list[str]:
@@ -219,6 +219,8 @@ def _check(conn: sqlite3.Connection, c: Connection) -> None:
             )
         if c.tns is None and c.database is None:
             raise Refused("an Oracle connection by server needs a service name")
+        if c.tns is not None and (c.port is not None or c.database is not None):
+            raise Refused("a TNS name goes without a server, port or service name")
         if c.tns_folder is not None:
             if c.tns is None:
                 raise Refused("a TNS folder goes with a TNS name")
@@ -244,20 +246,26 @@ def _check(conn: sqlite3.Connection, c: Connection) -> None:
 
 
 def _check_url(url: str) -> None:
-    """Refused when the URL cannot be read, or holds a password: after the user, as a `password`
-    or `pwd` key of its query (any case), or as `PWD=` in its `odbc_connect` string."""
+    """Refused when the URL cannot be read, or holds a secret: a password after the user, or a
+    key of its query, or of the ODBC connection string in its `odbc_connect`, whose name holds
+    password, passwd, pwd, secret or token (any case)."""
     from sqlalchemy.engine import make_url
-    from sqlalchemy.exc import ArgumentError
 
     try:
         parsed = make_url(url)
-    except ArgumentError:
+    except Exception:  # ArgumentError, and ValueError for a port that is not a number
         raise Refused("the URL cannot be read as a SQLAlchemy URL") from None
     if parsed.password is not None:
         raise Refused(_NO_PASSWORD_IN_URL)
     for key, given in parsed.query.items():
         values = (given,) if isinstance(given, str) else given
-        if key.lower() in _PASSWORD_KEYS:
+        if _names_a_secret(key):
             raise Refused(_NO_PASSWORD_IN_URL)
-        if key.lower() == "odbc_connect" and any(_ODBC_PASSWORD.search(v) for v in values):
+        if key.lower() == "odbc_connect" and any(
+            _names_a_secret(inner) for value in values for inner in _ODBC_KEY.findall(value)
+        ):
             raise Refused(_NO_PASSWORD_IN_URL)
+
+
+def _names_a_secret(key: str) -> bool:
+    return any(word in key.lower() for word in _SECRET_WORDS)

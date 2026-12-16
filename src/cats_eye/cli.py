@@ -300,7 +300,8 @@ def _connections_remove(args: argparse.Namespace) -> int:
 def _connections_list(args: argparse.Namespace) -> int:
     with _database(args) as conn, store.one_reading(conn):
         defined = store.connections(conn)
-        users = {name: connections.used_by(conn, name) for name in defined}
+        jobs = store.jobs(conn).values()
+        users = {name: connections.used_by(conn, name, jobs) for name in defined}
     if not defined:
         print("There are no database connections.")
         return 0

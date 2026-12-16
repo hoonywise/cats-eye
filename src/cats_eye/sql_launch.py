@@ -1,6 +1,7 @@
 """How the runner and the scheduler start the SQL program for an export or a query check: its
 arguments, and the stored secret its connection's password comes from. It does not import
-SQLAlchemy: only the program itself does."""
+SQLAlchemy: only the program itself does at module level (and `connections`, inside the function
+that checks an Other URL)."""
 
 import os
 import sys

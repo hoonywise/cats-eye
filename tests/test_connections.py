@@ -1,12 +1,13 @@
 import json
 import sqlite3
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from cats_eye import connections, db, store
+from cats_eye import connections, db, proc, sql_launch, store
 from cats_eye.clock import utc
 from cats_eye.connections import Act, Connection, Refused, change, describe, preview
 from cats_eye.model import Check, Job, SqlExport, State
@@ -246,6 +247,24 @@ _REFUSALS = [
     ),
     _refusal(
         _nothing,
+        Act("add", _c("other", url="postgresql://report_user@db.example.com:5432x/sales")),
+        "the URL cannot be read as a SQLAlchemy URL",
+        "other url with a port that is not a number",
+    ),
+    _refusal(
+        _nothing,
+        Act("add", _c("oracle", tns="WH", port=1522)),
+        "a TNS name goes without a server, port or service name",
+        "oracle tns with a port",
+    ),
+    _refusal(
+        _nothing,
+        Act("add", _c("oracle", tns="WH", database="WHSVC")),
+        "a TNS name goes without a server, port or service name",
+        "oracle tns with a service name",
+    ),
+    _refusal(
+        _nothing,
         Act("add", _c("other", url="postgresql://report_user:hunter2@db.example.com/sales")),
         "keep the password as a stored secret, not in the URL",
         "other url with password",
@@ -271,6 +290,15 @@ _REFUSALS = [
             (
                 "pwd = in odbc_connect",
                 "mssql+pyodbc:///?odbc_connect=UID%3Dreport_user%3B+pwd+%3D+x",
+            ),
+            ("sslpassword=", "postgresql+psycopg://report_user@db.example.com/sales?sslpassword=x"),
+            ("wallet_password=", "oracle+oracledb://report_user@WH/?wallet_password=x"),
+            ("access_token=", "postgresql+psycopg://report_user@db.example.com/s?access_token=x"),
+            ("passwd=", "mysql+pymysql://report_user@db.example.com/sales?passwd=x"),
+            ("client_secret=", "mssql+pyodbc://report_user@WH?client_secret=x"),
+            (
+                "a token in odbc_connect",
+                "mssql+pyodbc:///?odbc_connect=UID%3Dreport_user%3BAccessToken%3Dx",
             ),
         )
     ),
@@ -350,12 +378,48 @@ def test_each_refusal_is_said_and_changes_nothing(
     "url",
     [
         "postgresql+psycopg://report_user@db.example.com/sales?sslmode=require",
+        "postgresql+psycopg://report_user@db.example.com/sales?sslmode=verify-full&sslrootcert=x",
         "mssql+pyodbc:///?odbc_connect=DRIVER%3D%7BODBC+Driver+18%7D%3BTrusted_Connection%3Dyes",
+        "mssql+pyodbc://report_user@WH?driver=ODBC+Driver+18&Authentication=ActiveDirectoryPassword",
         "sqlite:////data/orders.db",
     ],
 )
 def test_an_other_url_without_a_password_is_kept(conn, url: str):
     assert change(conn, Act("add", _c("other", url=url))) == ["warehouse is added."]
+
+
+def test_an_other_connection_takes_a_password_secret_and_test_hands_it_over(
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Its user is in the URL and its password a stored secret (spec 5.1): Test gives the SQL
+    program the secret's value in its environment."""
+    env_file = tmp_path / "reports" / ".env"
+    env_file.parent.mkdir()
+    env_file.write_text("WH_PASSWORD=pw-123\n")
+    conn = db.connect(home)
+    try:
+        store.put_stored_secret(
+            conn, Secret("warehouse-password", False, str(env_file), "WH_PASSWORD")
+        )
+        url = "mssql+pymssql://report_user@db.example.com/sales"
+        other = Connection("warehouse", "other", password="warehouse-password", url=url)
+        assert change(conn, Act("add", other)) == ["warehouse is added."]
+        assert store.connections(conn)["warehouse"] == other
+    finally:
+        conn.close()
+    given: list[Mapping[str, str]] = []
+
+    def start(cls: type, command: object, **kwargs: Any) -> None:
+        given.append(kwargs["env"])
+        raise proc.CannotStart("not started in this test")
+
+    monkeypatch.setattr(proc.Child, "start", classmethod(start))
+    assert sql_launch.test(home, "warehouse") == (
+        False,
+        "the SQL program could not be started: not started in this test",
+    )
+    (env,) = given
+    assert env[connections.password_env("warehouse")] == "pw-123"
 
 
 def test_typed_text_is_cleaned(conn):

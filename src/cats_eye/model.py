@@ -119,6 +119,20 @@ class Job:
     on_since: datetime | None = None
     changed_on_page: bool = False  # last changed on the page; never in a jobs file
 
+    def connection_uses(self) -> tuple[tuple[str, str], ...]:
+        """The database connections it uses, as `(name, "export" | "check")`: its export's
+        first, then its query check's."""
+        uses: list[tuple[str, str]] = []
+        if self.sql is not None:
+            uses.append((self.sql.connection, "export"))
+        if self.waits_for is not None and self.waits_for.connection is not None:
+            uses.append((self.waits_for.connection, "check"))
+        return tuple(uses)
+
+    def connection_names(self) -> list[str]:
+        """The names of the database connections it uses, each once: its export's first."""
+        return list(dict.fromkeys(name for name, _ in self.connection_uses()))
+
 
 @dataclass(frozen=True)
 class Run:
