@@ -7,9 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from cats_eye import db, proc, runner, store
-from cats_eye.clock import SystemClock
-from cats_eye.model import Job, Run, RunState, State
+from cats_eye import db, proc, runner, sql_files, store
+from cats_eye.clock import SystemClock, local_zone
+from cats_eye.connections import Connection
+from cats_eye.model import Job, Run, RunState, SqlExport, State
 from cats_eye.stored_secrets import Act, Secret, change
 from tests.builders import job
 from tests.conftest import FakeKeyring, RaisingKeyring
@@ -812,3 +813,112 @@ def test_a_busy_database_during_the_stop_request_check_does_not_end_the_job(home
     monkeypatch.setattr(store, "stop_requested", busy_once)
     code = runner.run(home, run_id, SystemClock(), poll_every=0.05)
     assert code == 0 and stored(home, run_id).state == "succeeded" and len(calls) > 1
+
+
+# ---------------------------------------------------------------- SQL exports
+
+
+def warehouse(home: Path, tmp_path: Path, *, password: str | None = None) -> Path:
+    """A SQLite database with two orders, kept as the connection `warehouse` (its password, if
+    given, the name of a stored secret: SQLite ignores it); the folder the export writes in."""
+    path = tmp_path / "warehouse.db"
+    db_conn = sqlite3.connect(path)
+    db_conn.execute("create table orders (region text, amount numeric)")
+    db_conn.execute("insert into orders values ('north', 10), ('south', 20.5)")
+    db_conn.commit()
+    db_conn.close()
+    conn = db.connect(home)
+    try:
+        c = Connection("warehouse", "sqlite", password=password, database=str(path))
+        store.put_connection(conn, c)  # stored as is: an export only needs to find it
+    finally:
+        conn.close()
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    return folder
+
+
+def export_job(folder: Path, query: str, **settings) -> Job:
+    """The export `Orders export` as the job "a": no command and no folder of its own."""
+    spec = SqlExport("warehouse", query, str(folder), "orders_{date}.csv")
+    return job("a", name="Orders export", command="", folder="", sql=spec, **settings)
+
+
+def export_file(folder: Path) -> Path:
+    """The file an export run due at NOW writes."""
+    return folder / sql_files.file_name("orders_{date}.csv", NOW.astimezone(local_zone()))
+
+
+def test_a_sql_export_runs_as_a_try_and_writes_its_file(home, tmp_path):
+    folder = warehouse(home, tmp_path)
+    run = ran(home, export_job(folder, "select region, amount from orders order by region"))
+    data = output_of(home, run)
+    assert run.state == "succeeded", data
+    assert export_file(folder).exists()
+    assert b"cats-eye: wrote 2 rows and 2 columns to " in data
+
+
+def test_an_exports_password_comes_from_its_connections_secret(
+    home, tmp_path, fake_keyring: FakeKeyring
+):
+    folder = warehouse(home, tmp_path, password="warehouse-password")
+    env_file = tmp_path / "reports" / ".env"
+    env_file.parent.mkdir()
+    env_file.write_text("WAREHOUSE_PASSWORD=pw-123\n")
+    conn = db.connect(home)
+    try:
+        secret = Secret("warehouse-password", False, str(env_file), "WAREHOUSE_PASSWORD")
+        store.put_stored_secret(conn, secret)
+    finally:
+        conn.close()
+    run = ran(home, export_job(folder, "select region from orders"))
+    lines = output_of(home, run).splitlines()
+    assert run.state == "succeeded", lines
+    assert lines[0] == (
+        f"cats-eye: CATS_EYE_DB_PASSWORD_WAREHOUSE comes from the file {env_file}.".encode()
+    )
+    (use,) = uses_of(home)
+    assert (use.env_name, use.secret, use.source) == (
+        "CATS_EYE_DB_PASSWORD_WAREHOUSE",
+        "warehouse-password",
+        "file",
+    )
+
+
+# Rows that come slowly: each one counts to 20,000 (the `n.i` keeps SQLite from counting once).
+SLOW_ROWS = """
+with recursive n(i) as (select 1 union all select i + 1 from n where i < 1000000)
+select i, (
+    with recursive c(j) as (select 1 union all select j + 1 from c where j < 20000 + 0 * n.i)
+    select count(*) from c
+) as work
+from n
+"""
+
+
+def test_a_timed_out_export_leaves_the_earlier_file_and_no_partial(home, tmp_path):
+    folder = warehouse(home, tmp_path)
+    target = export_file(folder)
+    target.write_bytes(b"old")
+    partial = sql_files.partial_path(target)
+    seen: list[bool] = []
+    watching = threading.Event()
+
+    def watch() -> None:  # the partial file must have been there for its removal to count
+        while not watching.is_set():
+            if partial.exists():
+                seen.append(True)
+                return
+            time.sleep(0.02)
+
+    watcher = threading.Thread(target=watch)
+    watcher.start()
+    try:
+        run = ran(home, export_job(folder, SLOW_ROWS, too_long_s=2))
+    finally:
+        watching.set()
+        watcher.join()
+    assert run.state == "timed_out"
+    assert seen, "the export never began its partial file"
+    assert target.read_bytes() == b"old"
+    assert not partial.exists()

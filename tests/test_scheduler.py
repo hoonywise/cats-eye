@@ -20,6 +20,7 @@ import pytest
 
 from cats_eye import alerts, db, jobsfile, proc, rules, scheduler, store
 from cats_eye.clock import FakeClock, to_text
+from cats_eye.connections import Connection
 from cats_eye.model import Change, Check, JobsFile, Request, Run, RunState, State
 from cats_eye.stored_secrets import Secret
 from tests.builders import LA, WED, after, at, job, local
@@ -236,6 +237,46 @@ def test_a_check_is_given_the_jobs_secrets_too(home, tmp_path):
         f"cats-eye: REPORT_TOKEN comes from the file {env_file}.".encode(),
         b"from-file",
     ]
+
+
+def query_checked(home: Path, tmp_path: Path, done: int) -> scheduler.Scheduler:
+    """A scheduler with one job, due now, that waits for `select done from load_log` to say yes
+    on the SQLite connection `warehouse`, where `load_log.done` is `done`."""
+    path = tmp_path / "warehouse.db"
+    db_conn = sqlite3.connect(path)
+    db_conn.execute("create table load_log (done integer)")
+    db_conn.execute("insert into load_log values (?)", (done,))
+    db_conn.commit()
+    db_conn.close()
+    conn = db.connect(home)
+    try:
+        store.put_connection(conn, Connection("warehouse", "sqlite", database=str(path)))
+    finally:
+        conn.close()
+    check = Check("", every_s=1, connection="warehouse", query="select done from load_log")
+    return scheduler_with(
+        home, job("a", command=script("exit_with.py", 0), start=at_now(), waits_for=check)
+    )
+
+
+def check_log_so_far(home: Path) -> bytes:
+    try:
+        return check_log(home)
+    except FileNotFoundError:
+        return b""
+
+
+def test_a_query_check_lets_its_job_start_when_it_says_yes(home, tmp_path):
+    s = query_checked(home, tmp_path, 1)
+    ticking(s, lambda: state_of(home, "a") == "succeeded")
+    assert b'cats-eye: asked "warehouse": yes.' in check_log(home).splitlines()
+
+
+def test_a_query_check_that_says_no_keeps_its_job_waiting(home, tmp_path):
+    s = query_checked(home, tmp_path, 0)
+    said = b'cats-eye: asked "warehouse": not yet, the first value is zero.'
+    ticking(s, lambda: said in check_log_so_far(home).splitlines())
+    assert state_of(home, "a") == "waiting_check"
 
 
 def test_a_check_is_asked_when_the_record_of_its_secrets_cannot_be_written(

@@ -262,3 +262,16 @@ def test_a_line_that_cannot_be_written_leaks_nothing(tmp_path, capsys):
     seen = capsys.readouterr()
     assert "tok-123" not in seen.out + seen.err
     assert "Traceback" not in seen.err
+
+
+def test_sqlalchemy_is_imported_only_by_the_sql_program():
+    modules = "cli, scheduler, runner, doctor, connections, dashboard.app"
+    imports = ", ".join(f"cats_eye.{m}" for m in modules.split(", "))
+    done = subprocess.run(
+        [sys.executable, "-c", f'import sys, {imports}; print("sqlalchemy" in sys.modules)'],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHON_KEYRING_BACKEND": KEYRING_OFF},
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == "False"

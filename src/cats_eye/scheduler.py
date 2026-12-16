@@ -11,7 +11,7 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, tzinfo
@@ -27,11 +27,13 @@ from cats_eye import (
     proc,
     rules,
     secrets,
+    sql_launch,
     store,
     stored_secrets,
     times,
 )
 from cats_eye.clock import Clock, from_text, local_zone, show, to_text
+from cats_eye.connections import Connection
 from cats_eye.model import (
     ACTIVE,
     Alert,
@@ -545,22 +547,31 @@ class Scheduler:
         if job is None or job.waits_for is None:
             self.log.warning("run %s: there is no check to ask", run_id)
             return
+        check = job.waits_for
         folder = paths.output_dir(self.home, run_id)
         folder.mkdir(parents=True, exist_ok=True)
         output = folder / "check.log"
         # The job's stored secrets, as its command gets them (runner._run), said before each ask,
         # never waited for longer than CHECK_LOOKUP_S: the tick must go on. The check is asked
         # whatever becomes of the record and the lines: the rules have already moved its next ask
-        # on by its interval.
+        # on by its interval. A query check looks up only its connection's password, and starts
+        # the SQL program in the data folder.
+        wanted: Mapping[str, str] = job.secrets
+        command: str | Sequence[str] = check.command
+        cwd = job.folder
+        if check.query is not None:
+            wanted = sql_launch.wanted(self._connection(run_id, check.connection or ""))
+            command = sql_launch.args(self.home, "check", str(run_id))
+            cwd = str(self.home)
         found, started = stored_secrets.NOTHING, now
-        if job.secrets:
-            found = stored_secrets.look_up(self.home, job.secrets, within_s=CHECK_LOOKUP_S)
+        if wanted:
+            found = stored_secrets.look_up(self.home, wanted, within_s=CHECK_LOOKUP_S)
             self._say_check_secrets(run_id, job.key, found, now, output)
             started = self.clock.now()  # its CHECK_LIMIT_S counts from here
         try:
             child = proc.Child.start(
-                job.waits_for.command,
-                cwd=job.folder,
+                command,
+                cwd=cwd,
                 env=stored_secrets.environment(os.environ, {**job.env, **found.values}, found.drop),
                 output=output,
             )
@@ -570,6 +581,19 @@ class Scheduler:
             )
             return
         self._checks[run_id] = _CheckGoing(child, now, started)
+
+    def _connection(self, run_id: int, name: str) -> Connection | None:
+        """A query check's connection, or None when there is none of that name or it cannot be
+        read: the SQL program then says so itself. A failure is logged by its kind."""
+        try:
+            return store.connections(self.conn).get(name)
+        except Exception as error:
+            self.log.warning(
+                "run %s: the database connections could not be read (%s)",
+                run_id,
+                type(error).__name__,
+            )
+            return None
 
     def _say_check_secrets(
         self, run_id: int, job_key: str, found: stored_secrets.Found, now: datetime, output: Path
