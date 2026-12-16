@@ -59,6 +59,12 @@ def _run(args: argparse.Namespace) -> int:
     return runner.run(paths.home(str(args.home) if args.home else None), args.run_id, args.clock)
 
 
+def _sql(args: argparse.Namespace) -> int:
+    from cats_eye import sql  # SQLAlchemy loads only for this command
+
+    return sql.main(paths.home(str(args.home) if args.home else None), args.what, args.target)
+
+
 def _setup(args: argparse.Namespace) -> int:
     home = paths.home(str(args.home) if args.home else None)
     code, out = setup_cmd.command(sys.platform, os.environ, sys.executable, home)
@@ -702,6 +708,12 @@ def build_parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run", help="run one try of a run (the scheduler starts this)")
     run.add_argument("run_id", type=int)
     run.set_defaults(func=_run)
+    sql = commands.add_parser(
+        "sql", help="used by cats-eye itself, to run a SQL job or test a connection"
+    )
+    sql.add_argument("what", choices=("export", "check", "test"))
+    sql.add_argument("target")
+    sql.set_defaults(func=_sql)
     commands.add_parser("setup", help="print the keep-alive registration for Windows").set_defaults(
         func=_setup
     )

@@ -1,0 +1,288 @@
+"""The SQL program: `python -m cats_eye --home HOME sql export|check|test TARGET`.
+
+The runner starts `export` and `check` for a run, and the command line starts `test` for a
+connection. It is the only module that imports SQLAlchemy at module level. It reads its run and
+connection from the database and the password from its environment, as `password_env(name)`.
+
+Every line it writes has the password's text replaced with `***`. Rows go only into the export
+file: a check says the kind of answer, never the value. Nothing is committed: every connection is
+rolled back and closed."""
+
+import os
+import sqlite3
+import sys
+import time
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import TextIO
+
+import sqlalchemy
+from sqlalchemy import exc
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.pool import NullPool
+
+from cats_eye import clock, db, sql_files, store
+from cats_eye.connections import PORTS, Connection, describe, password_env
+from cats_eye.model import Job, Run
+
+BATCH = 1000
+
+
+def clean_query(text: str) -> str:
+    """The text as the driver gets it: stripped, without one trailing `;`."""
+    text = text.strip()
+    if text.endswith(";"):
+        text = text[:-1]
+    return text.strip()
+
+
+def passes(value: object) -> str | None:
+    """None when the value is a real one; otherwise the reason word."""
+    read = getattr(value, "read", None)
+    if callable(read):
+        value = read()
+    if value is None:
+        return "is NULL"
+    if isinstance(value, str | bytes) and not value.strip():
+        return "is empty"
+    if value is False:
+        return "is false"
+    if isinstance(value, int | float) and not isinstance(value, bool) and value == 0:
+        return "is zero"
+    if not isinstance(value, bool | int | float | str | bytes) and _is_zero(value):
+        return "is zero"
+    return None
+
+
+def _is_zero(value: object) -> bool:
+    try:
+        return bool(value == 0)  # a Decimal
+    except Exception:
+        return False
+
+
+def engine_for(c: Connection, password: str | None) -> sqlalchemy.Engine:
+    """The engine for the connection. It makes no connection until it is used, and keeps none."""
+    if c.kind == "sqlite":
+        database = c.database or ""
+
+        def creator() -> sqlite3.Connection:
+            return sqlite3.connect(Path(database).as_uri() + "?mode=ro", uri=True)
+
+        return sqlalchemy.create_engine("sqlite://", creator=creator, poolclass=NullPool)
+    if c.kind == "other":
+        url = make_url(c.url or "")
+        if password:
+            url = url.set(password=password)
+        return sqlalchemy.create_engine(url, poolclass=NullPool)
+    if c.kind == "oracle":
+        if c.tns is not None:
+            url = URL.create("oracle+oracledb", username=c.user, password=password, host=c.tns)
+            args = {"config_dir": c.tns_folder} if c.tns_folder else {}
+            return sqlalchemy.create_engine(url, connect_args=args, poolclass=NullPool)
+        url = URL.create(
+            "oracle+oracledb",
+            username=c.user,
+            password=password,
+            host=c.server,
+            port=c.port or PORTS["oracle"],
+            query={"service_name": c.database or ""},
+        )
+        return sqlalchemy.create_engine(url, poolclass=NullPool)
+    driver = {"postgresql": "postgresql+psycopg", "mysql": "mysql+pymysql"}[c.kind]
+    url = URL.create(
+        driver,
+        username=c.user,
+        password=password,
+        host=c.server,
+        port=c.port or PORTS[c.kind],
+        database=c.database,
+    )
+    return sqlalchemy.create_engine(url, poolclass=NullPool)
+
+
+class _Lines:
+    """Writes lines to `out`, with the password's text replaced by `***`."""
+
+    def __init__(self, out: TextIO, password: str | None) -> None:
+        self._out = out
+        self._password = password
+
+    def __call__(self, text: str) -> None:
+        if self._password:
+            text = text.replace(self._password, "***")
+        self._out.write(f"cats-eye: {text}\n")
+        self._out.flush()
+
+
+def _reason(error: Exception) -> str:
+    if isinstance(error, ModuleNotFoundError):
+        module = error.name or "the driver"
+        return (
+            f"the driver {module} is not installed in cats-eye's Python; "
+            f'install it with: "{sys.executable}" -m pip install {module}'
+        )
+    if isinstance(error, exc.NoSuchModuleError):
+        drivername = str(error).rsplit(":", 1)[-1].strip()
+        return f"SQLAlchemy does not know the kind of database in the URL ({drivername})"
+    if isinstance(error, exc.DBAPIError):
+        return f"the database said: {error.orig}"
+    if isinstance(error, sql_files.WriteFailed):
+        return str(error)
+    return f"it failed: {type(error).__name__}: {error}"
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n:,} {noun}" if n == 1 else f"{n:,} {noun}s"
+
+
+def _connection_of(home: Path, name: str) -> Connection | None:
+    conn = db.connect(home)
+    try:
+        return store.connections(conn).get(name)
+    finally:
+        conn.close()
+
+
+def _run_and_job(home: Path, run_id: int) -> tuple[Run, Job] | None:
+    conn = db.connect(home)
+    try:
+        run = store.get_run(conn, run_id)
+        job = None if run is None else store.jobs(conn).get(run.job_key)
+    finally:
+        conn.close()
+    return None if run is None or job is None else (run, job)
+
+
+def _ask[T](
+    c: Connection,
+    out: TextIO,
+    environ: Mapping[str, str],
+    work: Callable[[_Lines, sqlalchemy.Connection], T],
+    *,
+    announce: bool = False,
+    failed: Callable[[_Lines, str], None] | None = None,
+) -> T | None:
+    """Connect, call `work(line, connection)`, and always roll back and close. None when it
+    failed: the reason has then been said."""
+    password = environ.get(password_env(c.name)) or None
+    line = _Lines(out, password)
+    engine = None
+    try:
+        engine = engine_for(c, password)
+        if announce:
+            line(f'connecting to "{c.name}" ({describe(c)}).')
+        with engine.connect() as connection:
+            try:
+                return work(line, connection)
+            finally:
+                connection.rollback()
+    except Exception as error:
+        reason = _reason(error)
+        if failed is None:
+            line(f"{reason}.")
+        else:
+            failed(line, reason)
+        return None
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+
+def export(home: Path, run_id: int, out: TextIO, environ: Mapping[str, str]) -> int:
+    found = _run_and_job(home, run_id)
+    if found is None or found[1].sql is None:
+        _Lines(out, None)(f"run {run_id} is not a SQL export.")
+        return 1
+    run, job = found
+    spec = job.sql
+    assert spec is not None
+    c = _connection_of(home, spec.connection)
+    if c is None:
+        _Lines(out, None)(f'there is no database connection "{spec.connection}" here.')
+        return 1
+    path = Path(spec.folder) / sql_files.file_name(
+        spec.file, run.due_at.astimezone(clock.local_zone())
+    )
+    started = time.monotonic()
+
+    def work(line: _Lines, connection: sqlalchemy.Connection) -> bool:
+        result = connection.execution_options(stream_results=True).exec_driver_sql(
+            clean_query(spec.query)
+        )
+        if not result.returns_rows:
+            line("the statement gives no rows to save; a SQL export needs a query.")
+            return False
+        columns = list(result.keys())
+        rows = sql_files.write(path, columns, iter(lambda: result.fetchmany(BATCH), []))
+        seconds = time.monotonic() - started
+        line(
+            f"wrote {_count(rows, 'row')} and {_count(len(columns), 'column')} "
+            f"to {path} in {seconds:.1f} s."
+        )
+        return True
+
+    return 0 if _ask(c, out, environ, work, announce=True) else 1
+
+
+def check(home: Path, run_id: int, out: TextIO, environ: Mapping[str, str]) -> int:
+    found = _run_and_job(home, run_id)
+    if found is None or found[1].waits_for is None or found[1].waits_for.query is None:
+        _Lines(out, None)(f"run {run_id} has no query to ask.")
+        return 1
+    waits = found[1].waits_for
+    name = waits.connection or ""
+    c = _connection_of(home, name)
+    if c is None:
+        _Lines(out, None)(f'there is no database connection "{name}" here.')
+        return 1
+    query = waits.query or ""
+
+    def work(line: _Lines, connection: sqlalchemy.Connection) -> bool:
+        row = (
+            connection.execution_options(stream_results=True)
+            .exec_driver_sql(clean_query(query))
+            .first()
+        )
+        if row is None:
+            line(f'asked "{name}": not yet, no rows.')
+            return False
+        word = passes(row[0])
+        if word is not None:
+            line(f'asked "{name}": not yet, the first value {word}.')
+            return False
+        line(f'asked "{name}": yes.')
+        return True
+
+    def failed(line: _Lines, reason: str) -> None:
+        line(f'asked "{name}": not yet: {reason}.')
+
+    return 0 if _ask(c, out, environ, work, failed=failed) else 1
+
+
+def test(home: Path, name: str, out: TextIO, environ: Mapping[str, str]) -> int:
+    c = _connection_of(home, name)
+    if c is None:
+        _Lines(out, None)(f'there is no database connection "{name}" here.')
+        return 1
+    started = time.monotonic()
+
+    def work(line: _Lines, connection: sqlalchemy.Connection) -> bool:
+        seconds = time.monotonic() - started
+        who = "" if c.user is None else f" as {c.user}"
+        line(f'connected to "{name}"{who} in {seconds:.1f} s.')
+        return True
+
+    return 0 if _ask(c, out, environ, work) else 1
+
+
+def main(home: Path, what: str, target: str) -> int:
+    if what == "test":
+        return test(home, target, sys.stdout, os.environ)
+    try:
+        run_id = int(target)
+    except ValueError:
+        _Lines(sys.stdout, None)(f'"{target}" is not a run number.')
+        return 1
+    do = export if what == "export" else check
+    return do(home, run_id, sys.stdout, os.environ)
