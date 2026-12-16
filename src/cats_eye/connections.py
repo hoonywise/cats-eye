@@ -1,0 +1,245 @@
+"""Database connections: what each one is, and changing them.
+
+A connection has a name and a definition: the kind of database, where it is and who connects. The
+database holds the definition as JSON. Its password is the name of a stored secret, never a value:
+the value reaches the SQL program only in its environment, as `password_env(name)`.
+
+The command line changes them only through `change`, and says first what it will do with
+`preview`. This module does not import SQLAlchemy at module level: only `cats_eye.sql` does, and
+`_url_problem` for an Other URL."""
+
+import sqlite3
+from collections.abc import Mapping
+from dataclasses import dataclass, fields, replace
+from typing import Any
+
+from cats_eye import db, store
+from cats_eye.model import SECRET_NAME
+from cats_eye.paths import is_full
+from cats_eye.stored_secrets import clean_path
+
+KINDS = ("oracle", "postgresql", "mysql", "sqlite", "other")
+KIND_WORDS = {
+    "oracle": "Oracle",
+    "postgresql": "PostgreSQL",
+    "mysql": "MySQL",
+    "sqlite": "SQLite",
+    "other": "Other",
+}
+DRIVERS = {"oracle": "oracledb", "postgresql": "psycopg", "mysql": "pymysql"}
+PORTS = {"oracle": 1521, "postgresql": 5432, "mysql": 3306}
+
+_ACTS = ("add", "change", "remove")
+_NAME = SECRET_NAME  # a connection's name is spelled like a stored secret's
+_BAD_NAME = (
+    "a database connection's name uses lowercase letters, digits and single hyphens, like warehouse"
+)
+# The fields each kind uses, besides its name and kind; in the order a refusal looks at them.
+_USES: dict[str, tuple[str, ...]] = {
+    "oracle": ("user", "password", "server", "port", "database", "tns", "tns_folder"),
+    "postgresql": ("user", "password", "server", "port", "database"),
+    "mysql": ("user", "password", "server", "port", "database"),
+    "sqlite": ("database",),
+    "other": ("url",),
+}
+_CHECKED = ("url", "tns", "tns_folder", "server", "port", "database", "user", "password")
+
+
+@dataclass(frozen=True)
+class Connection:
+    """A database connection. `password` is a stored secret's name. `database` is Oracle's
+    service name, PostgreSQL's and MySQL's database, or SQLite's file path."""
+
+    name: str
+    kind: str
+    user: str | None = None
+    password: str | None = None
+    server: str | None = None
+    port: int | None = None
+    database: str | None = None
+    tns: str | None = None
+    tns_folder: str | None = None
+    url: str | None = None
+
+
+@dataclass(frozen=True)
+class Act:
+    """A change to a connection. `kind` is "add", "change" (which replaces the whole definition)
+    or "remove" (which uses only the name). The connection is as it was typed: it is cleaned
+    before use."""
+
+    kind: str
+    connection: Connection
+
+
+class Refused(Exception):
+    """The act was not done. The text is the reason."""
+
+
+def to_spec(c: Connection) -> dict[str, Any]:
+    """The definition as it is kept: every field but the name that is not None."""
+    return {
+        f.name: getattr(c, f.name)
+        for f in fields(c)
+        if f.name != "name" and getattr(c, f.name) is not None
+    }
+
+
+def from_spec(name: str, spec: Mapping[str, Any]) -> Connection:
+    known = {f.name for f in fields(Connection)} - {"name"}
+    return Connection(name, **{key: value for key, value in spec.items() if key in known})
+
+
+def describe(c: Connection) -> str:
+    """Where it is and who connects, in a line: `Oracle, db.example.com:1521/WH, as report_user`."""
+    words = KIND_WORDS[c.kind]
+    if c.kind == "sqlite":
+        where = f"{words}, {c.database}"
+    elif c.kind == "other":
+        where = f"{words}, {c.url}"
+    elif c.tns is not None:
+        where = f"{words}, TNS name {c.tns}"
+        if c.tns_folder is not None:
+            where += f" in {c.tns_folder}"
+    else:
+        where = f"{words}, {c.server}:{c.port or PORTS[c.kind]}/{c.database}"
+    return where if c.user is None else f"{where}, as {c.user}"
+
+
+def password_env(name: str) -> str:
+    """The environment name the SQL program reads the connection's password in."""
+    return "CATS_EYE_DB_PASSWORD_" + name.upper().replace("-", "_")
+
+
+def used_by(conn: sqlite3.Connection, name: str) -> list[tuple[str, str]]:
+    """The jobs that use the connection, as `(job name, "export" | "check")`: in order of name,
+    a job's export before its check."""
+    users: list[tuple[str, str]] = []
+    for job in store.jobs(conn).values():
+        if job.sql is not None and job.sql.connection == name:
+            users.append((job.name, "export"))
+        if job.waits_for is not None and job.waits_for.connection == name:
+            users.append((job.name, "check"))
+    return users
+
+
+def preview(conn: sqlite3.Connection, act: Act) -> list[str]:
+    """The lines saying what the act would do, or `Refused`. It writes nothing."""
+    with store.one_reading(conn):
+        return [_plan(conn, act)[1]]
+
+
+def change(conn: sqlite3.Connection, act: Act) -> list[str]:
+    """Do the act and give the lines saying what was done, or raise `Refused`. It is planned and
+    written in one transaction, so a refusal changes nothing."""
+    with db.transaction(conn):
+        after, _will, done = _plan(conn, act)
+        if after is None:
+            store.delete_connection(conn, act.connection.name)
+        else:
+            store.put_connection(conn, after)
+    return [done]
+
+
+def _plan(conn: sqlite3.Connection, act: Act) -> tuple[Connection | None, str, str]:
+    """The connection as it will be kept (None: removed), and the lines before and after."""
+    if act.kind not in _ACTS:
+        raise ValueError(f"no such act on a database connection: {act.kind!r}")
+    name = act.connection.name
+    if not _NAME.fullmatch(name):
+        raise Refused(_BAD_NAME)
+    exists = name in store.connections(conn)
+    if act.kind == "remove":
+        if not exists:
+            raise Refused(f'there is no database connection "{name}"')
+        users = list(dict.fromkeys(job for job, _how in used_by(conn, name)))
+        if len(users) == 1:
+            raise Refused(f'"{name}" is used by {users[0]}; change that job first')
+        if users:
+            raise Refused(f'"{name}" is used by {", ".join(users)}; change those jobs first')
+        return None, f"{name} will be removed.", f"{name} is removed."
+    cleaned = _clean(act.connection)
+    _check(conn, cleaned)
+    if act.kind == "add":
+        if exists:
+            raise Refused(f'there is already a database connection "{name}"')
+        return cleaned, f"{name} will be added: {describe(cleaned)}.", f"{name} is added."
+    if not exists:
+        raise Refused(f'there is no database connection "{name}"')
+    return cleaned, f"{name} will become: {describe(cleaned)}.", f"{name} is changed."
+
+
+def _text(typed: str | None) -> str | None:
+    return None if typed is None else typed.strip() or None
+
+
+def _clean(c: Connection) -> Connection:
+    """Every text field without the spaces around it (an empty one is None); a path without the
+    quotes around it as well."""
+    c = replace(
+        c,
+        kind=c.kind.strip(),
+        user=_text(c.user),
+        password=_text(c.password),
+        server=_text(c.server),
+        database=_text(c.database),
+        tns=_text(c.tns),
+        tns_folder=_text(c.tns_folder),
+        url=_text(c.url),
+    )
+    if c.kind == "sqlite" and c.database is not None:
+        c = replace(c, database=_text(clean_path(c.database)))
+    if c.tns_folder is not None:
+        c = replace(c, tns_folder=_text(clean_path(c.tns_folder)))
+    return c
+
+
+def _check(conn: sqlite3.Connection, c: Connection) -> None:
+    """Raise `Refused` with the first reason the definition cannot be kept."""
+    if c.kind not in KINDS:
+        raise Refused(f"the kind must be one of {', '.join(KINDS)}")
+    words = KIND_WORDS[c.kind]
+    for field in _CHECKED:
+        if getattr(c, field) is not None and field not in _USES[c.kind]:
+            raise Refused(f"{field.replace('_', ' ')} is not used by a {words} connection")
+    if c.kind == "oracle":
+        if (c.tns is None) == (c.server is None):
+            raise Refused(
+                "an Oracle connection needs a TNS name, or a server and a service name, not both"
+            )
+        if c.tns is None and c.database is None:
+            raise Refused("an Oracle connection by server needs a service name")
+        if c.tns_folder is not None:
+            if c.tns is None:
+                raise Refused("a TNS folder goes with a TNS name")
+            if not is_full(c.tns_folder):
+                raise Refused("the TNS folder must be given as a full path")
+    elif c.kind in ("postgresql", "mysql"):
+        if c.server is None or c.database is None:
+            raise Refused(f"a {words} connection needs a server and a database")
+    elif c.kind == "sqlite":
+        if c.database is None or not is_full(c.database):
+            raise Refused("a SQLite connection needs the full path of its file")
+    else:
+        if c.url is None:
+            raise Refused("an Other connection needs a SQLAlchemy URL")
+        _check_url(c.url)
+    if c.port is not None and not 1 <= c.port <= 65535:
+        raise Refused("the port must be a whole number from 1 to 65535")
+    if c.password is not None:
+        if not _NAME.fullmatch(c.password):
+            raise Refused("the password must name a stored secret, like warehouse-password")
+        if c.password not in store.stored_secrets(conn):
+            raise Refused(f'there is no stored secret "{c.password}" here')
+
+
+def _check_url(url: str) -> None:
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ArgumentError
+
+    try:
+        parsed = make_url(url)
+    except ArgumentError:
+        raise Refused("the URL cannot be read as a SQLAlchemy URL") from None
+    if parsed.password is not None:
+        raise Refused("keep the password as a stored secret, not in the URL")

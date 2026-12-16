@@ -358,6 +358,18 @@ def _jobs_load(args: argparse.Namespace) -> int:
                         f'Warning: {job.name} refers to the stored secret "{secret}", '
                         "which is not set up here."
                     )
+        connected = store.connections(conn)
+        for job in parsed.jobs.values():
+            named = (
+                job.sql.connection if job.sql else None,
+                job.waits_for and job.waits_for.connection,
+            )
+            for connection in dict.fromkeys(n for n in named if n is not None):
+                if connection not in connected:
+                    print(
+                        f'Warning: {job.name} uses the database connection "{connection}", '
+                        "which is not set up here."
+                    )
         # Only the rules know whether the file would undo a change made on the page; ask them now,
         # so a file they refuse is refused in their words even when the scheduler does not answer.
         now = args.clock.now()

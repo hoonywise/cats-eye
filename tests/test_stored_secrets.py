@@ -11,6 +11,7 @@ import pytest
 
 from cats_eye import db, secret_files, secrets, store, stored_secrets
 from cats_eye.clock import utc
+from cats_eye.connections import Connection
 from cats_eye.model import Job, State
 from cats_eye.secret_files import FileProblem
 from cats_eye.stored_secrets import (
@@ -1012,3 +1013,21 @@ def test_the_file_state_of_an_unexpected_error_is_its_kind_only(monkeypatch: pyt
     monkeypatch.setattr(secret_files, "read", broken)
     state = stored_secrets.file_state(Secret("report-token", False, ENV_FILE, "TOKEN"))
     assert state == "the file cannot be read: RecursionError"
+
+
+def test_a_secret_a_connection_names_cannot_be_removed(home: Path):
+    conn = conn_for(home)
+    store.put_stored_secret(conn, Secret("report-token", False, ENV_FILE, "TOKEN"))
+    store.put_connection(conn, Connection("warehouse", "oracle", password="report-token", tns="WH"))
+    with pytest.raises(Refused) as caught:
+        change(conn, Act("remove", "report-token"))
+    assert _reason(caught) == (
+        '"report-token" is the password of warehouse; change that connection first'
+    )
+    store.put_connection(conn, Connection("analytics", "oracle", password="report-token", tns="AN"))
+    with pytest.raises(Refused) as caught:
+        change(conn, Act("remove", "report-token"))
+    assert _reason(caught) == (
+        '"report-token" is the password of analytics, warehouse; change those connections first'
+    )
+    assert "report-token" in store.stored_secrets(conn)

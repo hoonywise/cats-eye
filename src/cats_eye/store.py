@@ -32,6 +32,7 @@ from cats_eye.model import (
 )
 
 if TYPE_CHECKING:  # stored_secrets imports this module, so `Secret` is imported where it is used
+    from cats_eye.connections import Connection
     from cats_eye.stored_secrets import Given, Secret
 
 _log = logging.getLogger("cats_eye.scheduler")  # clean_up runs in the scheduler, so its log
@@ -196,6 +197,35 @@ def put_stored_secret(conn: sqlite3.Connection, secret: "Secret") -> None:
 def delete_stored_secret(conn: sqlite3.Connection, name: str) -> None:
     with db.transaction(conn):
         conn.execute("DELETE FROM stored_secrets WHERE name = ?", (name,))
+
+
+# ---------------------------------------------------------------- database connections
+
+
+def connections(conn: sqlite3.Connection) -> "dict[str, Connection]":
+    """The database connections, in order of name. A password is never in the database: only the
+    name of a stored secret."""
+    from cats_eye.connections import from_spec
+
+    rows = conn.execute("SELECT name, spec FROM connections ORDER BY name").fetchall()
+    return {row["name"]: from_spec(row["name"], json.loads(row["spec"])) for row in rows}
+
+
+def put_connection(conn: sqlite3.Connection, c: "Connection") -> None:
+    """Add the connection, or replace the one of that name."""
+    from cats_eye.connections import to_spec
+
+    with db.transaction(conn):
+        conn.execute(
+            "INSERT INTO connections (name, spec) VALUES (?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET spec = excluded.spec",
+            (c.name, json.dumps(to_spec(c))),
+        )
+
+
+def delete_connection(conn: sqlite3.Connection, name: str) -> None:
+    with db.transaction(conn):
+        conn.execute("DELETE FROM connections WHERE name = ?", (name,))
 
 
 @dataclass(frozen=True)

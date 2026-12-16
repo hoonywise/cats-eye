@@ -231,12 +231,20 @@ def _set(act: Act, before: Secret | None) -> _Plan:
 
 
 def _refuse_if_used(conn: sqlite3.Connection, name: str) -> None:
-    """Refused while a job names the secret: the jobs named, in order of name."""
+    """Refused while a job or a database connection names the secret: those named, in order of
+    name, the jobs first."""
     users = [job.name for job in store.jobs(conn).values() if name in job.secrets.values()]
     if len(users) == 1:
         raise Refused(f'"{name}" is used by {users[0]}; change that job first')
     if users:
         raise Refused(f'"{name}" is used by {", ".join(users)}; change those jobs first')
+    named = [c.name for c in store.connections(conn).values() if c.password == name]
+    if len(named) == 1:
+        raise Refused(f'"{name}" is the password of {named[0]}; change that connection first')
+    if named:
+        raise Refused(
+            f'"{name}" is the password of {", ".join(named)}; change those connections first'
+        )
 
 
 def _value(typed: str) -> str:

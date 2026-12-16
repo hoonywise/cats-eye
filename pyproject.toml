@@ -7,7 +7,7 @@ name = "cats-eye"
 dynamic = ["version"]
 description = "A small job scheduler for one PC, with a forecast of the day."
 requires-python = ">=3.12"
-dependencies = ["keyring>=25", "tzlocal>=5", "tzdata", "flask>=3.1", "waitress>=3.0"]
+dependencies = ["keyring>=25", "tzlocal>=5", "tzdata", "flask>=3.1", "waitress>=3.0", "sqlalchemy>=2.1"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
