@@ -48,12 +48,13 @@ def set_up(
     *,
     export: bool = True,
     connection: Connection | None = None,
+    folder: Path | None = None,
 ) -> tuple[Path, int]:
     """A data folder with the connection `warehouse` (SQLite, on the orders database unless one is
     given), a job running the query as an export or as a check, and a run of it due at 2026-12-16
     12:00 UTC. The home and the run's id."""
     home = tmp_path / "home"
-    folder = tmp_path / "out"
+    folder = folder or tmp_path / "out"
     folder.mkdir(parents=True, exist_ok=True)
     c = connection or Connection("warehouse", "sqlite", database=str(orders_db(tmp_path)))
     if export:
@@ -480,6 +481,23 @@ def test_a_missing_folder_fails_before_connecting(tmp_path, monkeypatch):
         1,
         f"cats-eye: the folder does not exist: {folder}.\n",
     )
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0, reason="needs folder permissions that bind"
+)
+def test_a_folder_inside_one_that_cannot_be_entered_is_said_as_missing(tmp_path):
+    """A folder that cannot be looked at is said by its name, as a missing one is, never as a
+    traceback: Path.is_dir raises PermissionError there, where os.path.isdir answers False."""
+    locked = tmp_path / "locked"
+    inner = locked / "out"
+    home, run_id = set_up(tmp_path, "select region from orders", folder=inner)
+    locked.chmod(0)
+    try:
+        answer = do(sql.export, home, run_id)
+    finally:
+        locked.chmod(0o700)
+    assert answer == (1, f"cats-eye: the folder does not exist: {inner}.\n")
 
 
 PASSWORD = "pw-123"

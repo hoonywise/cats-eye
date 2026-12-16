@@ -240,7 +240,9 @@ def export(home: Path, run_id: int, out: TextIO, environ: Mapping[str, str]) -> 
         _Lines(out, None)(f'there is no database connection "{spec.connection}" here.')
         return 1
     folder = Path(spec.folder)
-    if not folder.is_dir():  # said before connecting, as the write would say it
+    # Said before connecting, as the write would say it. os.path.isdir, not Path.is_dir: that
+    # raises PermissionError inside a folder that cannot be entered, rather than answering False.
+    if not os.path.isdir(folder):
         _Lines(out, environ.get(password_env(c.name)) or None)(
             f"the folder does not exist: {folder}."
         )
