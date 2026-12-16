@@ -65,3 +65,42 @@ def test_test_says_a_missing_file(home: Path, tmp_path: Path):
     code, out = run_cli(home, "connections", "test", "warehouse")
     assert code == 1
     assert out.strip()
+
+
+def test_change_says_it_is_changed(home: Path, tmp_path: Path):
+    _sqlite(home, tmp_path)
+    moved = tmp_path / "moved.db"
+    assert run_cli(
+        home, "connections", "change", "warehouse", "--kind", "sqlite", "--database", str(moved)
+    ) == (0, "warehouse is changed.\n")
+    code, out = run_cli(home, "connections", "list")
+    assert code == 0 and out.startswith(f"warehouse: SQLite, {moved}\n")
+
+
+def file_only_password(home: Path, tmp_path: Path) -> Path:
+    """The stored secret warehouse-password, read only from a file that is not there, so no
+    password store is touched; the file."""
+    missing = tmp_path / "reports" / ".env"
+    conn = db.connect(home)
+    try:
+        secret = stored_secrets.Secret("warehouse-password", False, str(missing), "WH_PASSWORD")
+        store.put_stored_secret(conn, secret)
+    finally:
+        conn.close()
+    return missing
+
+
+def test_test_says_the_password_secret_gave_no_value(home: Path, tmp_path: Path):
+    """Said before the SQL program is started: a sign-in that fails for want of a password
+    would hide why."""
+    missing = file_only_password(home, tmp_path)
+    code, _ = run_cli(
+        home,
+        *("connections", "add", "warehouse", "--kind", "oracle", "--tns", "WH"),
+        *("--user", "report_user", "--password-secret", "warehouse-password"),
+    )
+    assert code == 0
+    assert run_cli(home, "connections", "test", "warehouse") == (
+        1,
+        f"the stored secret warehouse-password gave no value: the file {missing} is not there\n",
+    )

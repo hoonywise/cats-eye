@@ -10,7 +10,11 @@ from pathlib import Path
 
 from cats_eye import db, paths, proc, store, stored_secrets
 from cats_eye.connections import Connection, password_env
-from cats_eye.stored_secrets import Found
+from cats_eye.stored_secrets import NONE, UNKNOWN, Found
+
+# Never taken from a job's plain values: a connection's TNS folder is its own, else cats-eye's own
+# TNS_ADMIN, so Test and doctor find a TNS name as the jobs do (designer's call 18).
+TNS_ADMIN = "TNS_ADMIN"
 
 
 def args(home: Path, *what: str) -> list[str]:
@@ -33,9 +37,10 @@ def environment(
     then its password from its stored secret) and the names to take out of the environment it
     inherits. Its password's name comes only from that secret (stage 3 spec 5.4): not from the
     job's values, nor from the account, even when the connection names no password or is not
-    there. Any case of that name, as Windows does not tell them apart."""
+    there. Nor is TNS_ADMIN taken from the job's values: the one it inherits, cats-eye's own,
+    is kept. Any case of either name, as Windows does not tell them apart."""
     key = password_env(name)
-    add = {k: v for k, v in env.items() if k.upper() != key}
+    add = {k: v for k, v in env.items() if k.upper() not in (key, TNS_ADMIN)}
     add.update(found.values)
     drop = found.drop if key in found.values else (*found.drop, key)
     return add, drop
@@ -43,14 +48,18 @@ def environment(
 
 def test(home: Path, name: str, *, within_s: float = 30.0) -> tuple[bool, str]:
     """Test the connection `name` as an export or a check would reach it: the SQL program is
-    started with the password from its stored secret, and its last line is the sentence. Whether
-    it connected, and the sentence."""
+    started with the password from its stored secret, and its last line is the sentence. A
+    password's stored secret that gives no value is said instead, and nothing is started: a
+    sign-in refused for want of it would hide why. Whether it connected, and the sentence."""
     conn = db.connect(home)
     try:
         c = store.connections(conn).get(name)
     finally:
         conn.close()
     found = stored_secrets.look_up(home, wanted(c), within_s=10)
+    for given in found.given:
+        if given.source in (NONE, UNKNOWN):
+            return False, f"the stored secret {given.secret} gave no value: {given.reason}"
     add, drop = environment(name, {}, found)
     logs = paths.logs_dir(home)
     logs.mkdir(parents=True, exist_ok=True)
@@ -73,7 +82,10 @@ def test(home: Path, name: str, *, within_s: float = 30.0) -> tuple[bool, str]:
             time.sleep(0.05)
         text = output.read_text(encoding="utf-8", errors="replace")
     finally:
-        output.unlink(missing_ok=True)
+        try:
+            output.unlink(missing_ok=True)
+        except OSError:  # Windows can hold it for a moment after the program ends
+            pass
     lines = [line for line in text.splitlines() if line.strip()]
     sentence = lines[-1] if lines else "the SQL program said nothing"
     sentence = sentence.removeprefix("cats-eye: ").removesuffix(".")

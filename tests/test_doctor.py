@@ -751,3 +751,26 @@ def test_doctor_says_nothing_of_connections_when_there_are_none(
 ) -> None:
     saved(home, World(job("a"), start=local(7))).close()
     assert connection_lines(home) == []
+
+
+def test_doctor_warns_of_a_connection_whose_password_secret_gives_no_value(
+    home: Path, tmp_path: Path, fake_keyring: FakeKeyring
+) -> None:
+    from cats_eye.connections import Connection
+    from cats_eye.stored_secrets import Secret
+
+    missing = tmp_path / "reports" / ".env"
+    conn = saved(home, World(job("a"), start=local(7)))
+    store.put_stored_secret(conn, Secret("warehouse-password", False, str(missing), "WH_PASSWORD"))
+    c = Connection(
+        "warehouse", "oracle", user="report_user", password="warehouse-password", tns="WH"
+    )
+    store.put_connection(conn, c)
+    conn.close()
+    assert connection_lines(home) == [
+        doctor.Result(
+            "warn",
+            "Database connection warehouse: the stored secret warehouse-password gave no value: "
+            f"the file {missing} is not there",
+        )
+    ]

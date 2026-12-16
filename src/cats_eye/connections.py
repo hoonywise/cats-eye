@@ -6,8 +6,9 @@ the value reaches the SQL program only in its environment, as `password_env(name
 
 The command line changes them only through `change`, and says first what it will do with
 `preview`. This module does not import SQLAlchemy at module level: only `cats_eye.sql` does, and
-`_url_problem` for an Other URL."""
+`_check_url` for an Other URL."""
 
+import re
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass, fields, replace
@@ -43,6 +44,10 @@ _USES: dict[str, tuple[str, ...]] = {
     "other": ("url",),
 }
 _CHECKED = ("url", "tns", "tns_folder", "server", "port", "database", "user", "password")
+# A password in an Other URL's query: a key of its own, or a key inside an ODBC connection string.
+_PASSWORD_KEYS = frozenset({"password", "pwd"})
+_ODBC_PASSWORD = re.compile(r"(?:^|;)\s*(?:pwd|password)\s*=", re.IGNORECASE)
+_NO_PASSWORD_IN_URL = "keep the password as a stored secret, not in the URL"
 
 
 @dataclass(frozen=True)
@@ -88,6 +93,12 @@ def to_spec(c: Connection) -> dict[str, Any]:
 def from_spec(name: str, spec: Mapping[str, Any]) -> Connection:
     known = {f.name for f in fields(Connection)} - {"name"}
     return Connection(name, **{key: value for key, value in spec.items() if key in known})
+
+
+def a_kind(kind: str) -> str:
+    """The kind's word after "a" or "an", as it is said: "an Oracle", "a SQLite"."""
+    words = KIND_WORDS[kind]
+    return f"an {words}" if kind in ("oracle", "other") else f"a {words}"
 
 
 def describe(c: Connection) -> str:
@@ -198,10 +209,9 @@ def _check(conn: sqlite3.Connection, c: Connection) -> None:
     """Raise `Refused` with the first reason the definition cannot be kept."""
     if c.kind not in KINDS:
         raise Refused(f"the kind must be one of {', '.join(KINDS)}")
-    words = KIND_WORDS[c.kind]
     for field in _CHECKED:
         if getattr(c, field) is not None and field not in _USES[c.kind]:
-            raise Refused(f"{field.replace('_', ' ')} is not used by a {words} connection")
+            raise Refused(f"{field.replace('_', ' ')} is not used by {a_kind(c.kind)} connection")
     if c.kind == "oracle":
         if (c.tns is None) == (c.server is None):
             raise Refused(
@@ -216,7 +226,7 @@ def _check(conn: sqlite3.Connection, c: Connection) -> None:
                 raise Refused("the TNS folder must be given as a full path")
     elif c.kind in ("postgresql", "mysql"):
         if c.server is None or c.database is None:
-            raise Refused(f"a {words} connection needs a server and a database")
+            raise Refused(f"{a_kind(c.kind)} connection needs a server and a database")
     elif c.kind == "sqlite":
         if c.database is None or not is_full(c.database):
             raise Refused("a SQLite connection needs the full path of its file")
@@ -234,6 +244,8 @@ def _check(conn: sqlite3.Connection, c: Connection) -> None:
 
 
 def _check_url(url: str) -> None:
+    """Refused when the URL cannot be read, or holds a password: after the user, as a `password`
+    or `pwd` key of its query (any case), or as `PWD=` in its `odbc_connect` string."""
     from sqlalchemy.engine import make_url
     from sqlalchemy.exc import ArgumentError
 
@@ -242,4 +254,10 @@ def _check_url(url: str) -> None:
     except ArgumentError:
         raise Refused("the URL cannot be read as a SQLAlchemy URL") from None
     if parsed.password is not None:
-        raise Refused("keep the password as a stored secret, not in the URL")
+        raise Refused(_NO_PASSWORD_IN_URL)
+    for key, given in parsed.query.items():
+        values = (given,) if isinstance(given, str) else given
+        if key.lower() in _PASSWORD_KEYS:
+            raise Refused(_NO_PASSWORD_IN_URL)
+        if key.lower() == "odbc_connect" and any(_ODBC_PASSWORD.search(v) for v in values):
+            raise Refused(_NO_PASSWORD_IN_URL)

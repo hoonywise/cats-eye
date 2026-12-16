@@ -126,6 +126,12 @@ _REFUSALS = [
     ),
     _refusal(
         _nothing,
+        Act("add", _c("oracle", tns="WH", url="sqlite://")),
+        "url is not used by an Oracle connection",
+        "url on oracle",
+    ),
+    _refusal(
+        _nothing,
         Act("add", _c("mysql", tns="WH", **_BY_SERVER)),
         "tns is not used by a MySQL connection",
         "tns on mysql",
@@ -139,19 +145,19 @@ _REFUSALS = [
     _refusal(
         _nothing,
         Act("add", _c("other", url="sqlite://", server="x")),
-        "server is not used by a Other connection",
+        "server is not used by an Other connection",
         "server on other",
     ),
     _refusal(
         _nothing,
         Act("add", _c("other", url="sqlite://", port=1)),
-        "port is not used by a Other connection",
+        "port is not used by an Other connection",
         "port on other",
     ),
     _refusal(
         _nothing,
         Act("add", _c("other", url="sqlite://", database="x")),
-        "database is not used by a Other connection",
+        "database is not used by an Other connection",
         "database on other",
     ),
     _refusal(
@@ -163,7 +169,7 @@ _REFUSALS = [
     _refusal(
         _nothing,
         Act("add", _c("other", url="sqlite://", user="u")),
-        "user is not used by a Other connection",
+        "user is not used by an Other connection",
         "user on other",
     ),
     _refusal(
@@ -244,6 +250,30 @@ _REFUSALS = [
         "keep the password as a stored secret, not in the URL",
         "other url with password",
     ),
+    *(
+        _refusal(
+            _nothing,
+            Act("add", _c("other", url=url)),
+            "keep the password as a stored secret, not in the URL",
+            f"other url with {what}",
+        )
+        for what, url in (
+            ("password=", "postgresql+psycopg://report_user@db.example.com/sales?password=x"),
+            ("Password=", "postgresql+psycopg://report_user@db.example.com/sales?Password=x"),
+            ("pwd=", "mssql+pyodbc://report_user@WH?driver=ODBC+Driver+18&pwd=x"),
+            ("PWD=", "mssql+pyodbc://report_user@WH?PWD=x"),
+            (
+                "PWD= in odbc_connect",
+                "mssql+pyodbc:///?odbc_connect="
+                "DRIVER%3D%7BODBC+Driver+18%7D%3BSERVER%3Ddb.example.com%3BUID%3Dreport_user"
+                "%3BPWD%3Dx",
+            ),
+            (
+                "pwd = in odbc_connect",
+                "mssql+pyodbc:///?odbc_connect=UID%3Dreport_user%3B+pwd+%3D+x",
+            ),
+        )
+    ),
     _refusal(
         _nothing,
         Act("add", _c("postgresql", port=0, **_BY_SERVER)),
@@ -314,6 +344,18 @@ def test_each_refusal_is_said_and_changes_nothing(
         change(conn, act)
     assert str(caught.value) == reason
     assert _specs(conn) == before
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "postgresql+psycopg://report_user@db.example.com/sales?sslmode=require",
+        "mssql+pyodbc:///?odbc_connect=DRIVER%3D%7BODBC+Driver+18%7D%3BTrusted_Connection%3Dyes",
+        "sqlite:////data/orders.db",
+    ],
+)
+def test_an_other_url_without_a_password_is_kept(conn, url: str):
+    assert change(conn, Act("add", _c("other", url=url))) == ["warehouse is added."]
 
 
 def test_typed_text_is_cleaned(conn):
