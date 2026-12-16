@@ -267,7 +267,7 @@ A password is never printed.
 
 1. `oracledb` and `cryptography` install into cats-eye's environment, and their compiled parts load. Stage 2 showed that compiled parts from wheels load on that PC.
 2. A TNS name resolves from cats-eye's background parts, through `TNS_ADMIN` or the connection's TNS folder. On that PC, `TNS_ADMIN` is a user-level setting.
-3. Thin mode reaches the owner's databases. Thin mode fails on a database that requires Oracle's native network encryption. The owner's own thin connections to two of the district's databases work, so this is expected to pass. If one fails, thick mode becomes a small follow-up.
+3. Thin mode reaches the owner's databases. Thin mode fails on a database that requires Oracle's native network encryption. The owner's own thin connections to two of those databases already work, so this is expected to pass. If one fails, thick mode becomes a small follow-up.
 4. Replacing a CSV file that is open in Excel fails with the sentence in 5.5.
 
 ## 8. Build order
