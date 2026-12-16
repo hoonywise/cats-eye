@@ -241,13 +241,14 @@ def _connection(
 
 def _drop_partial(job: Job, run: Run, log: logging.Logger) -> None:
     """Remove the partial file of an export the runner ended (stopped or too long), as the SQL
-    program names it: its earlier file is left as it was. Not done when the run moved on: its
-    next try may be writing that file."""
+    program names it: its earlier file is left as it was. Windows can hold it for a moment after
+    the program was ended: that is waited for (`sql_files.remove`). Not done when the run moved
+    on: its next try may be writing that file."""
     if job.sql is None:
         return
     try:
         name = sql_files.file_name(job.sql.file, run.due_at.astimezone(local_zone()))
-        sql_files.partial_path(Path(job.sql.folder) / name).unlink(missing_ok=True)
+        sql_files.remove(sql_files.partial_path(Path(job.sql.folder) / name))
     except Exception as error:  # the try must still be recorded
         log.warning("run %s: its partial file was not removed (%s)", run.id, type(error).__name__)
 

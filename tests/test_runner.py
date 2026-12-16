@@ -957,6 +957,29 @@ def test_a_timed_out_export_leaves_the_earlier_file_and_no_partial(home, tmp_pat
     assert not partial.exists()
 
 
+def test_a_partial_file_held_for_a_moment_after_the_kill_is_still_removed(tmp_path, monkeypatch):
+    """Windows can hold the ended SQL program's partial file for a moment: its removal is tried
+    again until Windows lets go."""
+    import logging
+
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    partial = sql_files.partial_path(export_file(folder))
+    partial.write_bytes(b"half")
+    unlink = Path.unlink
+    refusals = [PermissionError(13, "held"), PermissionError(13, "held")]
+
+    def held(self: Path, missing_ok: bool = False) -> None:
+        if self == partial and refusals:
+            raise refusals.pop()
+        unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", held)
+    a_run = Run(7, "a", "manual", NOW, RunState.RUNNING, NOW)
+    runner._drop_partial(export_job(folder, "select 1"), a_run, logging.getLogger("test"))
+    assert not partial.exists() and not refusals
+
+
 def envs_given(monkeypatch) -> list[dict[str, str]]:
     """The environment each command or program is started with, from here on."""
     seen: list[dict[str, str]] = []

@@ -61,10 +61,12 @@ def test_test_says_connected_to_a_sqlite_file(home: Path, tmp_path: Path):
 
 
 def test_test_says_a_missing_file(home: Path, tmp_path: Path):
-    _sqlite(home, tmp_path)
+    """The SQLite file is opened read-only, so a missing one is not made: SQLite's own words say
+    it, not a time-out or a program that could not start."""
+    path = _sqlite(home, tmp_path)
     code, out = run_cli(home, "connections", "test", "warehouse")
-    assert code == 1
-    assert out.strip()
+    assert (code, out) == (1, "the database said: unable to open database file\n")
+    assert not path.exists()
 
 
 def test_change_says_it_is_changed(home: Path, tmp_path: Path):

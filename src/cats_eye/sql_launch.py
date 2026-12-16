@@ -4,14 +4,17 @@ SQLAlchemy: only the program itself does at module level (and `connections`, ins
 that checks an Other URL)."""
 
 import os
+import sqlite3
 import sys
 import time
 from collections.abc import Mapping
 from pathlib import Path
 
-from cats_eye import db, paths, proc, store, stored_secrets
+from cats_eye import db, paths, proc, sql_files, store, stored_secrets
 from cats_eye.connections import Connection, password_env
 from cats_eye.stored_secrets import NONE, UNKNOWN, Found
+
+_OWN = "cats-eye: "  # how each line the SQL program writes starts
 
 # Never taken from a job's plain values: a connection's TNS folder is its own, else cats-eye's own
 # TNS_ADMIN, so Test and doctor find a TNS name as the jobs do (designer's call 18).
@@ -49,21 +52,29 @@ def environment(
 
 def test(home: Path, name: str, *, within_s: float = 30.0) -> tuple[bool, str]:
     """Test the connection `name` as an export or a check would reach it: the SQL program is
-    started with the password from its stored secret, and its last line is the sentence. A
-    password's stored secret that gives no value is said instead, and nothing is started: a
-    sign-in refused for want of it would hide why. Whether it connected, and the sentence."""
-    conn = db.connect(home)
+    started with the password from its stored secret, and its last line of its own (one that
+    starts with `cats-eye: `) is the sentence. A password's stored secret that gives no value is
+    said instead, and nothing is started: a sign-in refused for want of it would hide why. So is
+    what could not be read or made here, by its kind. Whether it connected, and the sentence. The
+    program never outlives the wait, even one cut short."""
     try:
-        c = store.connections(conn).get(name)
-    finally:
-        conn.close()
+        conn = db.connect(home)
+        try:
+            c = store.connections(conn).get(name)
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error) as error:
+        return False, f"the database connections could not be read ({type(error).__name__})"
     found = stored_secrets.look_up(home, wanted(c), within_s=10)
     for given in found.given:
         if given.source in (NONE, UNKNOWN):
             return False, f"the stored secret {given.secret} gave no value: {given.reason}"
     add, drop = environment(name, {}, found)
     logs = paths.logs_dir(home)
-    logs.mkdir(parents=True, exist_ok=True)
+    try:
+        logs.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        return False, f"the logs folder could not be made: {logs} ({type(error).__name__})"
     output = logs / f"connection-test-{os.getpid()}-{time.monotonic_ns()}.txt"
     try:
         try:
@@ -75,19 +86,31 @@ def test(home: Path, name: str, *, within_s: float = 30.0) -> tuple[bool, str]:
             )
         except proc.CannotStart as error:
             return False, f"the SQL program could not be started: {error}"
-        limit = time.monotonic() + within_s
-        while (code := child.poll()) is None:
-            if time.monotonic() >= limit:
+        try:
+            limit = time.monotonic() + within_s
+            while (code := child.poll()) is None:
+                if time.monotonic() >= limit:
+                    return False, f"it did not answer within {within_s:g} seconds"
+                time.sleep(0.05)
+        finally:
+            if child.poll() is None:  # timed out, or the wait was cut short
                 child.kill_tree()
-                return False, f"it did not answer within {within_s:g} seconds"
-            time.sleep(0.05)
-        text = output.read_text(encoding="utf-8", errors="replace")
+        try:
+            text = output.read_text(encoding="utf-8", errors="replace")
+        except OSError as error:
+            return False, f"the SQL program's answer could not be read ({type(error).__name__})"
     finally:
         try:
-            output.unlink(missing_ok=True)
-        except OSError:  # Windows can hold it for a moment after the program ends
+            sql_files.remove(output)
+        except OSError:  # still held once waited for: left in the logs folder
             pass
-    lines = [line for line in text.splitlines() if line.strip()]
-    sentence = lines[-1] if lines else "the SQL program said nothing"
-    sentence = sentence.removeprefix("cats-eye: ").removesuffix(".")
-    return code == 0, sentence
+    return code == 0, _sentence(text, code)
+
+
+def _sentence(text: str, code: int) -> str:
+    """The program's last line of its own, without its `cats-eye: ` and its full stop. Only those
+    lines have the password's text taken out, so no other line is ever shown."""
+    own = [line for line in text.splitlines() if line.startswith(_OWN)]
+    if not own:
+        return f"the SQL program gave no answer (it ended with code {code})"
+    return own[-1].removeprefix(_OWN).strip().removesuffix(".")

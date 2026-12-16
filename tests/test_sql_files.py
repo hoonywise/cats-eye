@@ -36,15 +36,41 @@ def test_the_name_holds_the_runs_day():
         ),
         ("orders.", "the file name cannot end with a space or a dot"),
         ("{date:}", "the file name cannot be empty"),
+        *(
+            (name, "the file name cannot be a Windows device name such as NUL or CON")
+            for name in (
+                "NUL",
+                "nul",
+                "con.csv",
+                "Aux.{date}.csv",
+                "PRN.tar.gz",
+                "COM1.csv",
+                "com9",
+                "LPT1.csv",
+                "lpt9.txt",
+                "nul .csv",
+            )
+        ),
     ],
 )
 def test_a_bad_name_is_refused_in_words(pattern: str, sentence: str):
     assert file_name_problem(pattern) == sentence
 
 
-def test_a_good_name_has_no_problem():
-    assert file_name_problem("orders_{date}.csv") is None
-    assert file_name_problem("orders_{date:%Y%m%d_%H%M%S}.csv") is None
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "orders_{date}.csv",
+        "orders_{date:%Y%m%d_%H%M%S}.csv",
+        "console.csv",
+        "nul_{date}.csv",
+        "COM10.csv",
+        "my.con.csv",
+        "auxiliary.csv",
+    ],
+)
+def test_a_good_name_has_no_problem(pattern: str):
+    assert file_name_problem(pattern) is None
 
 
 class _Lob:
@@ -124,7 +150,10 @@ def test_a_file_held_open_is_said_and_kept(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(os, "replace", refuse)
     with pytest.raises(WriteFailed) as caught:
         sql_files.write(p, ["id"], [[(1,)]])
-    assert str(caught.value) == f"{p} is open in another program, so it was not replaced"
+    assert str(caught.value) == (
+        f"{p} could not be replaced; it may be open in another program, "
+        "or the folder or file may be read-only (PermissionError)"
+    )
     assert p.read_bytes() == b"old"
     assert not partial_path(p).exists()
 
@@ -136,7 +165,10 @@ def test_a_file_really_held_open_is_said_and_kept(tmp_path: Path):
     with open(p, "rb"):
         with pytest.raises(WriteFailed) as caught:
             sql_files.write(p, ["id"], [[(1,)]])
-    assert str(caught.value) == f"{p} is open in another program, so it was not replaced"
+    assert str(caught.value) == (
+        f"{p} could not be replaced; it may be open in another program, "
+        "or the folder or file may be read-only (PermissionError)"
+    )
     assert p.read_bytes() == b"old"
     assert not partial_path(p).exists()
 
@@ -175,6 +207,74 @@ def test_a_write_that_fails_midway_is_said_by_its_kind(
     with pytest.raises(WriteFailed) as caught:
         sql_files.write(p, ["id"], [[(1,)]])
     assert str(caught.value) == f"{p} could not be written (OSError)"
+
+
+def test_the_partial_file_is_on_disk_before_it_replaces_the_real_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Flushed and synced, then replaced: a power cut just after the replace cannot leave the
+    real name on an empty or cut-short file."""
+    p = tmp_path / "out.csv"
+    steps: list[str] = []
+    fsync, replace = os.fsync, os.replace
+
+    def synced(fd: int) -> None:
+        steps.append(f"fsync {partial_path(p).read_bytes()!r}")
+        fsync(fd)
+
+    def replaced(src: object, dst: object) -> None:
+        steps.append("replace")
+        replace(src, dst)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "fsync", synced)
+    monkeypatch.setattr(os, "replace", replaced)
+    sql_files.write(p, ["id"], [[(1,), (2,)]])
+    assert steps == [f"fsync {b'\xef\xbb\xbfid\r\n1\r\n2\r\n'!r}", "replace"]
+
+
+def test_a_lob_that_fails_to_be_read_goes_on_up_as_it_is(tmp_path: Path):
+    """Reading a LOB reads the database: its failure is the database's, not the file's."""
+
+    class _Dropped:
+        def read(self) -> str:
+            raise ConnectionResetError(errno.ECONNRESET, "the server went away")
+
+    p = tmp_path / "out.csv"
+    with pytest.raises(ConnectionResetError):
+        sql_files.write(p, ["id", "note"], [[(1, "a")], [(2, _Dropped())]])
+    assert not p.exists()
+    assert not partial_path(p).exists()
+
+
+def test_remove_waits_for_a_file_still_held(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Windows can hold a file for a moment after the program that wrote it was ended."""
+    p = tmp_path / "out.csv.cats-eye-partial"
+    p.write_bytes(b"half")
+    unlink = Path.unlink
+    refusals = [PermissionError(13, "held"), PermissionError(13, "held")]
+
+    def held(self: Path, missing_ok: bool = False) -> None:
+        if refusals:
+            raise refusals.pop()
+        unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", held)
+    sql_files.remove(p)
+    assert not p.exists() and not refusals
+
+
+def test_remove_gives_up_on_a_file_held_too_long(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    p = tmp_path / "out.csv.cats-eye-partial"
+    p.write_bytes(b"half")
+
+    def held(self: Path, missing_ok: bool = False) -> None:
+        raise PermissionError(13, "held")
+
+    monkeypatch.setattr(Path, "unlink", held)
+    monkeypatch.setattr(sql_files, "LET_GO_S", 0.2)
+    with pytest.raises(PermissionError):
+        sql_files.remove(p)
+    assert p.exists()
 
 
 def test_an_error_from_the_database_goes_on_up_as_it_is(tmp_path: Path):

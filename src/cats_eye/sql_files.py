@@ -7,6 +7,7 @@ import contextlib
 import csv
 import os
 import re
+import time
 from collections.abc import Iterable, Iterator, Sequence
 from datetime import date, datetime
 from decimal import Decimal
@@ -18,7 +19,14 @@ _DATE = re.compile(r"\{date(?::([^{}]*))?\}")
 _CODE = re.compile(r"%(.?)", re.DOTALL)
 _KNOWN_CODES = "aAbBdHIjmMpSUWyYGVuw%"
 _NOT_IN_A_NAME = '\\/:*?"<>|'
+# Windows's device names: a file named so, whatever its extension, is the device (as Python's
+# ntpath.isreserved has them).
+_DEVICES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {port + n for port in ("COM", "LPT") for n in "123456789\u00b9\u00b2\u00b3"}
+)
 _SAMPLE = datetime(2026, 12, 16, 7, 5, 9)
+LET_GO_S = 2.0  # how long `remove` waits for Windows to let go of a file
 
 
 def partial_path(path: Path) -> Path:
@@ -54,6 +62,8 @@ def file_name_problem(pattern: str) -> str | None:
         return 'the file name cannot hold \\ / : * ? " < > | or a control character'
     if rendered.endswith((" ", ".")):
         return "the file name cannot end with a space or a dot"
+    if rendered.partition(".")[0].rstrip(" ").upper() in _DEVICES:
+        return "the file name cannot be a Windows device name such as NUL or CON"
     return None
 
 
@@ -93,10 +103,11 @@ def write(
     """Write the header and every row to `path`, and return the number of rows. UTF-8 with a
     byte-order mark so Excel reads it, and CRLF line ends.
 
-    `WriteFailed` says what went wrong with the file: the real one refused its replace (it is open
-    in another program), or the partial one could not be made or written. A failure of `batches`
-    (the database's, a dropped connection among them) goes on up as it is. Either way the partial
-    file is removed and the earlier file is left as it was."""
+    `WriteFailed` says what went wrong with the file: the real one refused its replace (it may be
+    open in another program, or read-only), or the partial one could not be made or written. A
+    failure of `batches` (the database's, a dropped connection among them) goes on up as it is.
+    Either way the partial file is removed and the earlier file is left as it was. The partial
+    file is on disk before it replaces the real one."""
     if not path.parent.is_dir():
         raise WriteFailed(f"the folder does not exist: {path.parent}")
     partial = partial_path(path)
@@ -108,12 +119,15 @@ def write(
             out = csv.writer(handle)
             with _the_file(path):
                 out.writerow(columns)
-            for batch in batches:
-                for row in batch:
-                    cells = [csv_text(v) for v in row]  # a LOB is read from the database here
-                    with _the_file(path):
-                        out.writerow(cells)
-                    count += 1
+            for batch in batches:  # the database gives each batch outside the guard
+                # A LOB is read from the database here, outside the guard too.
+                rows = [[csv_text(v) for v in row] for row in batch]
+                with _the_file(path):
+                    out.writerows(rows)
+                count += len(rows)
+            with _the_file(path):
+                handle.flush()
+                os.fsync(handle.fileno())
         except BaseException:
             with contextlib.suppress(OSError):
                 handle.close()
@@ -124,7 +138,8 @@ def write(
             os.replace(partial, path)
         except PermissionError:
             raise WriteFailed(
-                f"{path} is open in another program, so it was not replaced"
+                f"{path} could not be replaced; it may be open in another program, "
+                "or the folder or file may be read-only (PermissionError)"
             ) from None
         except OSError as error:
             raise WriteFailed(f"{path} could not be written ({type(error).__name__})") from None
@@ -133,6 +148,21 @@ def write(
             partial.unlink(missing_ok=True)
         raise
     return count
+
+
+def remove(path: Path) -> None:
+    """Remove the file, if it is there. Windows can hold a file for a moment after the program
+    that wrote it was ended: a `PermissionError` is tried again for up to `LET_GO_S` seconds, and
+    then goes on up, as any other error does."""
+    deadline = time.monotonic() + LET_GO_S
+    while True:
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
 
 
 @contextlib.contextmanager
