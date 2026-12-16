@@ -4,8 +4,8 @@ from datetime import time
 
 import pytest
 
-from cats_eye import jobsfile
-from cats_eye.model import ALL_DAYS, After, At, Check, Every, JobsFile
+from cats_eye import jobsfile, sql_files
+from cats_eye.model import ALL_DAYS, After, At, Check, Every, JobsFile, SqlExport
 from tests.builders import after, at, every, job
 
 EXAMPLE = r"""[shared.bi-token]
@@ -395,7 +395,7 @@ def test_an_empty_after_is_named():
         (('every = "6h"', 'every = ""'), None),
         (
             ('command = "python check_server_build.py"', 'command = ""'),
-            "dashboard-refresh: waits_for needs a command",
+            "dashboard-refresh: waits_for needs a command or a query",
         ),
         (("[shared.bi-token]", "[shared.bi-token]\nname = ''"), "bi-token: name must be text"),
         (
@@ -420,3 +420,183 @@ def test_a_file_cut_off_mid_value_still_says_its_line(text, line):
     with pytest.raises(jobsfile.Problems) as found:
         jobsfile.parse(text)
     assert found.value.problems[0].startswith(f"line {line}: ")
+
+
+QUERY = "select region, count(*) as orders\nfrom orders\ngroup by region\n"
+
+
+def an_export_file(folder, extra: str = "", sql: str = "") -> str:
+    return (
+        "[jobs.orders-export]\n"
+        "name = 'Orders export'\n"
+        "start = { at = ['06:30'] }\n"
+        f"{extra}"
+        "\n"
+        "[jobs.orders-export.sql]\n"
+        "connection = 'warehouse'\n"
+        f"query = '''\n{QUERY}'''\n"
+        f"folder = '{folder}'\n"
+        "file = 'orders_{date}.csv'\n"
+        f"{sql}"
+    )
+
+
+def test_a_sql_export_is_read_and_written_as_a_table_of_its_own(tmp_path):
+    text = an_export_file(tmp_path)
+    (export,) = jobsfile.parse(text).jobs.values()
+    assert export.sql == SqlExport("warehouse", QUERY, str(tmp_path), "orders_{date}.csv")
+    assert export.command == "" and export.folder == ""
+    assert jobsfile.dump(jobsfile.parse(text)) == text
+    assert jobsfile.folder_of(export) == str(tmp_path)
+    assert jobsfile.folder_of(job("a", folder="x")) == "x"
+
+
+def test_a_query_check_is_read_and_written_inline():
+    text = (
+        "[jobs.a]\nname = 'A'\ncommand = 'true'\nfolder = '.'\n"
+        "waits_for = { connection = 'warehouse', query = 'select count(*) from load_log', "
+        "every = '5m', up_to = '2h', then = 'skip' }\n"
+    )
+    parsed = jobsfile.parse(text)
+    assert parsed.jobs["a"].waits_for == Check(
+        "", 300, 7200, "skip", "warehouse", "select count(*) from load_log"
+    )
+    assert jobsfile.dump(parsed) == text
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "select 'a' as x\nfrom t\n",
+        "select x from t where y = 'x'",
+        "select x\nfrom t where y = 'x'",
+        "select '''a''' as x\nfrom t\n",
+        "select '\\' as a,\t1\nfrom t\n",
+        "select 1\r\nfrom t\r\n",
+        "select 1\nwhere x = ''",
+    ],
+)
+def test_a_query_survives_saving_and_loading(query, tmp_path):
+    export = SqlExport("warehouse", query, str(tmp_path), "o.csv")
+    file = JobsFile({"a": job("a", command="", folder="", sql=export)}, {})
+    again = jobsfile.parse(jobsfile.dump(file))
+    assert again == file
+    check = JobsFile({"a": job("a", waits_for=Check("", 60, 600, "run", "warehouse", query))}, {})
+    assert jobsfile.parse(jobsfile.dump(check)) == check
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        (("", "command = 'x'\n"), "orders-export: a SQL export has no command"),
+        (("", "folder = 'x'\n"), "orders-export: a SQL export has its folder under sql"),
+        (
+            ("", "secrets = { A = 'b' }\n"),
+            "orders-export: a SQL export gets its password from its connection; "
+            "secrets are for a command",
+        ),
+        (
+            ("", "waits_for = { command = 'x' }\n"),
+            "orders-export: a SQL export can wait only for a query",
+        ),
+    ],
+)
+def test_a_sql_export_with_a_command_setting_is_named(change, problem, tmp_path):
+    with pytest.raises(jobsfile.Problems) as found:
+        jobsfile.parse(an_export_file(tmp_path, extra=change[1]))
+    assert problem in found.value.problems
+
+
+def test_sql_that_is_not_a_table_is_named():
+    with pytest.raises(jobsfile.Problems) as found:
+        jobsfile.parse("[jobs.a]\nname = 'A'\nsql = 'select 1'\n")
+    assert "a: sql must be a table like [jobs.a.sql]" in found.value.problems
+
+
+NEEDS_CONNECTION = (
+    "orders-export: sql needs a connection: the name of a database connection, like warehouse"
+)
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        (("connection = 'warehouse'\n", ""), NEEDS_CONNECTION),
+        (("connection = 'warehouse'", "connection = 5"), NEEDS_CONNECTION),
+        (("connection = 'warehouse'", "connection = 'Ware House'"), NEEDS_CONNECTION),
+        (("query = '''\n" + QUERY + "'''\n", ""), "orders-export: sql needs a query"),
+        (("query = '''\n" + QUERY + "'''", "query = '  '"), "orders-export: sql needs a query"),
+        (("folder = 'FOLDER'\n", ""), "orders-export: sql needs a folder"),
+        (
+            ("folder = 'FOLDER'", "folder = 'exports'"),
+            "orders-export: the folder of a SQL export must be a full path",
+        ),
+        (("file = 'orders_{date}.csv'\n", ""), "orders-export: sql needs a file name"),
+        (
+            ("file = 'orders_{date}.csv'", "file = 'orders_{when}.csv'"),
+            "orders-export: " + str(sql_files.file_name_problem("orders_{when}.csv")),
+        ),
+    ],
+)
+def test_a_sql_table_mistake_is_named(change, problem, tmp_path):
+    text = an_export_file(tmp_path).replace(str(tmp_path), "FOLDER").replace(*change)
+    text = text.replace("FOLDER", str(tmp_path))
+    with pytest.raises(jobsfile.Problems) as found:
+        jobsfile.parse(text)
+    assert problem in found.value.problems
+
+
+@pytest.mark.parametrize(
+    ("check", "problem"),
+    [
+        (
+            "{ command = 'x', query = 'select 1', connection = 'w' }",
+            "a: waits_for needs a command or a query, not both",
+        ),
+        ("{ every = '5m' }", "a: waits_for needs a command or a query"),
+        ("{ command = '' }", "a: waits_for needs a command or a query"),
+        *(
+            (
+                f"{{ command = {command}, query = 'select 1', connection = 'w' }}",
+                "a: waits_for needs a command or a query, not both",
+            )
+            for command in ("5", "''", "['a']", "'  '")
+        ),
+        ("{ command = 5 }", "a: waits_for needs a command or a query"),
+        ("{ command = '  ' }", "a: waits_for needs a command or a query"),
+        ("{ connection = 'w' }", "a: waits_for has a connection but no query"),
+        ("{ query = 'select 1' }", "a: a query in waits_for needs a connection, like warehouse"),
+        (
+            "{ query = 'select 1', connection = 'No Good' }",
+            "a: a query in waits_for needs a connection, like warehouse",
+        ),
+    ],
+)
+def test_a_wait_mistake_is_named(check, problem):
+    text = f"[jobs.a]\nname = 'A'\ncommand = 'true'\nfolder = '.'\nwaits_for = {check}\n"
+    with pytest.raises(jobsfile.Problems) as found:
+        jobsfile.parse(text)
+    assert problem in found.value.problems
+
+
+@pytest.mark.parametrize(("table", "value"), [("env", "'x'"), ("secrets", "'report-token'")])
+@pytest.mark.parametrize("name", ["CATS_EYE_DB_PASSWORD_WAREHOUSE", "CATS_EYE_DB_PASSWORD_"])
+def test_a_name_cats_eye_keeps_for_a_connections_password_is_refused(table, value, name):
+    """A command's own value or secret of that name would be taken for a connection's password,
+    and share its record."""
+    text = (
+        f"[jobs.a]\nname = 'A'\ncommand = 'true'\nfolder = '.'\n{table} = {{ {name} = {value} }}\n"
+    )
+    with pytest.raises(jobsfile.Problems) as found:
+        jobsfile.parse(text)
+    assert (
+        f'a: {table} name "{name}": names starting with CATS_EYE_DB_PASSWORD_ are kept for cats-eye'
+    ) in found.value.problems
+
+
+def test_the_name_kept_for_cats_eye_is_any_case_where_names_are():
+    assert jobsfile.kept_for_cats_eye("CATS_EYE_DB_PASSWORD_WH", any_case=False)
+    assert jobsfile.kept_for_cats_eye("cats_eye_db_password_wh", any_case=True)
+    assert not jobsfile.kept_for_cats_eye("cats_eye_db_password_wh", any_case=False)
+    assert not jobsfile.kept_for_cats_eye("CATS_EYE_DB_PASSWORDS", any_case=True)
+    assert not jobsfile.kept_for_cats_eye("MY_CATS_EYE_DB_PASSWORD_WH", any_case=True)

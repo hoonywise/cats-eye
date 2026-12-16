@@ -62,6 +62,9 @@ CREATE TABLE secret_uses (job_key TEXT NOT NULL, env_name TEXT NOT NULL, secret 
   source TEXT NOT NULL, reason TEXT, at TEXT NOT NULL, run_id INTEGER,
   PRIMARY KEY (job_key, env_name));
 """,
+    # 5: the database connections. `spec` is the definition as JSON; a password is never in it,
+    # only the name of a stored secret.
+    "CREATE TABLE connections (name TEXT PRIMARY KEY, spec TEXT NOT NULL);",
 )
 SCHEMA_VERSION = len(_STEPS)
 

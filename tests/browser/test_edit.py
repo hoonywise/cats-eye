@@ -409,6 +409,26 @@ def test_a_secret_not_set_up_is_refused_on_the_form(served, page):
     assert job is not None and not job.secrets
 
 
+def test_a_job_that_waits_for_a_query_is_not_changed_by_its_form(served, page):
+    """The form does not know a query check yet: its command box is left empty, not "undefined",
+    and saving is refused, so the check is not turned into a command."""
+    url, _, home = served
+    query = {"connection": "warehouse", "query": "select 1", "every": "5m", "up_to": "1h"}
+    before = stored(
+        home, "report", {"name": "Report", "command": "true", "folder": ".", "waits_for": query}
+    )
+    page.goto(f"{url}/jobs/report/edit")
+    expect(page.locator("#f-name")).to_have_value("Report")
+    expect(page.locator("#f-check-command")).to_have_value("")
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("#form-mistakes")).to_have_text(
+        "This job runs SQL; the page cannot change it yet. Change it in a jobs file."
+    )
+    assert requests_made(home) == 0
+    with closing(db.connect(home)) as conn:
+        assert store.get_job(conn, "report") == before
+
+
 def test_an_at_start_on_some_days_comes_back_as_it_was(served, page):
     url, _, home = served
     before = stored(

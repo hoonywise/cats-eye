@@ -13,6 +13,7 @@ from pathlib import Path
 from cats_eye import (
     __version__,
     ask,
+    connections,
     dashboard,
     db,
     doctor,
@@ -26,11 +27,13 @@ from cats_eye import (
     scheduler,
     secrets,
     setup_cmd,
+    sql_launch,
     store,
     stored_secrets,
     today,
 )
 from cats_eye.clock import Clock, SystemClock, local_zone, to_text
+from cats_eye.connections import KINDS
 from cats_eye.model import JobsFile, Request, State
 
 STOP_WAIT_S = 60.0  # how long `restart` waits to see a scheduler that accepted it stop
@@ -57,6 +60,12 @@ def _keeper(args: argparse.Namespace) -> int:
 
 def _run(args: argparse.Namespace) -> int:
     return runner.run(paths.home(str(args.home) if args.home else None), args.run_id, args.clock)
+
+
+def _sql(args: argparse.Namespace) -> int:
+    from cats_eye import sql  # SQLAlchemy loads only for this command
+
+    return sql.main(paths.home(str(args.home) if args.home else None), args.what, args.target)
 
 
 def _setup(args: argparse.Namespace) -> int:
@@ -228,17 +237,87 @@ def _secrets_list(args: argparse.Namespace) -> int:
     with _database(args) as conn, store.one_reading(conn):
         defined = store.stored_secrets(conn)
         jobs = store.jobs(conn).values()
+        connected = store.connections(conn).values()
     if not defined:
         print("There are no stored secrets.")
         return 0
     for name, secret in defined.items():
-        users = [job.name for job in jobs if name in job.secrets.values()]
+        users = stored_secrets.users(name, jobs, connected)
         print(name)
         print(f"  kept copy: {_kept_copy_words(secret)}")
         if secret.file is not None:
             print(f"  file: {_file_words(secret)}")
         print(f"  used by: {', '.join(users) if users else 'no job'}")
     return 0
+
+
+def _connection_from(args: argparse.Namespace) -> connections.Connection:
+    return connections.Connection(
+        args.name,
+        args.kind,
+        user=args.user,
+        password=args.password_secret,
+        server=args.server,
+        port=args.port,
+        database=args.database,
+        tns=args.tns,
+        tns_folder=args.tns_folder,
+        url=args.url,
+    )
+
+
+def _connections_do(args: argparse.Namespace, act: connections.Act) -> int:
+    try:
+        with _database(args) as conn:
+            lines = connections.change(conn, act)
+    except connections.Refused as refused:
+        print(f"Not done: {refused}.", file=sys.stderr)
+        return 1
+    except sqlite3.Error as error:
+        print(
+            f"Not done: the database could not be written: {type(error).__name__}.",
+            file=sys.stderr,
+        )
+        return 1
+    for line in lines:
+        print(line)
+    return 0
+
+
+def _connections_add(args: argparse.Namespace) -> int:
+    return _connections_do(args, connections.Act("add", _connection_from(args)))
+
+
+def _connections_change(args: argparse.Namespace) -> int:
+    return _connections_do(args, connections.Act("change", _connection_from(args)))
+
+
+def _connections_remove(args: argparse.Namespace) -> int:
+    return _connections_do(
+        args, connections.Act("remove", connections.Connection(args.name, KINDS[0]))
+    )
+
+
+def _connections_list(args: argparse.Namespace) -> int:
+    with _database(args) as conn, store.one_reading(conn):
+        defined = store.connections(conn)
+        jobs = store.jobs(conn).values()
+        users = {name: connections.used_by(conn, name, jobs) for name in defined}
+    if not defined:
+        print("There are no database connections.")
+        return 0
+    for name, c in defined.items():
+        print(f"{name}: {connections.describe(c)}")
+        print(f"  password: {'the stored secret ' + c.password if c.password else 'none'}")
+        used = ", ".join(f"{job} ({what})" for job, what in users[name])
+        print(f"  used by: {used or 'no job'}")
+    return 0
+
+
+def _connections_test(args: argparse.Namespace) -> int:
+    ok, sentence = sql_launch.test(_home(args), args.name)
+    print(sentence)
+    return 0 if ok else 1
 
 
 def _mail_show(args: argparse.Namespace) -> int:
@@ -343,8 +422,9 @@ def _jobs_load(args: argparse.Namespace) -> int:
         )
         return 2
     for job in parsed.jobs.values():
-        if not Path(job.folder).is_dir():
-            print(f"Warning: the folder of {job.name} does not exist: {job.folder}")
+        folder = jobsfile.folder_of(job)
+        if not Path(folder).is_dir():
+            print(f"Warning: the folder of {job.name} does not exist: {folder}")
     # The file as it was read, not `jobsfile.to_dict(parsed)`: that drops defaults, and a reload
     # turns a job back on only when the file says `on = true`.
     request = Request("load_jobs", None, {"file": tomllib.loads(text), "replace": args.replace})
@@ -355,6 +435,14 @@ def _jobs_load(args: argparse.Namespace) -> int:
                 if secret not in set_up:
                     print(
                         f'Warning: {job.name} refers to the stored secret "{secret}", '
+                        "which is not set up here."
+                    )
+        connected = store.connections(conn)
+        for job in parsed.jobs.values():
+            for connection in job.connection_names():
+                if connection not in connected:
+                    print(
+                        f'Warning: {job.name} uses the database connection "{connection}", '
                         "which is not set up here."
                     )
         # Only the rules know whether the file would undo a change made on the page; ask them now,
@@ -689,6 +777,12 @@ def build_parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run", help="run one try of a run (the scheduler starts this)")
     run.add_argument("run_id", type=int)
     run.set_defaults(func=_run)
+    sql = commands.add_parser(
+        "sql", help="used by cats-eye itself, to run a SQL job or test a connection"
+    )
+    sql.add_argument("what", choices=("export", "check", "test"))
+    sql.add_argument("target")
+    sql.set_defaults(func=_sql)
     commands.add_parser("setup", help="print the keep-alive registration for Windows").set_defaults(
         func=_setup
     )
@@ -738,6 +832,35 @@ def build_parser() -> argparse.ArgumentParser:
     secrets_remove = secrets_commands.add_parser("remove", help="remove a secret")
     secrets_remove.add_argument("name")
     secrets_remove.set_defaults(func=_secrets_remove)
+    connections_parser = commands.add_parser("connections", help="the databases a SQL job uses")
+    connections_commands = connections_parser.add_subparsers(
+        dest="connections_command", title="connections commands", required=True
+    )
+    connections_commands.add_parser("list", help="show each connection").set_defaults(
+        func=_connections_list
+    )
+    for verb, func, summary in (
+        ("add", _connections_add, "add a connection"),
+        ("change", _connections_change, "replace a connection's whole definition"),
+    ):
+        one = connections_commands.add_parser(verb, help=summary)
+        one.add_argument("name")
+        one.add_argument("--kind", required=True, choices=KINDS)
+        one.add_argument("--tns", help="an Oracle TNS name")
+        one.add_argument("--tns-folder", help="the folder holding tnsnames.ora")
+        one.add_argument("--server")
+        one.add_argument("--port", type=int)
+        one.add_argument("--database", help="the service name, database or SQLite file")
+        one.add_argument("--url", help="a SQLAlchemy URL, for an Other connection")
+        one.add_argument("--user")
+        one.add_argument("--password-secret", help="the name of the stored secret")
+        one.set_defaults(func=func)
+    connections_remove = connections_commands.add_parser("remove", help="remove a connection")
+    connections_remove.add_argument("name")
+    connections_remove.set_defaults(func=_connections_remove)
+    connections_test = connections_commands.add_parser("test", help="try a connection")
+    connections_test.add_argument("name")
+    connections_test.set_defaults(func=_connections_test)
     jobs_parser = commands.add_parser("jobs", help="load, save and list the jobs")
     jobs_commands = jobs_parser.add_subparsers(
         dest="jobs_command", title="jobs commands", required=True

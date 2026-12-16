@@ -102,14 +102,15 @@ if sys.platform == "win32":
         return Spawned(started.pid, left_parent_group=True)
 
     def _start_in_group(
-        command: str, cwd: str, env: dict[str, str], out: BufferedWriter
+        command: str | Sequence[str], cwd: str, env: dict[str, str], out: BufferedWriter
     ) -> tuple[subprocess.Popen[bytes], int | None]:
         """Start the command in a job object of its own; everything it starts joins that job.
         It joins straight after it starts, so anything it started in that instant stays outside.
-        The job is None when Windows refused one; kill_tree then falls back to taskkill."""
+        The job is None when Windows refused one; kill_tree then falls back to taskkill. A text
+        runs through the shell; a list of arguments starts its program with none."""
         popen = subprocess.Popen(
             command,
-            shell=True,
+            shell=isinstance(command, str),
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -188,13 +189,14 @@ else:
         return Spawned(started.pid, left_parent_group=True)
 
     def _start_in_group(
-        command: str, cwd: str, env: dict[str, str], out: BufferedWriter
+        command: str | Sequence[str], cwd: str, env: dict[str, str], out: BufferedWriter
     ) -> tuple[subprocess.Popen[bytes], int | None]:
         """Start the command as the leader of a new process group (its id is the command's
-        process id); everything it starts joins that group."""
+        process id); everything it starts joins that group. A text runs through the shell; a
+        list of arguments starts its program with none."""
         popen = subprocess.Popen(
             command,
-            shell=True,
+            shell=isinstance(command, str),
             cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -245,8 +247,8 @@ def spawn_detached(args: Sequence[str], log: Path) -> Spawned:
 
 
 class Child:
-    """A command started through the shell, kept together with everything it starts: a process
-    group on a Mac, a job object on Windows."""
+    """A command started through the shell, or a program started from a list of arguments, kept
+    together with everything it starts: a process group on a Mac, a job object on Windows."""
 
     def __init__(self, popen: subprocess.Popen[bytes], job: int | None) -> None:
         self._popen = popen
@@ -254,9 +256,12 @@ class Child:
         self._tree_gone = False
 
     @classmethod
-    def start(cls, command: str, *, cwd: str, env: Mapping[str, str], output: Path) -> Self:
-        """Start command in the folder cwd, its output and errors added to the end of output.
-        Any failure to start raises CannotStart."""
+    def start(
+        cls, command: str | Sequence[str], *, cwd: str, env: Mapping[str, str], output: Path
+    ) -> Self:
+        """Start command in the folder cwd, its output and errors added to the end of output: a
+        text through the shell, a list of arguments with no shell. Any failure to start raises
+        CannotStart."""
         try:
             # os.stat, not Path.exists: from Python 3.14 that answers False, rather than raising
             # PermissionError, inside a folder we cannot enter. That error goes to the handler.

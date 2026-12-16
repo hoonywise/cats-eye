@@ -12,8 +12,21 @@ from collections.abc import Iterable, Mapping
 from datetime import time
 from typing import Any
 
-from cats_eye import durations
-from cats_eye.model import ALL_DAYS, EVENTS, SECRET_NAME, After, At, Check, Every, Job, JobsFile
+from cats_eye import durations, sql_files
+from cats_eye.model import (
+    ALL_DAYS,
+    EVENTS,
+    PASSWORD_ENV_PREFIX,
+    SECRET_NAME,
+    After,
+    At,
+    Check,
+    Every,
+    Job,
+    JobsFile,
+    SqlExport,
+)
+from cats_eye.paths import is_full
 
 DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 EVENT_NAMES = ("failed", "interrupted", "late", "check")
@@ -24,6 +37,7 @@ _JOB_SETTINGS = (
     "name",
     "command",
     "folder",
+    "sql",
     "on",
     "env",
     "secrets",
@@ -40,8 +54,10 @@ _JOB_SETTINGS = (
     "email",
 )
 _START_SETTINGS = ("at", "every", "after", "from", "days", "until_success", "only_if")
-_CHECK_SETTINGS = ("command", "every", "up_to", "then")
+_SQL_SETTINGS = ("connection", "query", "folder", "file")
+_CHECK_SETTINGS = ("command", "connection", "query", "every", "up_to", "then")
 _FAILS_SETTINGS = ("tries", "wait")
+_KEPT_FOR_CATS_EYE = f"names starting with {PASSWORD_ENV_PREFIX} are kept for cats-eye"
 _DEFAULTS = Job("", "", "", "")
 
 
@@ -149,6 +165,13 @@ def in_env_and_secrets(
     return sorted(set(env) & set(secrets))
 
 
+def kept_for_cats_eye(name: str, *, any_case: bool = os.name == "nt") -> bool:
+    """Whether the name starts as a connection's password is handed over (`PASSWORD_ENV_PREFIX`):
+    a job's own value or secret of that name would be taken for it. With `any_case`, as on
+    Windows, in any case."""
+    return (name.upper() if any_case else name).startswith(PASSWORD_ENV_PREFIX)
+
+
 def case_twins(names: Iterable[str], *, any_case: bool = os.name == "nt") -> list[tuple[str, str]]:
     """With `any_case`, as on Windows, each name met that differs only in case from one met
     before it, paired with that one, in order: there they are one variable. Else none."""
@@ -191,6 +214,10 @@ class _Reader:
         tries, retry_wait_s = self.if_fails(data["if_fails"]) if "if_fails" in data else (0, 0)
         env = self.env(data["env"]) if "env" in data else {}
         secrets = self.secrets(data["secrets"]) if "secrets" in data else {}
+        sql = self.sql(data["sql"]) if "sql" in data else None
+        waits_for = self.waits_for(data["waits_for"]) if "waits_for" in data else None
+        if sql is not None:
+            self.export_has_no_command_settings(data, waits_for)
         for name in in_env_and_secrets(env, secrets):
             self.bad(f'"{name}" is both in env and in secrets')
         for met, name in [*case_twins(env), *case_twins(secrets)]:
@@ -198,14 +225,15 @@ class _Reader:
         return Job(
             key=self.key,
             name=self.required_text(data, "name"),
-            command=self.required_text(data, "command"),
-            folder=self.required_text(data, "folder"),
+            command="" if "sql" in data else self.required_text(data, "command"),
+            folder="" if "sql" in data else self.required_text(data, "folder"),
             on=self.boolean(data["on"]) if "on" in data else d.on,
             env=env,
             secrets=secrets,
+            sql=sql,
             start=self.start(data["start"]) if "start" in data else None,
             shares=self.shares(data["shares"]) if "shares" in data else (),
-            waits_for=self.waits_for(data["waits_for"]) if "waits_for" in data else None,
+            waits_for=waits_for,
             not_yet=self.not_yet(data["not_yet"]) if "not_yet" in data else frozenset(),
             tries=tries,
             retry_wait_s=retry_wait_s,
@@ -276,6 +304,8 @@ class _Reader:
         for name, text in value.items():
             if not name or "=" in name:
                 self.bad(f'env name "{name}" cannot be empty or contain =')
+            elif kept_for_cats_eye(name):
+                self.bad(f'env name "{name}": {_KEPT_FOR_CATS_EYE}')
             elif not isinstance(text, str):
                 self.bad(f'env "{name}" must be text')
             else:
@@ -290,6 +320,8 @@ class _Reader:
         for name, secret in value.items():
             if not name or "=" in name:
                 self.bad(f'secrets name "{name}" cannot be empty or contain =')
+            elif kept_for_cats_eye(name):
+                self.bad(f'secrets name "{name}": {_KEPT_FOR_CATS_EYE}')
             elif not isinstance(secret, str) or not SECRET_NAME.fullmatch(secret):
                 self.bad(f'secrets "{name}" must name a stored secret, like report-token')
             else:
@@ -329,21 +361,84 @@ class _Reader:
             if setting not in known:
                 self.bad(f'"{setting}" is not a setting of {table}')
 
+    def export_has_no_command_settings(
+        self, data: Mapping[str, Any], waits_for: Check | None
+    ) -> None:
+        if "command" in data:
+            self.bad("a SQL export has no command")
+        if "folder" in data:
+            self.bad("a SQL export has its folder under sql")
+        if "secrets" in data:
+            self.bad(
+                "a SQL export gets its password from its connection; secrets are for a command"
+            )
+        if waits_for is not None and waits_for.command:
+            self.bad("a SQL export can wait only for a query")
+
+    def connection(self, value: Mapping[str, Any], message: str) -> str:
+        name = value.get("connection")
+        if isinstance(name, str) and SECRET_NAME.fullmatch(name):
+            return name
+        self.bad(message)
+        return ""
+
+    def sql(self, value: Any) -> SqlExport | None:
+        if not isinstance(value, Mapping):
+            self.bad(f"sql must be a table like [jobs.{self.key}.sql]")
+            return None
+        self.unknown_keys("sql", value, _SQL_SETTINGS)
+        connection = self.connection(
+            value, "sql needs a connection: the name of a database connection, like warehouse"
+        )
+        query = value.get("query")
+        if not isinstance(query, str) or not query.strip():
+            self.bad("sql needs a query")
+            query = ""
+        folder = value.get("folder")
+        if not isinstance(folder, str) or not folder.strip():
+            self.bad("sql needs a folder")
+            folder = ""
+        elif not is_full(folder):
+            self.bad("the folder of a SQL export must be a full path")
+        file = value.get("file")
+        if not isinstance(file, str) or not file.strip():
+            self.bad("sql needs a file name")
+            file = ""
+        else:
+            problem = sql_files.file_name_problem(file)
+            if problem is not None:
+                self.bad(problem)
+        return SqlExport(connection, query, folder, file)
+
     def waits_for(self, value: Any) -> Check | None:
         if not isinstance(value, Mapping):
             self.bad("waits_for must be a table like { command = ... }")
             return None
         self.unknown_keys("waits_for", value, _CHECK_SETTINGS)
+        # A command or a query given at all counts: one that is not text is never dropped.
         command = value.get("command")
-        if not isinstance(command, str) or not command.strip():
-            self.bad("waits_for needs a command")
-            command = ""
+        has_command = isinstance(command, str) and bool(command.strip())
+        query = value.get("query")
+        has_query = isinstance(query, str) and bool(query.strip())
+        connection: str | None = None
+        if "command" in value and "query" in value:
+            self.bad("waits_for needs a command or a query, not both")
+        elif has_query:
+            connection = self.connection(
+                value, "a query in waits_for needs a connection, like warehouse"
+            )
+        elif "connection" in value:
+            self.bad("waits_for has a connection but no query")
+        elif not has_command:
+            self.bad("waits_for needs a command or a query")
         defaults = Check("")
         return Check(
-            command,
+            command if has_command and isinstance(command, str) else "",
             self.duration("every", value["every"]) if "every" in value else defaults.every_s,
             self.duration("up_to", value["up_to"]) if "up_to" in value else defaults.up_to_s,
             self.choice(value, "then", ("run", "skip"), defaults.then),
+            connection,
+            query if has_query and isinstance(query, str) else None,
         )
 
     def if_fails(self, value: Any) -> tuple[int, int]:
@@ -500,7 +595,18 @@ def to_dict(file: JobsFile) -> dict[str, Any]:
 def job_to_dict(job: Job) -> dict[str, Any]:
     """Only settings that differ from their default. `on_since` is engine state, never written."""
     d = _DEFAULTS
-    out: dict[str, Any] = {"name": job.name, "command": job.command, "folder": job.folder}
+    out: dict[str, Any] = {"name": job.name}
+    if job.sql is not None:
+        sql = job.sql
+        out["sql"] = {
+            "connection": sql.connection,
+            "query": sql.query,
+            "folder": sql.folder,
+            "file": sql.file,
+        }
+    else:
+        out["command"] = job.command
+        out["folder"] = job.folder
     if job.on != d.on:
         out["on"] = job.on
     if job.env:
@@ -513,12 +619,15 @@ def job_to_dict(job: Job) -> dict[str, Any]:
         out["shares"] = list(job.shares)
     if job.waits_for is not None:
         check = job.waits_for
-        out["waits_for"] = {
-            "command": check.command,
-            "every": durations.text(check.every_s),
-            "up_to": durations.text(check.up_to_s),
-            "then": check.then,
-        }
+        wait: dict[str, Any] = (
+            {"connection": check.connection, "query": check.query}
+            if check.query is not None
+            else {"command": check.command}
+        )
+        wait["every"] = durations.text(check.every_s)
+        wait["up_to"] = durations.text(check.up_to_s)
+        wait["then"] = check.then
+        out["waits_for"] = wait
     if job.not_yet:
         out["not_yet"] = sorted(job.not_yet)
     if job.tries > 0 or job.retry_wait_s > 0:
@@ -575,7 +684,10 @@ def dump(file: JobsFile) -> str:
     for key, body in data["shared"].items():
         blocks.append(_table(f"shared.{key}", body))
     for key, body in data["jobs"].items():
-        blocks.append(_table(f"jobs.{key}", body))
+        plain = {setting: value for setting, value in body.items() if setting != "sql"}
+        blocks.append(_table(f"jobs.{key}", plain))
+        if "sql" in body:
+            blocks.append(_table(f"jobs.{key}.sql", body["sql"]))
     return "\n".join(blocks)
 
 
@@ -622,8 +734,18 @@ def _is_control(char: str) -> bool:
     return ord(char) < 32 or ord(char) == 127
 
 
+def folder_of(job: Job) -> str:
+    """The folder a job works in: a SQL export's is under its `sql`."""
+    return job.folder if job.sql is None else job.sql.folder
+
+
 def _string(text: str) -> str:
-    """A literal '...' when it has no single quote and no control character, else a basic string."""
+    """A literal '...' when it has no single quote and no control character. Text with a line feed
+    (a query) is a multi-line literal when it has no three single quotes in a row and no control
+    character but tab and line feed. Else a basic string."""
+    if "\n" in text and "'''" not in text:
+        if not any(_is_control(c) for c in text if c not in "\t\n"):
+            return f"'''\n{text}'''"
     if "'" not in text and not any(_is_control(c) for c in text):
         return f"'{text}'"
     return _basic(text)

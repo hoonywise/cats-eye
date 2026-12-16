@@ -9,6 +9,7 @@ import pytest
 
 from cats_eye import ask, cli, db, jobsfile, paths, proc, store
 from cats_eye.clock import FakeClock
+from cats_eye.connections import Connection
 from cats_eye.model import Request, Run, RunState
 from tests.builders import LA, World, at, job, local
 from tests.cli_helpers import (
@@ -20,7 +21,7 @@ from tests.cli_helpers import (
     saved,
 )
 from tests.helpers import state_of, wait_until
-from tests.test_jobsfile import EXAMPLE
+from tests.test_jobsfile import EXAMPLE, an_export_file
 
 
 def test_load_then_save_gives_the_same_jobs(home: Path, tmp_path: Path):
@@ -89,6 +90,19 @@ def test_a_missing_folder_is_a_warning_when_loading(home: Path, tmp_path: Path):
     assert out.count("Warning:") == 4 and out.endswith("4 jobs loaded.\n")
 
 
+def test_loading_a_sql_export_whose_folder_is_missing_warns_and_loads(home: Path, tmp_path: Path):
+    gone = tmp_path / "gone"
+    file = tmp_path / "jobs.toml"
+    file.write_text(an_export_file(gone))
+    code, out = run_cli(home, "jobs", "load", str(file))
+    assert (code, out) == (
+        0,
+        f"Warning: the folder of Orders export does not exist: {gone}\n"
+        'Warning: Orders export uses the database connection "warehouse", '
+        "which is not set up here.\n1 job loaded.\n",
+    )
+
+
 def test_loading_a_job_whose_secret_is_not_set_up_warns_and_loads(home: Path, tmp_path: Path):
     file = tmp_path / "jobs.toml"
     file.write_text(
@@ -104,6 +118,24 @@ def test_loading_a_job_whose_secret_is_not_set_up_warns_and_loads(home: Path, tm
         'Warning: Report refresh refers to the stored secret "report-token", '
         "which is not set up here.\n1 job loaded.\n",
     )
+
+
+def test_loading_a_job_whose_connection_is_not_set_up_warns_and_loads(home: Path, tmp_path: Path):
+    file = tmp_path / "jobs.toml"
+    file.write_text(
+        an_export_file(tmp_path) + "\n[jobs.orders-export.waits_for]\n"
+        "connection = 'warehouse'\n"
+        "query = 'SELECT 1'\n"
+    )
+    code, out = run_cli(home, "jobs", "load", str(file))
+    assert (code, out) == (
+        0,
+        'Warning: Orders export uses the database connection "warehouse", '
+        "which is not set up here.\n1 job loaded.\n",
+    )
+    with closing(db.connect(home)) as conn:
+        store.put_connection(conn, Connection("warehouse", "sqlite", database=str(tmp_path / "w")))
+    assert run_cli(home, "jobs", "load", str(file)) == (0, "1 job loaded.\n")
 
 
 def test_loading_opens_the_database_once(home: Path, tmp_path: Path, monkeypatch):

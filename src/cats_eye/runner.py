@@ -8,14 +8,14 @@ import logging
 import os
 import sqlite3
 import time
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
-from cats_eye import db, logs, paths, proc, rules, store, stored_secrets
-from cats_eye.clock import Clock
-from cats_eye.model import RunState
+from cats_eye import db, logs, paths, proc, rules, sql_files, sql_launch, store, stored_secrets
+from cats_eye.clock import Clock, local_zone
+from cats_eye.model import Job, Run, RunState
 
 RETRY_EVERY_S = 3.0
 GIVE_UP_AFTER_S = 300.0
@@ -80,11 +80,28 @@ def _run(
         return 0
     # Its stored secrets, if it names any: a value that cannot be found is never a reason not to
     # start (spec 5.4). Looking them up can take a while (a file on a share that does not
-    # answer), so meanwhile the heartbeat goes on and a stop request is looked for.
+    # answer), so meanwhile the heartbeat goes on and a stop request is looked for. A SQL export
+    # looks up its connection's password instead, and starts the SQL program in the data folder.
+    # Its connections are read only when it uses one, its query check's too: the record keeps
+    # that one's password as one the job still wants.
+    defined = sql_launch.connections_for(conn, job, log, f"run {run_id} try {number}")
+    wanted: Mapping[str, str] = job.secrets
+    command: str | Sequence[str] = job.command
+    folder = job.folder
+    if job.sql is not None:
+        wanted = sql_launch.wanted(defined.get(job.sql.connection))
+        command = sql_launch.args(home, "export", str(run_id))
+        folder = str(home)
     found = stored_secrets.NOTHING
-    if job.secrets:
+    if wanted:
         waiting = _Waiting(conn, run_id, number, clock, beat_every, log)
-        looked = stored_secrets.look_up_while(home, job.secrets, waiting.go_on, every_s=poll_every)
+        looked = stored_secrets.look_up_while(
+            home,
+            wanted,
+            waiting.go_on,
+            every_s=poll_every,
+            labels=sql_launch.labels(defined.values()),
+        )
         if looked is None:
             log.info("run %s try %s: %s before it started", run_id, number, waiting.why)
             _finish(conn, run_id, number, try_id, clock, sleep, log, waiting.outcome)
@@ -92,11 +109,15 @@ def _run(
         found = looked
         if found.trouble is not None:
             log.warning("run %s try %s: %s", run_id, number, found.trouble)
-        _record(conn, job.key, found, started, run_id, number, log)
+        keep = sql_launch.wanted_names(job, defined)
+        _record(conn, job.key, found, started, run_id, number, log, keep)
+    add, drop = {**job.env, **found.values}, found.drop
+    if job.sql is not None:
+        add, drop = sql_launch.environment(job.sql.connection, job.env, found)
     try:
         _begin_output(output, stored_secrets.output_lines(found.given))
         began = monotonic()  # the time limit counts from the command's start
-        child = _start(job.command, job.folder, {**job.env, **found.values}, found.drop, output)
+        child = _start(command, folder, add, drop, output)
     except _NotStarted as problem:
         # The try is recorded, so it must end: as a command that could not start, whose job's
         # tries then apply.
@@ -127,6 +148,8 @@ def _run(
             child.kill_tree()  # two copies of one job must never run at once
             _finish(conn, run_id, number, try_id, clock, sleep, log, None)
         else:
+            if outcome.stopped or outcome.timed_out:
+                _drop_partial(job, the_run, log)
             _finish(conn, run_id, number, try_id, clock, sleep, log, outcome)
     except BaseException:
         child.kill_tree()  # no job may keep running once its run can no longer be recorded
@@ -190,11 +213,13 @@ def _record(
     run_id: int,
     number: int,
     log: logging.Logger,
+    wanted: Collection[str],
 ) -> None:
-    """Record where each value came from. A running job is worth more than that record: a
-    database error is logged, and the job goes on."""
+    """Record where each value came from, and drop the record of names the job no longer wants
+    (`wanted`). A running job is worth more than that record: a database error is logged, and
+    the job goes on."""
     try:
-        store.record_secret_uses(conn, job_key, found.given, started, run_id)
+        store.record_secret_uses(conn, job_key, found.given, started, run_id, wanted=wanted)
     except sqlite3.OperationalError as busy:
         log.warning(
             "run %s try %s: the database is busy (%s); no secret record", run_id, number, busy
@@ -206,6 +231,20 @@ def _record(
             number,
             type(error).__name__,
         )
+
+
+def _drop_partial(job: Job, run: Run, log: logging.Logger) -> None:
+    """Remove the partial file of an export the runner ended (stopped or too long), as the SQL
+    program names it: its earlier file is left as it was. Windows can hold it for a moment after
+    the program was ended: that is waited for (`sql_files.remove`). Not done when the run moved
+    on: its next try may be writing that file."""
+    if job.sql is None:
+        return
+    try:
+        name = sql_files.file_name(job.sql.file, run.due_at.astimezone(local_zone()))
+        sql_files.remove(sql_files.partial_path(Path(job.sql.folder) / name))
+    except Exception as error:  # the try must still be recorded
+        log.warning("run %s: its partial file was not removed (%s)", run.id, type(error).__name__)
 
 
 class _NotStarted(Exception):
@@ -231,7 +270,11 @@ def _begin_output(output: Path, lines: bytes) -> None:
 
 
 def _start(
-    command: str, folder: str, env: Mapping[str, str], drop: Collection[str], output: Path
+    command: str | Sequence[str],
+    folder: str,
+    env: Mapping[str, str],
+    drop: Collection[str],
+    output: Path,
 ) -> proc.Child:
     """Start the command with `env` added to this process's environment and the names in `drop`,
     the stored secrets that were not given, taken out of it. Any failure raises _NotStarted,

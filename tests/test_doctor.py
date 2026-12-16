@@ -22,6 +22,7 @@ from cats_eye import (
     stored_secrets,
 )
 from cats_eye.clock import FakeClock, utc
+from cats_eye.model import Check, SqlExport
 from tests.builders import World, after, job, local
 from tests.cli_helpers import saved
 from tests.conftest import FakeKeyring, RaisingKeyring
@@ -563,6 +564,15 @@ def test_jobs_with_something_wrong(tmp_path: Path) -> None:
     assert ("warn", "C waits for a job that is off: B") in texts
 
 
+def test_check_jobs_looks_at_a_sql_exports_folder(tmp_path: Path) -> None:
+    export = SqlExport("warehouse", "select 1", str(tmp_path / "gone"), "o_{date}.csv")
+    jobs = {"a": job("a", command="", folder="", sql=export)}
+    results = doctor.check_jobs(jobs)
+    assert [(r.level, r.text) for r in results] == [
+        ("fail", f"The folder of A does not exist: {tmp_path / 'gone'}")
+    ]
+
+
 def test_jobs_with_nothing_wrong_say_how_many_are_loaded(tmp_path: Path) -> None:
     jobs = {"a": job("a", folder=str(tmp_path)), "b": job("b", folder=str(tmp_path))}
     assert doctor.check_jobs(jobs) == [doctor.Result("ok", "Jobs: 2 jobs are loaded")]
@@ -679,3 +689,115 @@ def test_a_secret_one_job_names_that_is_not_set_up_reads_right(
 
 def test_no_secret_line_when_no_job_names_one(home: Path, fake_keyring: FakeKeyring) -> None:
     assert secret_lines(home) == []
+
+
+def test_each_stored_secret_a_connection_names_has_a_line(
+    home: Path, fake_keyring: FakeKeyring, tmp_path: Path
+) -> None:
+    from cats_eye.connections import Connection
+
+    env = tmp_path / ".env"
+    env.write_text("WH_PASSWORD=pw-not-shown\n")
+    conn = saved(home, World(job("a"), start=local(7)))
+    store.put_stored_secret(
+        conn, stored_secrets.Secret("warehouse-password", False, str(env), "WH_PASSWORD")
+    )
+    for name, secret in (("warehouse", "warehouse-password"), ("reporting", "ghost")):
+        c = Connection(name, "sqlite", password=secret, database=str(tmp_path / f"{name}.db"))
+        store.put_connection(conn, c)  # stored as is: ghost is not set up here
+    conn.close()
+    lines = secret_lines(home)
+    assert lines == [
+        doctor.Result(
+            "warn",
+            "Stored secret ghost: the database connection reporting refers to it, but it is not "
+            "set up here",
+        ),
+        doctor.Result("ok", "Stored secret warehouse-password: its file gives the value"),
+    ]
+    assert not any("not-shown" in r.text for r in lines)
+
+
+def connection_lines(home: Path) -> list[doctor.Result]:
+    results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
+    return [r for r in results if r.text.startswith("Database connection ")]
+
+
+def _put_connections(home: Path, w: World, *names: str, tmp_path: Path) -> None:
+    import sqlite3
+
+    from cats_eye.connections import Connection
+
+    conn = saved(home, w)
+    for name in names:
+        file = tmp_path / f"{name}.db"
+        if name == "warehouse":
+            sqlite3.connect(file).close()
+        store.put_connection(conn, Connection(name, "sqlite", database=str(file)))
+    conn.close()
+
+
+def test_doctor_reports_each_connection(
+    home: Path, tmp_path: Path, fake_keyring: FakeKeyring
+) -> None:
+    _put_connections(home, World(job("a"), start=local(7)), "gone", "warehouse", tmp_path=tmp_path)
+    lines = connection_lines(home)
+    assert [(r.level, r.text.split(":")[0]) for r in lines] == [
+        ("warn", "Database connection gone"),
+        ("ok", "Database connection warehouse"),
+    ]
+    assert lines[1].text.startswith('Database connection warehouse: connected to "warehouse"')
+
+
+def test_doctor_warns_of_a_connection_a_job_uses_but_is_not_set_up(
+    home: Path, tmp_path: Path, fake_keyring: FakeKeyring
+) -> None:
+    export = SqlExport("warehouse", "select 1", str(tmp_path), "o_{date}.csv")
+    w = World(
+        job("a", name="Orders export", command="", folder="", sql=export),
+        job("b", name="Load data", waits_for=Check("", connection="warehouse", query="select 1")),
+        job("c", name="Report refresh", waits_for=Check("", connection="other-db", query="x")),
+        start=local(7),
+    )
+    saved(home, w).close()
+    assert connection_lines(home) == [
+        doctor.Result(
+            "warn",
+            "Database connection other-db: Report refresh uses it, but it is not set up here",
+        ),
+        doctor.Result(
+            "warn",
+            "Database connection warehouse: Load data, Orders export use it,"
+            " but it is not set up here",
+        ),
+    ]
+
+
+def test_doctor_says_nothing_of_connections_when_there_are_none(
+    home: Path, fake_keyring: FakeKeyring
+) -> None:
+    saved(home, World(job("a"), start=local(7))).close()
+    assert connection_lines(home) == []
+
+
+def test_doctor_warns_of_a_connection_whose_password_secret_gives_no_value(
+    home: Path, tmp_path: Path, fake_keyring: FakeKeyring
+) -> None:
+    from cats_eye.connections import Connection
+    from cats_eye.stored_secrets import Secret
+
+    missing = tmp_path / "reports" / ".env"
+    conn = saved(home, World(job("a"), start=local(7)))
+    store.put_stored_secret(conn, Secret("warehouse-password", False, str(missing), "WH_PASSWORD"))
+    c = Connection(
+        "warehouse", "oracle", user="report_user", password="warehouse-password", tns="WH"
+    )
+    store.put_connection(conn, c)
+    conn.close()
+    assert connection_lines(home) == [
+        doctor.Result(
+            "warn",
+            "Database connection warehouse: the stored secret warehouse-password gave no value: "
+            f"the file {missing} is not there",
+        )
+    ]

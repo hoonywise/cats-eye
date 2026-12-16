@@ -6,7 +6,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 
-from cats_eye import alerts, durations, forecast, rules, store, times
+from cats_eye import alerts, durations, forecast, rules, sql_launch, store, times
 from cats_eye.clock import show, show_time
 from cats_eye.jobsfile import DAY_NAMES
 from cats_eye.keeper import PROBLEM as KEEPER_PROBLEM
@@ -132,13 +132,19 @@ def header(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> list[str]:
 
 def secret_notices(conn: sqlite3.Connection, tz: tzinfo) -> list[tuple[str, str]]:
     """(job key, sentence) for each job whose latest start gave a secret from other than its
-    usual source: the file in place of the kept copy, or nothing at all. By job name, then in
-    the order the job lists its secrets. The next start from the usual source clears it."""
-    uses = store.secret_uses(conn)
+    usual source: the file in place of the kept copy, or nothing at all. A connection's password
+    counts as one of its job's secrets (`sql_launch.wanted_names`), and is named by its
+    connection. By job name, then in that order. The next start from the usual source clears it;
+    a record of a name the job no longer wants is not read."""
+    with store.one_reading(conn):
+        uses = store.secret_uses(conn)
+        defined = store.connections(conn)
+        jobs = store.jobs(conn)
     notices: list[tuple[str, str]] = []
-    for key, job in store.jobs(conn).items():
-        order = list(job.secrets)
-        mine = [use for use in uses.get(key, []) if use.env_name in job.secrets]
+    for key, job in jobs.items():
+        order = sql_launch.wanted_names(job, defined)
+        labels = sql_launch.labels(defined[n] for n in job.connection_names() if n in defined)
+        mine = [use for use in uses.get(key, []) if use.env_name in order]
         for use in sorted(mine, key=lambda use: order.index(use.env_name)):
             when = show(use.at, tz)
             if use.source == FILE and use.reason is not None:
@@ -153,8 +159,8 @@ def secret_notices(conn: sqlite3.Connection, tz: tzinfo) -> list[tuple[str, str]
                 notices.append(
                     (
                         key,
-                        f"{job.name} was not given {use.env_name} when it last started "
-                        f"({when}): {use.reason}.",
+                        f"{job.name} was not given {labels.get(use.env_name, use.env_name)} "
+                        f"when it last started ({when}): {use.reason}.",
                     )
                 )
     return notices

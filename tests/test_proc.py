@@ -49,6 +49,19 @@ def test_output_goes_to_the_file(tmp_path: Path):
     assert child.poll() == 0 and b"hello" in out.read_bytes()
 
 
+def test_a_program_given_as_a_list_starts_without_a_shell(tmp_path: Path):
+    out = tmp_path / "out.log"
+    child = proc.Child.start(
+        [sys.executable, "-c", "import sys; print(sys.argv[1:])", "a b", "&x"],
+        cwd=str(tmp_path),
+        env=os.environ,
+        output=out,
+    )
+    wait_until(lambda: child.poll() is not None)
+    assert child.poll() == 0
+    assert out.read_text().strip() == "['a b', '&x']"
+
+
 def test_kill_tree_ends_the_grandchild_too(tmp_path: Path):
     pidfile = tmp_path / "grandchild.pid"
     child = proc.Child.start(

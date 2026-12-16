@@ -17,6 +17,10 @@ from cats_eye.model import At, Job, Run, State
 from tests.builders import LA, at
 
 SCRIPTS = Path(__file__).parent / "scripts"
+# A job's own value named as a connection's password is handed over in: that name is refused when
+# a job is loaded, in any case on Windows (`jobsfile.kept_for_cats_eye`). Elsewhere a name in
+# another case still loads, and must be taken out all the same.
+OWN_PASSWORD_VALUE = {} if os.name == "nt" else {"cats_eye_db_password_warehouse": "from-job"}
 
 
 def script(name: str, *args: object) -> str:

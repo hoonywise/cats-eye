@@ -32,6 +32,7 @@ from cats_eye.model import (
 )
 
 if TYPE_CHECKING:  # stored_secrets imports this module, so `Secret` is imported where it is used
+    from cats_eye.connections import Connection
     from cats_eye.stored_secrets import Given, Secret
 
 _log = logging.getLogger("cats_eye.scheduler")  # clean_up runs in the scheduler, so its log
@@ -198,6 +199,35 @@ def delete_stored_secret(conn: sqlite3.Connection, name: str) -> None:
         conn.execute("DELETE FROM stored_secrets WHERE name = ?", (name,))
 
 
+# ---------------------------------------------------------------- database connections
+
+
+def connections(conn: sqlite3.Connection) -> "dict[str, Connection]":
+    """The database connections, in order of name. A password is never in the database: only the
+    name of a stored secret."""
+    from cats_eye.connections import from_spec
+
+    rows = conn.execute("SELECT name, spec FROM connections ORDER BY name").fetchall()
+    return {row["name"]: from_spec(row["name"], json.loads(row["spec"])) for row in rows}
+
+
+def put_connection(conn: sqlite3.Connection, c: "Connection") -> None:
+    """Add the connection, or replace the one of that name."""
+    from cats_eye.connections import to_spec
+
+    with db.transaction(conn):
+        conn.execute(
+            "INSERT INTO connections (name, spec) VALUES (?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET spec = excluded.spec",
+            (c.name, json.dumps(to_spec(c))),
+        )
+
+
+def delete_connection(conn: sqlite3.Connection, name: str) -> None:
+    with db.transaction(conn):
+        conn.execute("DELETE FROM connections WHERE name = ?", (name,))
+
+
 @dataclass(frozen=True)
 class Use:
     """Where one entry of a job's secrets came from at its latest start: names, the source word
@@ -218,10 +248,30 @@ def record_secret_uses(
     given: "Sequence[Given]",
     at: datetime,
     run_id: int | None,
+    *,
+    wanted: Collection[str] | None = None,
 ) -> None:
-    """Replace the job's record with what this start gave, in one transaction."""
+    """Replace the job's record of the names in `given` with what this start gave, in one
+    transaction. The record of its other names the job still wants (`wanted`, the names its
+    starts look up: `sql_launch.wanted_names`) is left as it is: a job's command is given its own
+    secrets and its query check its connection's password, and an ask must not wipe the record
+    of the job's last start. The record of a name it no longer wants is dropped, so a name put
+    back later brings back no notice of an old start. With no `wanted`, only the names in
+    `given` are touched."""
     with db.transaction(conn):
-        conn.execute("DELETE FROM secret_uses WHERE job_key = ?", (job_key,))
+        if wanted is not None:
+            kept = {*wanted, *(one.env_name for one in given)}
+            recorded = conn.execute(
+                "SELECT env_name FROM secret_uses WHERE job_key = ?", (job_key,)
+            ).fetchall()
+            conn.executemany(
+                "DELETE FROM secret_uses WHERE job_key = ? AND env_name = ?",
+                [(job_key, row["env_name"]) for row in recorded if row["env_name"] not in kept],
+            )
+        conn.executemany(
+            "DELETE FROM secret_uses WHERE job_key = ? AND env_name = ?",
+            [(job_key, one.env_name) for one in given],
+        )
         conn.executemany(
             "INSERT INTO secret_uses (job_key, env_name, secret, source, reason, at, run_id) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -233,7 +283,7 @@ def record_secret_uses(
 
 
 def secret_uses(conn: sqlite3.Connection) -> dict[str, list[Use]]:
-    """Each job's record, by job key, in the order its secrets were given."""
+    """Each job's record, by job key, in the order it was written."""
     uses: dict[str, list[Use]] = {}
     for row in conn.execute("SELECT * FROM secret_uses ORDER BY job_key, rowid"):
         uses.setdefault(row["job_key"], []).append(

@@ -10,6 +10,9 @@ from typing import Any
 # A stored secret's name; used with fullmatch. Here, not in stored_secrets, so jobsfile can use it
 # without importing the store.
 SECRET_NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+# How the environment name a connection's password is handed over in starts. Here, not in
+# connections, so jobsfile can keep it from a job's own names without importing the store.
+PASSWORD_ENV_PREFIX = "CATS_EYE_DB_PASSWORD_"
 
 
 class RunState(StrEnum):
@@ -76,6 +79,20 @@ class Check:
     every_s: int = 300
     up_to_s: int = 2700
     then: str = "run"  # "run" | "skip"
+    # A query check has no command; both are set. The connection is a database connection's name.
+    connection: str | None = None
+    query: str | None = None
+
+
+@dataclass(frozen=True)
+class SqlExport:
+    """A job that saves a query's rows as a CSV file: the connection's name, the query's text, the
+    full path of the folder and the file name pattern (it may hold `{date}`)."""
+
+    connection: str
+    query: str
+    folder: str
+    file: str
 
 
 @dataclass(frozen=True)
@@ -88,6 +105,8 @@ class Job:
     env: Mapping[str, str] = field(default_factory=dict)
     # Environment name -> the name of a stored secret that gives its value when the job starts.
     secrets: Mapping[str, str] = field(default_factory=dict)
+    # A SQL export has no command and no folder of its own (its folder is `sql.folder`).
+    sql: SqlExport | None = None
     start: At | Every | After | None = None
     shares: tuple[str, ...] = ()
     waits_for: Check | None = None
@@ -102,6 +121,20 @@ class Job:
     usual_length_s: int | None = None
     on_since: datetime | None = None
     changed_on_page: bool = False  # last changed on the page; never in a jobs file
+
+    def connection_uses(self) -> tuple[tuple[str, str], ...]:
+        """The database connections it uses, as `(name, "export" | "check")`: its export's
+        first, then its query check's."""
+        uses: list[tuple[str, str]] = []
+        if self.sql is not None:
+            uses.append((self.sql.connection, "export"))
+        if self.waits_for is not None and self.waits_for.connection is not None:
+            uses.append((self.waits_for.connection, "check"))
+        return tuple(uses)
+
+    def connection_names(self) -> list[str]:
+        """The names of the database connections it uses, each once: its export's first."""
+        return list(dict.fromkeys(name for name, _ in self.connection_uses()))
 
 
 @dataclass(frozen=True)

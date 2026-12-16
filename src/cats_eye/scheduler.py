@@ -11,7 +11,7 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, tzinfo
@@ -27,6 +27,7 @@ from cats_eye import (
     proc,
     rules,
     secrets,
+    sql_launch,
     store,
     stored_secrets,
     times,
@@ -545,23 +546,42 @@ class Scheduler:
         if job is None or job.waits_for is None:
             self.log.warning("run %s: there is no check to ask", run_id)
             return
+        check = job.waits_for
         folder = paths.output_dir(self.home, run_id)
         folder.mkdir(parents=True, exist_ok=True)
         output = folder / "check.log"
         # The job's stored secrets, as its command gets them (runner._run), said before each ask,
         # never waited for longer than CHECK_LOOKUP_S: the tick must go on. The check is asked
         # whatever becomes of the record and the lines: the rules have already moved its next ask
-        # on by its interval.
+        # on by its interval. A query check looks up only its connection's password, and starts
+        # the SQL program in the data folder.
+        defined = sql_launch.connections_for(self.conn, job, self.log, f"run {run_id}")
+        wanted: Mapping[str, str] = job.secrets
+        command: str | Sequence[str] = check.command
+        cwd = job.folder
+        if check.query is not None:
+            wanted = sql_launch.wanted(defined.get(check.connection or ""))
+            command = sql_launch.args(self.home, "check", str(run_id))
+            cwd = str(self.home)
         found, started = stored_secrets.NOTHING, now
-        if job.secrets:
-            found = stored_secrets.look_up(self.home, job.secrets, within_s=CHECK_LOOKUP_S)
-            self._say_check_secrets(run_id, job.key, found, now, output)
+        if wanted:
+            found = stored_secrets.look_up(
+                self.home,
+                wanted,
+                within_s=CHECK_LOOKUP_S,
+                labels=sql_launch.labels(defined.values()),
+            )
+            keep = sql_launch.wanted_names(job, defined)
+            self._say_check_secrets(run_id, job.key, found, now, output, keep)
             started = self.clock.now()  # its CHECK_LIMIT_S counts from here
+        add, drop = {**job.env, **found.values}, found.drop
+        if check.query is not None:
+            add, drop = sql_launch.environment(check.connection or "", job.env, found)
         try:
             child = proc.Child.start(
-                job.waits_for.command,
-                cwd=job.folder,
-                env=stored_secrets.environment(os.environ, {**job.env, **found.values}, found.drop),
+                command,
+                cwd=cwd,
+                env=stored_secrets.environment(os.environ, add, drop),
                 output=output,
             )
         except proc.CannotStart as problem:
@@ -572,14 +592,21 @@ class Scheduler:
         self._checks[run_id] = _CheckGoing(child, now, started)
 
     def _say_check_secrets(
-        self, run_id: int, job_key: str, found: stored_secrets.Found, now: datetime, output: Path
+        self,
+        run_id: int,
+        job_key: str,
+        found: stored_secrets.Found,
+        now: datetime,
+        output: Path,
+        wanted: Collection[str],
     ) -> None:
-        """Log why some of a check's secrets were not looked up, record where each came from, and
-        write their lines at the top of its output. A failure of either is logged, by its kind."""
+        """Log why some of a check's secrets were not looked up, record where each came from
+        (dropping the record of names its job no longer wants: `wanted`), and write their lines
+        at the top of its output. A failure of either is logged, by its kind."""
         if found.trouble is not None:
             self.log.warning("run %s: its check's secrets: %s", run_id, found.trouble)
         try:
-            store.record_secret_uses(self.conn, job_key, found.given, now, run_id)
+            store.record_secret_uses(self.conn, job_key, found.given, now, run_id, wanted=wanted)
         except sqlite3.Error as error:
             self.log.warning(
                 "run %s: the record of its check's secrets was not written (%s)",

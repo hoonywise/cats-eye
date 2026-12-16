@@ -18,13 +18,15 @@ from zoneinfo import ZoneInfoNotFoundError
 
 import pytest
 
-from cats_eye import alerts, db, jobsfile, proc, rules, scheduler, store
+from cats_eye import alerts, db, jobsfile, proc, rules, scheduler, store, today
 from cats_eye.clock import FakeClock, to_text
+from cats_eye.connections import Connection
 from cats_eye.model import Change, Check, JobsFile, Request, Run, RunState, State
-from cats_eye.stored_secrets import Secret
+from cats_eye.stored_secrets import FILE, Given, Secret
 from tests.builders import LA, WED, after, at, job, local
 from tests.conftest import FakeKeyring
 from tests.helpers import (
+    OWN_PASSWORD_VALUE,
     at_now,
     fake_spawn,
     is_alive,
@@ -238,6 +240,67 @@ def test_a_check_is_given_the_jobs_secrets_too(home, tmp_path):
     ]
 
 
+def query_checked(home: Path, tmp_path: Path, done: int, **settings) -> scheduler.Scheduler:
+    """A scheduler with one job, due now, that waits for `select done from load_log` to say yes
+    on the SQLite connection `warehouse`, where `load_log.done` is `done`."""
+    path = tmp_path / "warehouse.db"
+    db_conn = sqlite3.connect(path)
+    db_conn.execute("create table load_log (done integer)")
+    db_conn.execute("insert into load_log values (?)", (done,))
+    db_conn.commit()
+    db_conn.close()
+    conn = db.connect(home)
+    try:
+        store.put_connection(conn, Connection("warehouse", "sqlite", database=str(path)))
+    finally:
+        conn.close()
+    check = Check("", every_s=1, connection="warehouse", query="select done from load_log")
+    return scheduler_with(
+        home,
+        job("a", command=script("exit_with.py", 0), start=at_now(), waits_for=check, **settings),
+    )
+
+
+def check_log_so_far(home: Path) -> bytes:
+    try:
+        return check_log(home)
+    except FileNotFoundError:
+        return b""
+
+
+def test_a_query_check_lets_its_job_start_when_it_says_yes(home, tmp_path):
+    s = query_checked(home, tmp_path, 1)
+    ticking(s, lambda: state_of(home, "a") == "succeeded")
+    assert b'cats-eye: asked "warehouse": yes.' in check_log(home).splitlines()
+
+
+def test_a_query_check_that_says_no_keeps_its_job_waiting(home, tmp_path):
+    s = query_checked(home, tmp_path, 0)
+    said = b'cats-eye: asked "warehouse": not yet, the first value is zero.'
+    ticking(s, lambda: said in check_log_so_far(home).splitlines())
+    assert state_of(home, "a") == "waiting_check"
+
+
+def test_an_inherited_password_variable_never_reaches_a_query_check(home, tmp_path, monkeypatch):
+    """The connection names no password: the account's own variable of that name, and one in the
+    job's values, are taken out all the same (stage 3 spec 5.4)."""
+    monkeypatch.setenv("CATS_EYE_DB_PASSWORD_WAREHOUSE", "inherited")
+    seen: list[dict[str, str]] = []
+    real = proc.Child.start
+
+    def start(cls, command, **kwargs):
+        seen.append(dict(kwargs["env"]))
+        return real(command, **kwargs)
+
+    monkeypatch.setattr(proc.Child, "start", classmethod(start))
+    s = query_checked(home, tmp_path, 1, env={**OWN_PASSWORD_VALUE, "REGION": "x"})
+    ticking(s, lambda: state_of(home, "a") == "succeeded")
+    assert seen
+    for env in seen:
+        assert not {k for k in env if k.upper() == "CATS_EYE_DB_PASSWORD_WAREHOUSE"}
+        assert env["REGION"] == "x"
+
+
 def test_a_check_is_asked_when_the_record_of_its_secrets_cannot_be_written(
     home, tmp_path, monkeypatch
 ):
@@ -353,6 +416,58 @@ def test_a_check_of_a_job_without_secrets_reads_and_records_nothing_about_them(h
     s.tick()  # asks the check
     assert (home / "output" / str(latest(home, "a").id) / "check.log").exists()
     assert touched == []
+
+
+def test_a_query_check_leaves_the_record_of_its_jobs_own_secrets(home, tmp_path):
+    """A job's command is given its own secrets and its query check its connection's password:
+    an ask records the password, and leaves the record of the job's own secrets, and their
+    notice, as the job's last start left them."""
+    password_file = tmp_path / "warehouse" / ".env"
+    password_file.parent.mkdir()
+    password_file.write_text("WAREHOUSE_PASSWORD=pw-123\n")
+    path = tmp_path / "warehouse.db"
+    sqlite3.connect(path).close()
+    conn = db.connect(home)
+    try:
+        secret = Secret("warehouse-password", False, str(password_file), "WAREHOUSE_PASSWORD")
+        store.put_stored_secret(conn, secret)
+        c = Connection("warehouse", "sqlite", password="warehouse-password", database=str(path))
+        store.put_connection(conn, c)  # stored as is: SQLite ignores the password
+    finally:
+        conn.close()
+    a = job(
+        "a",
+        name="Report refresh",
+        start=at("08:00"),
+        secrets={"REPORT_TOKEN": "report-token"},
+        waits_for=Check("", every_s=600, connection="warehouse", query="select 1"),
+    )
+    s = scheduler_with(home, a, clock=FakeClock(local(8)), spawn=fake_spawn)
+    conn = db.connect(home)
+    try:  # its last start got report-token from the file: the kept copy was missing
+        reason = 'the stored secret "report-token" has no kept copy here'
+        fell_back = Given("REPORT_TOKEN", "report-token", FILE, reason, "line")
+        store.record_secret_uses(conn, "a", [fell_back], local(7), None)
+        before = today.secret_notices(conn, LA)
+    finally:
+        conn.close()
+    assert [key for key, _ in before] == ["a"]
+    s.tick()  # asks the check
+    conn = db.connect(home)
+    try:
+        uses = store.secret_uses(conn)["a"]
+        after = today.secret_notices(conn, LA)
+    finally:
+        conn.close()
+    assert [(use.env_name, use.source) for use in uses] == [
+        ("REPORT_TOKEN", FILE),
+        ("CATS_EYE_DB_PASSWORD_WAREHOUSE", FILE),
+    ]
+    assert after == before
+    assert check_log(home).splitlines()[0] == (
+        f'cats-eye: the password of the database connection "warehouse" comes from the file '
+        f"{password_file}.".encode()
+    )
 
 
 def test_a_checks_own_time_counts_from_after_its_lookup(home, tmp_path, monkeypatch):
