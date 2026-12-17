@@ -19,7 +19,7 @@ from tests.dash_helpers import asked_to_end, dash_beat, save_setting, served_fro
 expect: Any = pytest.importorskip("playwright.sync_api").expect
 
 if TYPE_CHECKING:
-    from playwright.sync_api import FloatRect, Locator
+    from playwright.sync_api import FloatRect, Locator, Page
 
 
 CUT = "label => label.scrollWidth > label.clientWidth"  # the label is cut short
@@ -52,6 +52,21 @@ def right(place: "FloatRect") -> float:
 def overlap(one: "FloatRect", other: "FloatRect") -> bool:
     """The two boxes share some width (on the same line: the tests compare boxes in one row)."""
     return one["x"] < right(other) and other["x"] < right(one)
+
+
+def draw_into(page: "Page", doc: dict[str, Any], range_id: str, root_id: str = "drawn") -> None:
+    """Draws the day document `doc` with the page's own timeline.js into a new element with the id
+    `root_id` at the end of the page, showing the range `range_id`, with now the document's."""
+    page.evaluate(
+        """async ([doc, rangeId, rootId]) => {
+            const { draw } = await import("/static/timeline.js");
+            const root = document.createElement("div");
+            root.id = rootId;
+            document.body.append(root);
+            draw(root, doc, rangeId, Date.parse(doc.now));
+        }""",
+        [doc, range_id, root_id],
+    )
 
 
 def test_the_morning_is_drawn(served, page):
@@ -193,16 +208,7 @@ def test_failed_and_stopped_bars_have_a_shape_of_their_own(served_looks, page):
 def test_every_look_has_its_own_shape(served, page):
     url, _, _ = served
     page.goto(url)
-    page.evaluate(
-        """async (doc) => {
-            const { draw } = await import("/static/timeline.js");
-            const root = document.createElement("div");
-            root.id = "looks";
-            document.body.append(root);
-            draw(root, doc, "day", Date.parse(doc.now));
-        }""",
-        _every_look(),
-    )
+    draw_into(page, _every_look(), "day", "looks")
 
     def drawn(key, shape):
         return page.locator(f"#looks .ce-row[data-job={key}] {shape}")
@@ -676,21 +682,153 @@ def _a_skip_under_a_running_run() -> dict[str, Any]:
 def test_a_label_over_another_pieces_mark_does_not_hide_it(served, page):
     url, _, _ = served
     page.goto(url)
-    page.evaluate(
-        """async (doc) => {
-            const { draw } = await import("/static/timeline.js");
-            const root = document.createElement("div");
-            root.id = "drawn";
-            document.body.append(root);
-            draw(root, doc, "day", Date.parse(doc.now));
-        }""",
-        _a_skip_under_a_running_run(),
-    )
+    draw_into(page, _a_skip_under_a_running_run(), "day")
     running, skip = page.locator("#drawn .ce-lab").all()
     expected = box(page.locator("#drawn .ce-bar.ce-exp"))
     assert overlap(box(skip), expected)  # its room runs to the running label
     assert skip.evaluate(COLOUR) == CLEAR  # so the expected bar shows through it
     assert running.evaluate(COLOUR) != CLEAR  # over no mark: its background as before
+
+
+def _moment(h: int, m: int, s: int = 0) -> str:
+    """Today's local moment h:m:s, as the day document writes moments."""
+    return to_text(local(h, m) + timedelta(seconds=s))
+
+
+def _piece(
+    state: str, symbol: str, words: str, marks: list[tuple[str, str, str | None]]
+) -> dict[str, Any]:
+    """A piece of the row "Export test", labelled at the end of its last mark (or its start)."""
+    return {
+        "run": None,
+        "state": state,
+        "symbol": symbol,
+        "words": words,
+        "tip": f"Export test: {words}",
+        "marks": [{"look": look, "start": s, "end": e} for look, s, e in marks],
+        "label_at": marks[-1][2] or marks[-1][1],
+    }
+
+
+def _one_row(
+    now: str, pieces: list[dict[str, Any]], *ranges: tuple[str, int, int]
+) -> dict[str, Any]:
+    """A day document with one row, "Export test", of these pieces, now at `now`, and each range
+    as (its id, its first hour, its last hour) of today, with a tick on each hour."""
+
+    def shown(range_id: str, first: int, last: int) -> dict[str, Any]:
+        hours = [local(0) + timedelta(hours=h) for h in range(first, last + 1)]
+        ticks = [{"at": to_text(hour), "label": str(hour.hour)} for hour in hours]
+        return {
+            "id": range_id,
+            "label": range_id,
+            "start": ticks[0]["at"],
+            "end": ticks[-1]["at"],
+            "ticks": ticks,
+        }
+
+    return {
+        "now": now,
+        "is_today": True,
+        "now_label": "now",
+        "ranges": [shown(*found) for found in ranges],
+        "rows": [
+            {"key": "export", "name": "Export test", "on": True, "rule": "", "pieces": pieces}
+        ],
+    }
+
+
+def _three_short_runs_minutes_apart() -> dict[str, Any]:
+    """An export that succeeded at 7:48 PM, failed at 7:59 and succeeded again at 8:00, each run a
+    few seconds long, at 8:02; seen from 7 AM to 10 PM ("evening") or on the whole day ("day")."""
+    return _one_row(
+        _moment(20, 2),
+        [
+            _piece(
+                "succeeded",
+                "✓",
+                "succeeded (2s)",
+                [("ok", _moment(19, 48, 10), _moment(19, 48, 12))],
+            ),
+            _piece("failed", "✗", "failed (3s)", [("bad", _moment(19, 59, 5), _moment(19, 59, 8))]),
+            _piece(
+                "succeeded", "✓", "succeeded (4s)", [("ok", _moment(20, 0, 10), _moment(20, 0, 14))]
+            ),
+        ],
+        ("evening", 7, 22),
+        ("day", 0, 24),
+    )
+
+
+@pytest.mark.parametrize(("width", "range_id"), [(WIDTH, "evening"), (900, "day")])
+def test_runs_minutes_apart_label_the_newest_after_its_own_mark(served, page, width, range_id):
+    """A run that began after another ended stops that run's label, however close the two are on
+    the track (on the whole day in a narrow window, a minute is less than a pixel): the words after
+    the newest mark are the newest run's, not an older one's."""
+    url, _, _ = served
+    page.set_viewport_size({"width": width, "height": HEIGHT})
+    page.goto(url)
+    draw_into(page, _three_short_runs_minutes_apart(), range_id)
+    labels = page.locator("#drawn .ce-lab")
+    expect(labels).to_have_count(3)
+    assert labels.nth(1).bounding_box() is None  # the failed run's: no room before the newest mark
+    assert labels.nth(2).inner_text() == "✓ succeeded (4s)"
+    bars = page.locator("#drawn .ce-bar")
+    first, newest, said = box(bars.nth(0)), box(bars.nth(2)), box(labels.nth(2))
+    # It begins at the newest run's own mark: past its start, within the gap after its end.
+    assert newest["x"] < said["x"] <= right(newest) + 6
+    oldest = labels.nth(0).bounding_box()  # not shown, or moved before the first mark
+    assert oldest is None or right(oldest) <= first["x"]
+
+
+def test_a_cross_just_after_a_run_ends_stops_that_runs_label(served, page):
+    """A skip two minutes after a run is drawn as a cross centred on its moment, so its drawn edge
+    lies before the run's end; by its moment it begins later, and the run's label is not drawn
+    over it and past it."""
+    url, _, _ = served
+    page.goto(url)
+    doc = _one_row(
+        _moment(20, 5),
+        [
+            _piece("succeeded", "✓", "succeeded (3m)", [("ok", _moment(19, 55), _moment(19, 58))]),
+            _piece("skipped", "–", "skipped", [("none", _moment(20, 0), None)]),
+        ],
+        ("evening", 7, 22),
+    )
+    draw_into(page, doc, "evening")
+    done, skip = page.locator("#drawn .ce-lab").all()
+    bar, cross = box(page.locator("#drawn .ce-bar.ce-ok")), box(page.locator("#drawn .ce-none"))
+    shown = done.bounding_box()  # not shown, or moved before its own bar
+    assert shown is None or right(shown) <= bar["x"]
+    expect(skip).to_be_visible()
+    assert box(skip)["x"] >= cross["x"] + cross["width"] / 2
+
+
+def test_a_running_label_with_a_run_planned_in_its_gap_moves_before_its_piece(served, page):
+    """A run planned to start a minute and a half after the running one is expected to end leaves
+    the running label no room after it; with the end of the track near, it moves before its piece,
+    in full, as it would with nothing planned there."""
+    url, _, _ = served
+    page.goto(url)
+    running: list[tuple[str, str, str | None]] = [
+        ("run", _moment(15, 30), "now"),
+        ("expected", "now", _moment(15, 43, 30)),
+    ]
+    planned: list[tuple[str, str, str | None]] = [("planned", _moment(15, 45), _moment(15, 58, 30))]
+    doc = _one_row(
+        _moment(15, 35),
+        [
+            _piece("running", "●", "running, ends about 3:43 PM", running),
+            _piece("planned", "○", "planned, ends about 3:58 PM", planned),
+        ],
+        ("busy", 9, 17),
+    )
+    draw_into(page, doc, "busy")
+    said = page.locator("#drawn .ce-lab").nth(0)
+    expect(said).to_be_visible()
+    expect(said).to_have_class(re.compile(r"\bbefore\b"))
+    assert not said.evaluate(CUT)
+    assert right(box(said)) <= box(page.locator("#drawn .ce-bar.ce-run"))["x"]
 
 
 # ---------------------------------------------------------------- the eye in shape and words
