@@ -10,9 +10,18 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from cats_eye import db, store, stored_secrets
+from cats_eye import db, sql_files, store, stored_secrets
 from cats_eye.connections import Connection
-from tests.browser.test_edit import saved_from_the_dialog, stored
+from cats_eye.dashboard import forms
+from cats_eye.model import SqlExport
+from tests.browser.test_edit import (
+    requests_made,
+    saved_from_the_dialog,
+    saved_unchanged,
+    stored,
+)
+from tests.builders import LA
+from tests.dash_helpers import START
 
 expect: Any = pytest.importorskip("playwright.sync_api").expect
 
@@ -199,3 +208,210 @@ def test_a_test_that_fails_is_shown_as_a_failure(settings_served, page, tmp_path
     expect(page.locator("#connections-error")).to_have_text(re.compile(r"^local: "))
     expect(page.locator("#connections-said")).to_be_hidden()
     expect(page.locator("#connections-waiting")).to_be_hidden()
+
+
+QUERY = "select 'a;b' as x,\n  100 % 7 as y -- café\nfrom dual;\n"
+
+
+@pytest.fixture
+def warehouse(served, tmp_path):
+    """The database connection warehouse, set up here (a SQLite file), on the served dashboard."""
+    _, _, home = served
+    with closing(db.connect(home)) as conn:
+        store.put_connection(
+            conn, Connection("warehouse", "sqlite", database=str(tmp_path / "w.db"))
+        )
+    return served
+
+
+def test_a_sql_export_is_added_from_the_form(served, warehouse, page, tmp_path):
+    url, _, home = served
+    page.goto(f"{url}/jobs/new")
+    expect(page.locator("#form-parts")).to_be_enabled()
+    expect(page.locator("input[name=runs][value=command]")).to_be_checked()
+    expect(page.locator("#f-sql-connection option")).to_have_text(["warehouse"])
+    page.fill("#f-name", "Orders export")
+    expect(page.locator("#f-key")).to_have_value("orders-export")
+    page.select_option("#f-sql-connection", "warehouse")
+    page.fill("#f-sql-query", QUERY)
+    expect(page.locator("input[name=runs][value=sql]")).to_be_checked()  # typing chose it
+    page.fill("#f-sql-folder", str(tmp_path))
+    page.fill("#f-sql-file", "orders_{date}.csv")
+    today = sql_files.file_name("orders_{date}.csv", START.astimezone(LA))
+    expect(page.locator("#f-sql-today")).to_have_text(f"Today that is {today}.")
+    page.fill("#f-sql-file", "")
+    expect(page.locator("#f-sql-today")).to_have_text("")
+    page.fill("#f-sql-file", "orders_{date}.csv")
+    expect(page.locator("#f-sql-today")).to_have_text(f"Today that is {today}.")
+    page.get_by_role("button", name="Save").click()
+    saved_from_the_dialog(page, "Orders export will be saved.", "Orders export is saved.")
+    with closing(db.connect(home)) as conn:
+        job = store.get_job(conn, "orders-export")
+    assert job is not None
+    assert job.sql == SqlExport("warehouse", QUERY, str(tmp_path), "orders_{date}.csv")
+    assert (job.command, job.folder, dict(job.secrets)) == ("", "", {})
+
+
+def test_a_file_name_that_cannot_be_used_is_said(served, warehouse, page):
+    url, _, _ = served
+    page.goto(f"{url}/jobs/new")
+    expect(page.locator("#form-parts")).to_be_enabled()
+    page.fill("#f-sql-file", "a/b.csv")
+    problem = sql_files.file_name_problem("a/b.csv")
+    assert problem is not None
+    expect(page.locator("#f-sql-today")).to_have_text(f"That name cannot be used: {problem}.")
+
+
+def test_the_form_says_when_there_are_no_connections(served, page):
+    url, _, _ = served
+    page.goto(f"{url}/jobs/new")
+    expect(page.locator("#form-parts")).to_be_enabled()
+    expect(page.locator("#f-connections-known")).to_have_text(
+        "There are no database connections yet. Add them on the settings page."
+    )
+
+
+def test_a_query_is_kept_exactly_as_pasted(served, warehouse, page, tmp_path):
+    url, _, home = served
+    sql = {
+        "connection": "warehouse",
+        "query": QUERY,
+        "folder": str(tmp_path),
+        "file": "orders_{date:%Y%m%d}.csv",
+    }
+    stored(home, "report", {"name": "Report", "sql": sql})
+    page.goto(f"{url}/jobs/report/edit")
+    expect(page.locator("input[name=runs][value=sql]")).to_be_checked()
+    expect(page.locator("#f-sql-query")).to_have_value(QUERY)
+    expect(page.locator("#f-connections-known")).to_have_text("")
+    page.fill("#f-name", "Report two")
+    page.get_by_role("button", name="Save").click()
+    saved_from_the_dialog(page, "Report two will be saved.", "Report two is saved.")
+    with closing(db.connect(home)) as conn:
+        job = store.get_job(conn, "report")
+    assert job is not None and job.name == "Report two"
+    assert job.sql == SqlExport("warehouse", QUERY, str(tmp_path), "orders_{date:%Y%m%d}.csv")
+
+
+def test_a_query_check_comes_back_as_it_was(served, warehouse, page):
+    url, _, home = served
+    query = {
+        "connection": "warehouse",
+        "query": QUERY,
+        "every": "10m",
+        "up_to": "1h",
+        "then": "skip",
+    }
+    before = stored(
+        home, "report", {"name": "Report", "command": "true", "folder": ".", "waits_for": query}
+    )
+    page.goto(f"{url}/jobs/report/edit")
+    expect(page.locator("input[name=check][value=query]")).to_be_checked()
+    expect(page.locator("#f-check-connection")).to_have_value("warehouse")
+    expect(page.locator("#f-check-query")).to_have_value(QUERY)
+    expect(page.locator("#f-check-command")).to_have_value("")
+    expect(page.locator("#f-check-every")).to_have_value("10m")
+    expect(page.locator("#f-check-up-to")).to_have_value("1h")
+    expect(page.locator("input[name=check-then][value=skip]")).to_be_checked()
+    saved_unchanged(page, home, "report", before)
+
+
+def test_a_command_check_still_comes_back_as_it_was(served, page):
+    url, _, home = served
+    check = {"command": "true", "every": "10m", "up_to": "1h", "then": "skip"}
+    before = stored(
+        home, "report", {"name": "Report", "command": "true", "folder": ".", "waits_for": check}
+    )
+    page.goto(f"{url}/jobs/report/edit")
+    expect(page.locator("input[name=check][value=command]")).to_be_checked()
+    expect(page.locator("#f-check-command")).to_have_value("true")
+    saved_unchanged(page, home, "report", before)
+
+
+def test_a_connection_not_set_up_here_is_kept_and_refused(served, page):
+    url, _, home = served
+    query = {"connection": "gone", "query": "select 1"}
+    before = stored(
+        home, "report", {"name": "Report", "command": "true", "folder": ".", "waits_for": query}
+    )
+    page.goto(f"{url}/jobs/report/edit")
+    expect(page.locator("#f-check-connection option:checked")).to_have_text(
+        "gone (not set up here)"
+    )
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("#form-mistakes li")).to_have_text(
+        [forms.CONNECTION_UNKNOWN.format(name="gone")]
+    )
+    assert requests_made(home) == 0
+    with closing(db.connect(home)) as conn:
+        assert store.get_job(conn, "report") == before
+
+
+def test_a_sql_export_whose_connection_is_gone_is_kept_and_refused(served, page, tmp_path):
+    url, _, home = served
+    sql = {"connection": "gone", "query": "select 1", "folder": str(tmp_path), "file": "a.csv"}
+    stored(home, "report", {"name": "Report", "sql": sql})
+    page.goto(f"{url}/jobs/report/edit")
+    expect(page.locator("#f-sql-connection option:checked")).to_have_text("gone (not set up here)")
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("#form-mistakes li")).to_have_text(
+        [forms.CONNECTION_UNKNOWN.format(name="gone")]
+    )
+    assert requests_made(home) == 0
+
+
+def test_a_command_job_switched_to_a_sql_export_leaves_its_command_behind(
+    served, warehouse, page, tmp_path
+):
+    url, _, home = served
+    with closing(db.connect(home)) as conn:
+        stored_secrets.change(
+            conn, stored_secrets.Act("set", "report-token", "tok-123", None, None)
+        )
+    stored(
+        home,
+        "report",
+        {
+            "name": "Report",
+            "command": "python report.py",
+            "folder": ".",
+            "secrets": {"REPORT_TOKEN": "report-token"},
+        },
+    )
+    page.goto(f"{url}/jobs/report/edit")
+    expect(page.locator("#f-secrets")).to_have_value("REPORT_TOKEN=report-token")
+    page.check("input[name=runs][value=sql]")
+    page.select_option("#f-sql-connection", "warehouse")
+    page.fill("#f-sql-query", "select 1")
+    page.fill("#f-sql-folder", str(tmp_path))
+    page.fill("#f-sql-file", "report.csv")
+    page.get_by_role("button", name="Save").click()
+    saved_from_the_dialog(page, "Report will be saved.", "Report is saved.")
+    with closing(db.connect(home)) as conn:
+        job = store.get_job(conn, "report")
+    assert job is not None
+    assert (job.command, job.folder, dict(job.secrets)) == ("", "", {})
+    assert job.sql == SqlExport("warehouse", "select 1", str(tmp_path), "report.csv")
+
+
+def test_a_sql_export_cannot_wait_for_a_command(served, warehouse, page, tmp_path):
+    url, _, home = served
+    page.goto(f"{url}/jobs/new")
+    expect(page.locator("#form-parts")).to_be_enabled()
+    page.fill("#f-name", "Orders export")
+    page.select_option("#f-sql-connection", "warehouse")
+    page.fill("#f-sql-query", "select 1")
+    page.fill("#f-sql-folder", str(tmp_path))
+    page.fill("#f-sql-file", "orders.csv")
+    page.fill("#f-check-command", "true")
+    page.get_by_role("button", name="Save").click()
+    expect(page.locator("#form-mistakes")).to_contain_text("a SQL export can wait only for a query")
+    assert requests_made(home) == 0
+
+
+def test_typing_every_does_not_choose_a_check(served, page):
+    url, _, _ = served
+    page.goto(f"{url}/jobs/new")
+    expect(page.locator("#form-parts")).to_be_enabled()
+    page.fill("#f-check-every", "5m")
+    expect(page.locator("input[name=check][value=none]")).to_be_checked()

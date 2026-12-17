@@ -10,6 +10,9 @@
 // dialog says what saving would do and sends it on "Do it". "Remove this job" goes the same way.
 // Save of a job that exists also sends the entry the form was filled from (`was`): the rules
 // refuse it when the job has changed since, so a form left open does not put back what it had.
+// A job runs a command or saves a query's rows (`sql`), and waits for no check, a command or a
+// query; a connection the entry names that is not set up here stays in its list as it was named,
+// and the rules refuse it in their own words.
 import { get, post } from "./api.js";
 import { ask } from "./dialog.js";
 import { make } from "./dom.js";
@@ -23,6 +26,7 @@ let keyAsked = Promise.resolve(); // the key being made from the name as typed l
 let busy = false; // a Save or a Remove is under way
 let secretsFilled = ""; // the secrets box as the form filled it
 let envFilled = ""; // the values box as the form filled it
+let todayAsked = 0; // the file name pattern's answer being waited for is the latest one asked
 
 function byId(id) {
   return document.getElementById(id);
@@ -106,6 +110,13 @@ function fill(entry) {
     doc.secrets.length === 0
       ? "There are no stored secrets yet. Add them on the settings page."
       : `Stored secrets here: ${doc.secrets.join(", ")}.`;
+  fillConnections(byId("f-sql-connection"), entry.sql?.connection);
+  fillConnections(byId("f-check-connection"), entry.waits_for?.connection);
+  byId("f-connections-known").textContent =
+    doc.connections.length === 0
+      ? "There are no database connections yet. Add them on the settings page."
+      : "";
+  if (entry.sql !== undefined) fillSql(entry.sql);
   if (entry.start !== undefined) fillStart(entry.start);
   fillShares(entry.shares ?? []);
   if (entry.waits_for !== undefined) fillCheck(entry.waits_for);
@@ -156,11 +167,62 @@ function fillShares(shares) {
   );
 }
 
-// A query check has no command: the box is left empty, never "undefined" (the server refuses to
-// save a job that runs SQL until the form knows it).
+// The connections set up here, and the one a job names when it is not among them: it keeps its
+// own option, so the name goes back as it came.
+function fillConnections(select, named) {
+  const names = named === undefined || doc.connections.includes(named) ? [] : [named];
+  select.replaceChildren(
+    ...doc.connections.map((name) => option(name, name)),
+    ...names.map((name) => option(name, `${name} (not set up here)`)),
+  );
+  if (named !== undefined) select.value = named;
+}
+
+function option(value, text) {
+  const made = make("option", "", text);
+  made.value = value;
+  return made;
+}
+
+function fillSql(sql) {
+  setChecked("runs", "sql");
+  byId("f-sql-query").value = sql.query;
+  byId("f-sql-folder").value = sql.folder;
+  byId("f-sql-file").value = sql.file;
+  askToday();
+}
+
+// What the file name pattern makes today, or why it makes none, from the dashboard. An answer for
+// a pattern no longer in the box is let go.
+async function askToday() {
+  const pattern = byId("f-sql-file").value;
+  const asked = ++todayAsked;
+  const today = byId("f-sql-today");
+  if (pattern === "") {
+    today.textContent = "";
+    return;
+  }
+  try {
+    const found = await get(`/api/file-name?pattern=${encodeURIComponent(pattern)}`);
+    if (asked !== todayAsked) return;
+    today.textContent =
+      found.name !== null
+        ? `Today that is ${found.name}.`
+        : `That name cannot be used: ${found.problem}.`;
+  } catch {
+    if (asked === todayAsked) today.textContent = ""; // not answering: nothing is said
+  }
+}
+
+// A command check or a query check; the one asked every, for up to, and then, is the same.
 function fillCheck(check) {
-  setChecked("check", "command");
-  byId("f-check-command").value = check.command ?? "";
+  if (check.query !== undefined) {
+    setChecked("check", "query");
+    byId("f-check-query").value = check.query;
+  } else {
+    setChecked("check", "command");
+    byId("f-check-command").value = check.command ?? "";
+  }
   if (check.every !== undefined) byId("f-check-every").value = check.every;
   if (check.up_to !== undefined) byId("f-check-up-to").value = check.up_to;
   if (check.then !== undefined) setChecked("check-then", check.then);
@@ -180,19 +242,32 @@ function fillAfter(names) {
 // ---------------------------------------------------------------- the entry a jobs file holds
 
 function entryOf() {
-  const entry = {
-    name: byId("f-name").value,
-    command: byId("f-command").value,
-    folder: byId("f-folder").value,
-  };
+  const entry = { name: byId("f-name").value };
+  const sql = checkedValue("runs") === "sql";
+  if (sql) {
+    // The query exactly as the box holds it; the folder and the file name without the spaces
+    // around them. A SQL export has no command, folder or stored secrets.
+    entry.sql = {
+      connection: byId("f-sql-connection").value,
+      query: byId("f-sql-query").value,
+      folder: byId("f-sql-folder").value.trim(),
+      file: byId("f-sql-file").value.trim(),
+    };
+  } else {
+    entry.command = byId("f-command").value;
+    entry.folder = byId("f-folder").value;
+  }
   // The box cannot show a value that holds a line break as it is: the values go as they came,
   // unless the box was changed.
   const box = byId("f-env").value;
   const env = box === envFilled ? (doc.entry.env ?? null) : envOf(box);
   if (env !== null) entry.env = env;
-  const secretsBox = byId("f-secrets").value;
-  const secrets = secretsBox === secretsFilled ? (doc.entry.secrets ?? null) : secretsOf(secretsBox);
-  if (secrets !== null) entry.secrets = secrets;
+  if (!sql) {
+    const secretsBox = byId("f-secrets").value;
+    const secrets =
+      secretsBox === secretsFilled ? (doc.entry.secrets ?? null) : secretsOf(secretsBox);
+    if (secrets !== null) entry.secrets = secrets;
+  }
   const start = startOf();
   if (start !== null) entry.start = start;
   // Each once: the ticked ones, then the one typed when it is not among them.
@@ -277,8 +352,12 @@ function withDays(start, name) {
 }
 
 function checkOf() {
-  if (checkedValue("check") !== "command") return null;
-  const check = { command: byId("f-check-command").value };
+  const kind = checkedValue("check");
+  if (kind !== "command" && kind !== "query") return null;
+  const check =
+    kind === "query"
+      ? { connection: byId("f-check-connection").value, query: byId("f-check-query").value }
+      : { command: byId("f-check-command").value };
   setGiven(check, "every", "f-check-every");
   setGiven(check, "up_to", "f-check-up-to");
   if (!atDefault("check-then")) check.then = checkedValue("check-then");
@@ -388,6 +467,7 @@ function chooseByTyping(event) {
 }
 
 form.addEventListener("input", chooseByTyping);
+byId("f-sql-file").addEventListener("input", askToday);
 form.addEventListener("change", chooseByTyping);
 form.addEventListener("submit", (event) => {
   event.preventDefault();
