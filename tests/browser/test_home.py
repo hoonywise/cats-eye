@@ -693,6 +693,81 @@ def test_a_label_over_another_pieces_mark_does_not_hide_it(served, page):
     assert running.evaluate(COLOUR) != CLEAR  # over no mark: its background as before
 
 
+def _three_short_runs_minutes_apart() -> dict[str, Any]:
+    """A day document with one row seen from 7 AM to 10 PM: an export that succeeded at 7:48 PM,
+    failed at 7:59 and succeeded again at 8:00, each run a few seconds long, and now 8:02."""
+
+    def at(h: int, m: int, s: int = 0) -> str:
+        return to_text(local(h, m) + timedelta(seconds=s))
+
+    ticks = [{"at": to_text(local(7 + n)), "label": str(n)} for n in range(16)]
+    runs = [
+        ("succeeded", "✓", "succeeded (2s)", "ok", at(19, 48, 10), at(19, 48, 12)),
+        ("failed", "✗", "failed (3s)", "bad", at(19, 59, 5), at(19, 59, 8)),
+        ("succeeded", "✓", "succeeded (4s)", "ok", at(20, 0, 10), at(20, 0, 14)),
+    ]
+    return {
+        "now": at(20, 2),
+        "is_today": True,
+        "now_label": "now, 8:02 PM",
+        "ranges": [
+            {
+                "id": "evening",
+                "label": "7 AM to 10 PM",
+                "start": ticks[0]["at"],
+                "end": ticks[-1]["at"],
+                "ticks": ticks,
+            }
+        ],
+        "rows": [
+            {
+                "key": "export",
+                "name": "Export test",
+                "on": True,
+                "rule": "",
+                "pieces": [
+                    {
+                        "run": None,
+                        "state": state,
+                        "symbol": symbol,
+                        "words": words,
+                        "tip": f"Export test: {words}",
+                        "marks": [{"look": look, "start": start, "end": end}],
+                        "label_at": end,
+                    }
+                    for state, symbol, words, look, start, end in runs
+                ],
+            }
+        ],
+    }
+
+
+def test_runs_minutes_apart_label_the_newest_after_its_own_mark(served, page):
+    """A run that began after another ended stops that run's label, even when it begins inside
+    the label's gap: the words after the newest mark are the newest run's, not an older one's."""
+    url, _, _ = served
+    page.goto(url)
+    page.evaluate(
+        """async (doc) => {
+            const { draw } = await import("/static/timeline.js");
+            const root = document.createElement("div");
+            root.id = "drawn";
+            document.body.append(root);
+            draw(root, doc, "evening", Date.parse(doc.now));
+        }""",
+        _three_short_runs_minutes_apart(),
+    )
+    labels = page.locator("#drawn .ce-lab")
+    expect(labels).to_have_count(3)
+    shown = [n for n in range(3) if labels.nth(n).bounding_box() is not None]
+    assert shown == [2]  # only the newest run's label: the older ones have no room
+    assert labels.nth(2).inner_text() == "✓ succeeded (4s)"
+    # It begins at the newest run's own mark, after the failed run's red one.
+    failed = box(page.locator("#drawn .ce-bar.ce-bad"))
+    newest = box(page.locator("#drawn .ce-bar.ce-ok").nth(1))
+    assert box(labels.nth(2))["x"] > max(failed["x"], newest["x"])
+
+
 # ---------------------------------------------------------------- the eye in shape and words
 
 

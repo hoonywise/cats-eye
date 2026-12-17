@@ -32,6 +32,8 @@ const SPAN_GAP = 6; // pixels between the end of a piece's last mark and its lab
 const POINT_GAP = 12; // the same after a point or a pill, which reach past their moment
 const NO_MARKS_GAP = 8; // a piece with no marks has its label this far after all else in its row
 const CUT_GAP = 2; // pixels left between a label and the thing that limits it
+// A mark that begins within this many pixels of where a piece ends begins with it, not after it.
+const SAME_PLACE = 0.5;
 const LEAST_ROOM = 24; // a label with less room is not shown: its marks' titles hold its words
 const MOST_HOURS_LABELLED = 16; // with more hours than this, every other hour is labelled
 
@@ -335,7 +337,9 @@ function moveMarks(row, range, nowMs) {
 // A label begins at its anchor: just after its piece's last mark, or, for a piece with no marks,
 // just after everything else its row shows (at the left of the track when the row shows
 // nothing else). Its room runs to the nearest thing on its right: the start of another piece's
-// mark, a label already placed, or the end of the track; things on its left do not limit it.
+// mark that begins after its own piece ends, even inside its gap (a run a minute after a short
+// one: else the older label would be drawn past the newer mark), a label already placed, or the
+// end of the track; things that begin before its piece ends do not limit it.
 // Labels of pieces running or still to come are placed first, then the others, each from left
 // to right, and those with no marks last, as their anchors depend on all the rest. A label is
 // shown in full when it fits; cut short when it has LEAST_ROOM or more; else not shown at all,
@@ -356,6 +360,7 @@ function measure({ track, pieces }) {
       gap,
       coming: COMING.has(piece.state),
       anchor: at === null ? null : (at / 100) * width + gap,
+      end: at === null ? null : (at / 100) * width, // where its piece ends: the anchor less its gap
       full: said.getBoundingClientRect().width,
       marks: drawn.map(({ shape }) => {
         const edges = shape.getBoundingClientRect();
@@ -407,7 +412,7 @@ function placeAnchored(label, others, placed, waiting, width) {
   let limit = width;
   let byEnd = true; // only the end of the track limits it
   for (const mark of others) {
-    if (mark.left >= label.anchor && mark.left < limit) {
+    if (mark.left > label.end + SAME_PLACE && mark.left < limit) {
       limit = mark.left;
       byEnd = false;
     }
