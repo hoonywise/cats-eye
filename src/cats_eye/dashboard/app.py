@@ -102,8 +102,6 @@ NOT_MAIL_SETTINGS = (
     '"password".'
 )
 NOT_A_SECRET_CHANGE = "That is not a stored secret change."
-# Until the job form knows SQL (stage 4, pull request B), it would lose a job's SQL: refused.
-SQL_ON_THE_PAGE = "This job runs SQL; the page cannot change it yet. Change it in a jobs file."
 NO_PATH = "The keys cannot be read: no path was given."
 # How long the settings document waits, in all, for the states of the stored secrets, and the keys
 # route for the keys of a file: a file on a share that does not answer must not hold one of the
@@ -336,46 +334,36 @@ def _name(conn: sqlite3.Connection, key: str) -> str:
 
 def _form_reads(conn: sqlite3.Connection) -> tuple[dict[str, Job], dict[str, list[str]]]:
     """The jobs that are not removed, and the lists the job form offers: the keys of the shared
-    things and the names of the stored secrets; all read at one moment."""
+    things, the names of the stored secrets and of the database connections; all read at one
+    moment."""
     with store.one_reading(conn):
-        offered = {"shared": list(store.shared(conn)), "secrets": list(store.stored_secrets(conn))}
+        offered = {
+            "shared": list(store.shared(conn)),
+            "secrets": list(store.stored_secrets(conn)),
+            "connections": list(store.connections(conn)),
+        }
         return store.jobs(conn), offered
 
 
-def _unknown_secrets(conn: sqlite3.Connection, asked: Request) -> list[str]:
-    """The mistakes of a job to save that is given a secret not stored here; none for any other
-    request. A drag's retime keeps the job's secrets as they are and is not checked."""
+def _not_set_up(conn: sqlite3.Connection, asked: Request) -> list[str]:
+    """The mistakes of a job to save that is given a secret not stored here, then those of one
+    given a database connection not set up here; none for any other request. A drag's retime
+    keeps the job's secrets and connections as they are and is not checked."""
     if asked.kind != "save_job":
         return []
     job = asked.args.get("job")
     if not isinstance(job, Mapping):
         return []
-    return forms.unknown_secrets(job, store.stored_secrets(conn))
-
-
-def _runs_sql(conn: sqlite3.Connection, asked: Request) -> bool:
-    """Whether the request is a job saved from the page that runs SQL, as it is stored or as it
-    is sent: an export (`sql`), or a wait for a query. The form does not know SQL yet, and would
-    turn a query check into a command. Only a save as the page sends it: a drag's retime is made
-    from the job as it is stored, its SQL kept."""
-    if asked.kind != "save_job":
-        return False
-    entry = asked.args.get("job")
-    if isinstance(entry, Mapping):
-        waits = entry.get("waits_for")
-        if "sql" in entry or (isinstance(waits, Mapping) and "query" in waits):
-            return True
-    key = asked.job_key or ""
-    job = store.get_job(conn, key)
-    if job is None or store.removed_at(conn, key) is not None:
-        return False
-    return job.sql is not None or (job.waits_for is not None and job.waits_for.query is not None)
+    return [
+        *forms.unknown_secrets(job, store.stored_secrets(conn)),
+        *forms.unknown_connections(job, store.connections(conn)),
+    ]
 
 
 def _entry_document(conn: sqlite3.Connection, key: str) -> dict[str, Any] | None:
     """What the job form is filled from: the job's entry, the names of the other jobs (for
-    "after another job"), the keys of the shared things and the names of the stored secrets. None
-    for a key that is no job, or a removed one: it cannot be changed."""
+    "after another job"), the keys of the shared things, the names of the stored secrets and of the
+    database connections. None for a key that is no job, or a removed one: it cannot be changed."""
     jobs, offered = _form_reads(conn)
     job = jobs.get(key)
     if job is None:
@@ -610,6 +598,12 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         finally:
             conn.close()
 
+    @app.get("/api/file-name")
+    def file_name_today() -> ResponseReturnValue:
+        """The name a SQL export's file name pattern (`?pattern=`) makes today, or the sentence
+        that says why it makes none (`forms.file_name_today`)."""
+        return forms.file_name_today(request.args.get("pattern", ""), clock.now(), tz)
+
     @app.get("/api/jobs/<key>/entry")
     def job_entry(key: str) -> ResponseReturnValue:
         """The job form's document for the job `key`; 404 for a key that is no job, or a removed
@@ -643,9 +637,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         conn = db.connect(home)
         try:
             with store.one_reading(conn):
-                if _runs_sql(conn, asked):
-                    return _refused(SQL_ON_THE_PAGE)
-                unknown = _unknown_secrets(conn, asked)
+                unknown = _not_set_up(conn, asked)
                 if unknown:
                     return {"refusal": "; ".join(unknown), "mistakes": unknown, "lines": []}
                 sent = asked
@@ -690,9 +682,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             return {"error": asked}, 400
         conn = db.connect(home)
         try:
-            if _runs_sql(conn, asked):
-                return {"outcome": "refused", "lines": [f"Not done: {SQL_ON_THE_PAGE}"]}
-            unknown = _unknown_secrets(conn, asked)
+            unknown = _not_set_up(conn, asked)
             if unknown:
                 return {
                     "outcome": "refused",
