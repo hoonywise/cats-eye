@@ -21,6 +21,7 @@ from werkzeug.exceptions import HTTPException
 
 from cats_eye import (
     ask,
+    connections,
     db,
     doctor,
     jobsfile,
@@ -30,6 +31,7 @@ from cats_eye import (
     said,
     secret_files,
     secrets,
+    sql_launch,
     store,
     stored_secrets,
     today,
@@ -37,7 +39,7 @@ from cats_eye import (
 )
 from cats_eye.clock import Clock, from_text, show, show_time
 from cats_eye.connections import Connection
-from cats_eye.dashboard import HOST, address, day, forms, pane
+from cats_eye.dashboard import HOST, address, databases, day, forms, pane
 from cats_eye.model import WORDS, Job, Request, RunState, State
 
 TOKEN_HEADER = "X-Cats-Eye-Token"
@@ -747,6 +749,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
                 things, jobs = store.shared(conn), store.jobs(conn)
                 defined = store.stored_secrets(conn)
                 connected = store.connections(conn)
+                connections_list = databases.document(conn, connected, jobs.values())
         finally:
             conn.close()
         states = secret_states.of(defined, within_s=app.config["SECRET_STATES_WAIT_S"])
@@ -754,6 +757,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             "mail": None if saved is None else _mail_document(saved),
             "shared": _shared_document(things, jobs),
             "secrets": _secrets_document(defined, states, jobs, connected),
+            "connections": connections_list,
             "address": address(port),
         }
 
@@ -831,6 +835,52 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         finally:
             conn.close()
         return {"outcome": "done", "lines": lines}
+
+    @app.post("/api/settings/connections/preview")
+    def preview_connection() -> ResponseReturnValue:
+        """What a database connection's change would do. Nothing is written."""
+        try:
+            act = databases.read_act(request.get_json(silent=True))
+        except databases.NotAChange:
+            return {"error": databases.NOT_A_CONNECTION_CHANGE}, 400
+        except connections.Refused as refused:
+            return {"refusal": str(refused), "lines": []}
+        conn = db.connect(home)
+        try:
+            return {"refusal": None, "lines": connections.preview(conn, act)}
+        except connections.Refused as refused:
+            return {"refusal": str(refused), "lines": []}
+        finally:
+            conn.close()
+
+    @app.post("/api/settings/connections")
+    def change_connection() -> ResponseReturnValue:
+        """Change a database connection through `connections.change`."""
+        try:
+            act = databases.read_act(request.get_json(silent=True))
+        except databases.NotAChange:
+            return {"error": databases.NOT_A_CONNECTION_CHANGE}, 400
+        except connections.Refused as refused:
+            return {"outcome": "refused", "lines": [f"Not done: {refused}."]}
+        conn = db.connect(home)
+        try:
+            lines = connections.change(conn, act)
+        except connections.Refused as refused:
+            return {"outcome": "refused", "lines": [f"Not done: {refused}."]}
+        finally:
+            conn.close()
+        return {"outcome": "done", "lines": lines}
+
+    @app.post("/api/settings/connections/test")
+    def test_connection() -> ResponseReturnValue:
+        """Test a connection as the SQL program reaches it: it connects and signs in, and runs no
+        query of the owner's. The sentence is the program's."""
+        body = request.get_json(silent=True)
+        name = body.get("name") if isinstance(body, dict) else None
+        if not isinstance(name, str):
+            return {"error": databases.NOT_A_CONNECTION_CHANGE}, 400
+        ok, sentence = sql_launch.test(home, name)
+        return {"ok": ok, "lines": [databases.tested_line(name, sentence)]}
 
     @app.post("/api/settings/secrets/keys")
     def secret_keys() -> ResponseReturnValue:

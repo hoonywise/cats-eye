@@ -253,6 +253,7 @@ def test_nothing_set_up_yet(home, fake_keyring):
         "mail": None,
         "shared": [],
         "secrets": [],
+        "connections": [],
         "address": "http://127.0.0.1:2287",
     }
 

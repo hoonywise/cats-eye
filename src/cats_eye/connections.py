@@ -32,6 +32,7 @@ PORTS = {"oracle": 1521, "postgresql": 5432, "mysql": 3306}
 
 _ACTS = ("add", "change", "remove")
 _NAME = SECRET_NAME  # a connection's name is spelled like a stored secret's
+BAD_PORT = "the port must be a whole number from 1 to 65535"
 _BAD_NAME = (
     "a database connection's name uses lowercase letters, digits and single hyphens, like warehouse"
 )
@@ -282,7 +283,7 @@ def _check(conn: sqlite3.Connection, c: Connection) -> None:
             raise Refused("an Other connection needs a SQLAlchemy URL")
         _check_url(c.url)
     if c.port is not None and not 1 <= c.port <= 65535:
-        raise Refused("the port must be a whole number from 1 to 65535")
+        raise Refused(BAD_PORT)
     if c.password is not None:
         if not _NAME.fullmatch(c.password):
             raise Refused("the password must name a stored secret, like warehouse-password")
