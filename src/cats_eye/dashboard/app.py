@@ -869,6 +869,14 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         name = body.get("name") if isinstance(body, dict) else None
         if not isinstance(name, str) or not SECRET_NAME.fullmatch(name):
             return {"error": databases.NOT_A_CONNECTION_CHANGE}, 400
+        conn = db.connect(home)
+        try:
+            known = store.connections(conn)
+        finally:
+            conn.close()
+        if name not in known:
+            sentence = f'there is no database connection "{name}" here'
+            return {"ok": False, "lines": [databases.tested_line(name, sentence)]}
         ok, sentence = sql_launch.test(home, name)
         return {"ok": ok, "lines": [databases.tested_line(name, sentence)]}
 

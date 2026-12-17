@@ -120,7 +120,7 @@ def test_a_connection_a_job_uses_cannot_be_removed(home, fake_keyring, tmp_path)
         assert "warehouse" in store.connections(conn)
 
 
-@pytest.mark.parametrize("port", ["15x", "1 521", "-1", "1.5", "1" * 5000])
+@pytest.mark.parametrize("port", ["15x", "1 521", "-1", "1.5", "1" * 5000, "70000"])
 def test_a_port_typed_as_text_is_refused_in_words(home, fake_keyring, port):
     with closing(morning_in_the_database(home)) as conn:
         with_secret(conn)
@@ -156,6 +156,8 @@ def test_a_port_typed_as_digits_or_left_blank_is_read(home, fake_keyring):
         assert typed["refusal"] is None and "db.example.com:5433/reports" in typed["lines"][0]
         blank = post(client, PREVIEW, {**body, "port": ""}).get_json()
         assert blank["refusal"] is None and "db.example.com:5432/reports" in blank["lines"][0]
+        padded = post(client, PREVIEW, {**body, "port": "000080"}).get_json()
+        assert padded["refusal"] is None and "db.example.com:80/reports" in padded["lines"][0]
         post(client, CHANGE, {**body, "port": " 5433 "})
         assert store.connections(conn)["warehouse"].port == 5433
 
@@ -182,6 +184,8 @@ def test_a_body_of_the_wrong_shape_is_not_a_change(home, fake_keyring, body):
 
 
 def test_test_answers_with_the_sql_programs_sentence(home, monkeypatch):
+    with closing(db.connect(home)) as conn:
+        store.put_connection(conn, Connection("warehouse", "sqlite", database="/x/w.db"))
     asked = []
 
     def stand_in(given_home, name):
@@ -195,6 +199,17 @@ def test_test_answers_with_the_sql_programs_sentence(home, monkeypatch):
         "lines": ['warehouse: Connected to "warehouse" as report_user in 1.2 s.'],
     }
     assert asked == [(home, "warehouse")]
+
+
+def test_test_of_a_connection_not_set_up_here_does_not_start_the_program(home, monkeypatch):
+    asked = []
+    monkeypatch.setattr(sql_launch, "test", lambda *args: asked.append(args) or (True, "fine"))
+    answer = post(client_for(home), TEST, {"name": "nosuch"}).get_json()
+    assert answer == {
+        "ok": False,
+        "lines": ['nosuch: There is no database connection "nosuch" here.'],
+    }
+    assert asked == []
 
 
 def test_test_reaches_a_real_sqlite_database(home, tmp_path):

@@ -24,9 +24,11 @@ import { get, post } from "./api.js";
 import { ask, failureWords } from "./dialog.js";
 import { make } from "./dom.js";
 
-// They sign in to the mail server, connect to each database connection (the Test) and run
-// doctor's commands, each allowed half a minute.
+// The mail test and a connection's Test are each allowed this long. The checks wait this long and
+// 40 s more for each database connection, which doctor tests in turn (10 s for its secret, 30 s
+// to answer); they sign in to the mail server too, and run doctor's commands.
 const LONG_WAIT_MS = 120_000;
+const CONNECTION_CHECK_MS = 40_000;
 // How long to wait before asking again after a failure: the home page's pace.
 const RETRY_MS = 3000;
 // Each mail setting of the document, and its field.
@@ -43,6 +45,7 @@ let mailBusy = false; // a Save or a Send a test is under way
 let editing = null; // the secret whose row opened the editor, as it was drawn; null for a new one
 let editingConnection = null; // the same for the connection editor: the name of the row, or null
 let testing = false; // a connection's Test is under way
+let testedConnection = null; // the connection the Test line shown is about, or null
 
 function byId(id) {
   return document.getElementById(id);
@@ -525,7 +528,7 @@ function resetConnectionEditor() {
     byId(id).value = "";
   }
   byId("c-thick").checked = false;
-  byId("c-password").value = "";
+  fillPasswords(doc.secrets, ""); // only stored secrets: a not-set-up name is let go
   byId("c-save").textContent = "Add";
   showShape();
 }
@@ -556,7 +559,8 @@ function openConnectionEditor(connection) {
   fillPasswords(doc.secrets, connection.password ?? "");
   byId("c-save").textContent = "Save";
   showShape();
-  byId("c-user").focus();
+  // The first field the shape shows.
+  byId({ sqlite: "c-file", other: "c-url" }[connection.kind] ?? "c-user").focus();
 }
 
 // Asks the dialog to send `body`, titled by the button pressed and the connection's name; once it
@@ -576,8 +580,17 @@ async function connectionAct(button, connection, act) {
   else {
     const body = { act, name: connection.name };
     const done = await changeConnection(button.textContent, connection.name, body);
+    if (done) forgetTest(connection.name);
     if (done && editingConnection === connection.name) resetConnectionEditor();
   }
+}
+
+// The Test line shown goes when the connection it is about is changed or removed.
+function forgetTest(name) {
+  if (testedConnection !== name) return;
+  testedConnection = null;
+  sayLines("connections-said", []);
+  sayError("connections-error", null);
 }
 
 async function saveConnection(event) {
@@ -589,6 +602,7 @@ async function saveConnection(event) {
     return;
   }
   if (await changeConnection(byId("c-save").textContent, body.name, body)) {
+    forgetTest(body.name);
     resetConnectionEditor();
   }
 }
@@ -597,6 +611,7 @@ async function saveConnection(event) {
 async function testConnection(name) {
   if (testing) return;
   testing = true;
+  testedConnection = null;
   sayLines("connections-said", []);
   sayError("connections-error", null);
   byId("connections-waiting").hidden = false;
@@ -604,9 +619,11 @@ async function testConnection(name) {
   for (const button of buttons()) button.disabled = true;
   try {
     const answer = await post("/api/settings/connections/test", { name }, { within: LONG_WAIT_MS });
+    testedConnection = name;
     if (answer.ok) sayLines("connections-said", answer.lines);
     else sayError("connections-error", answer.lines.join(" "));
   } catch (error) {
+    testedConnection = name;
     sayError("connections-error", await failureWords(error));
   } finally {
     testing = false;
@@ -625,7 +642,8 @@ async function runChecks() {
   sayError("checks-error", null);
   list.replaceChildren();
   try {
-    const answer = await post("/api/settings/checks", {}, { within: LONG_WAIT_MS });
+    const within = LONG_WAIT_MS + CONNECTION_CHECK_MS * doc.connections.length;
+    const answer = await post("/api/settings/checks", {}, { within });
     list.replaceChildren(
       ...answer.checks.map((check) => {
         const line = make("li", `ce-check ${check.level}`);

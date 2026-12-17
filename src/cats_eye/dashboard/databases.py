@@ -56,9 +56,12 @@ def _port(value: object) -> int | None:
     typed = value.strip()
     if not typed:
         return None
-    if not (typed.isascii() and typed.isdigit()) or len(typed) > 5:
+    if not (typed.isascii() and typed.isdigit()):
         raise connections.Refused(connections.BAD_PORT)
-    return int(typed)
+    try:
+        return int(typed)
+    except ValueError:  # an absurdly long run of digits is over Python's limit for int()
+        raise connections.Refused(connections.BAD_PORT) from None
 
 
 def read_act(body: object) -> Act:

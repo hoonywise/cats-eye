@@ -212,7 +212,7 @@ def test_a_test_that_fails_is_shown_as_a_failure(settings_served, page, tmp_path
 
 
 def test_a_held_test_disables_only_the_test_buttons_even_after_a_redraw(
-    settings_served, page, tmp_path
+    settings_served, page, let_go, tmp_path
 ):
     with closing(db.connect(settings_served.home)) as conn:
         for name in ("local", "other"):
@@ -477,9 +477,122 @@ def test_a_sql_export_cannot_wait_for_a_command(served, warehouse, page, tmp_pat
     assert requests_made(home) == 0
 
 
-def test_typing_every_does_not_choose_a_check(served, page):
+TIMING = ("#f-check-every", "#f-check-up-to", "input[name=check-then]")
+
+
+def timing_is(page: "Page", state: str) -> None:
+    for selector in TIMING:
+        for control in page.locator(selector).all():
+            expect(control).to_be_disabled() if state == "off" else expect(control).to_be_enabled()
+
+
+def test_the_check_timing_is_off_while_no_check_is_chosen(served, page):
     url, _, _ = served
     page.goto(f"{url}/jobs/new")
     expect(page.locator("#form-parts")).to_be_enabled()
-    page.fill("#f-check-every", "5m")
     expect(page.locator("input[name=check][value=none]")).to_be_checked()
+    timing_is(page, "off")
+    page.check("input[name=check][value=command]")
+    timing_is(page, "on")
+    page.fill("#f-check-every", "5m")
+    expect(page.locator("#f-check-every")).to_have_value("5m")
+    page.check("input[name=check][value=none]")
+    timing_is(page, "off")
+    expect(page.locator("#f-check-every")).to_have_value("5m")  # kept while off
+
+
+def test_typing_a_check_turns_the_timing_on(served, page):
+    url, _, _ = served
+    page.goto(f"{url}/jobs/new")
+    expect(page.locator("#form-parts")).to_be_enabled()
+    page.fill("#f-check-command", "true")
+    expect(page.locator("input[name=check][value=command]")).to_be_checked()
+    timing_is(page, "on")
+
+
+def test_a_job_with_a_query_check_opens_with_the_timing_on(served, warehouse, page):
+    url, _, home = served
+    query = {"connection": "warehouse", "query": "select 1", "every": "10m"}
+    stored(home, "report", {"name": "Report", "command": "true", "folder": ".", "waits_for": query})
+    page.goto(f"{url}/jobs/report/edit")
+    expect(page.locator("input[name=check][value=query]")).to_be_checked()
+    timing_is(page, "on")
+
+
+def test_an_export_folder_pasted_with_quotes_is_saved_without_them(
+    served, warehouse, page, tmp_path
+):
+    url, _, home = served
+    page.goto(f"{url}/jobs/new")
+    expect(page.locator("#form-parts")).to_be_enabled()
+    page.fill("#f-name", "Orders export")
+    page.select_option("#f-sql-connection", "warehouse")
+    page.fill("#f-sql-query", "select 1")
+    page.fill("#f-sql-folder", f'"{tmp_path}"')
+    page.fill("#f-sql-file", "orders.csv")
+    page.get_by_role("button", name="Save").click()
+    saved_from_the_dialog(page, "Orders export will be saved.", "Orders export is saved.")
+    with closing(db.connect(home)) as conn:
+        job = store.get_job(conn, "orders-export")
+    assert job is not None and job.sql is not None
+    assert job.sql.folder == str(tmp_path)
+
+
+def test_a_test_line_goes_when_its_connection_is_changed_but_not_for_another_add(
+    settings_served, page, tmp_path
+):
+    with closing(db.connect(settings_served.home)) as conn:
+        store.put_connection(
+            conn, Connection("local", "sqlite", database=str(a_sqlite_file(tmp_path)))
+        )
+    other = tmp_path / "b.db"
+    open_settings(page, settings_served)
+    row = page.locator("#connections-list tr[data-name=local]")
+    row.get_by_role("button", name="Test").click()
+    expect(page.locator("#connections-said li")).to_have_count(1)
+    # another connection added: the line stays
+    page.fill("#c-name", "second")
+    page.select_option("#c-kind", "sqlite")
+    page.fill("#c-file", str(other))
+    page.locator("#c-save").click()
+    saved_from_the_dialog(page, f"second will be added: SQLite, {other}.", "second is added.")
+    expect(page.locator("#connections-said li")).to_have_count(1)
+    # the tested connection changed: the line goes
+    row.get_by_role("button", name="Change").click()
+    page.fill("#c-file", str(other))
+    page.locator("#c-save").click()
+    saved_from_the_dialog(page, f"local will become: SQLite, {other}.", "local is changed.")
+    expect(page.locator("#connections-said li")).to_have_count(0)
+    expect(page.locator("#connections-error")).to_be_hidden()
+
+
+def test_changing_a_sqlite_connection_focuses_its_file(settings_served, page, tmp_path):
+    with closing(db.connect(settings_served.home)) as conn:
+        store.put_connection(conn, Connection("local", "sqlite", database=str(tmp_path / "a.db")))
+    open_settings(page, settings_served)
+    page.locator("#connections-list tr[data-name=local]").get_by_role(
+        "button", name="Change"
+    ).click()
+    expect(page.locator("#c-file")).to_be_focused()
+
+
+def test_a_secret_not_stored_here_is_not_kept_in_the_list_after_cancel(settings_served, page):
+    with closing(db.connect(settings_served.home)) as conn:
+        store.put_connection(
+            conn,
+            Connection(
+                "warehouse",
+                "postgresql",
+                server="db.example.com",
+                database="r",
+                user="u",
+                password="missing-secret",
+            ),
+        )
+    open_settings(page, settings_served)
+    page.locator("#connections-list tr[data-name=warehouse]").get_by_role(
+        "button", name="Change"
+    ).click()
+    expect(page.locator("#c-password")).to_have_value("missing-secret")
+    page.locator("#c-cancel").click()
+    expect(page.locator("#c-password option[value=missing-secret]")).to_have_count(0)

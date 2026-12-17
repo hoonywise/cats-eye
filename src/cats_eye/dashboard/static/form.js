@@ -12,7 +12,7 @@
 // refuse it when the job has changed since, so a form left open does not put back what it had.
 // A job runs a command or saves a query's rows (`sql`), and waits for no check, a command or a
 // query; a connection the entry names that is not set up here stays in its list as it was named,
-// and the rules refuse it in their own words.
+// and the page refuses to save it, naming it, before the rules run (`unknown_connections`).
 import { get, post } from "./api.js";
 import { ask } from "./dialog.js";
 import { make } from "./dom.js";
@@ -170,7 +170,7 @@ function fillShares(shares) {
 }
 
 // The connections set up here, and the one a job names when it is not among them: it keeps its
-// own option, so the name goes back as it came.
+// own option, so the name goes back as it came; saving it is refused by the page, naming it.
 function fillConnections(select, named) {
   const names = named === undefined || doc.connections.includes(named) ? [] : [named];
   select.replaceChildren(
@@ -230,6 +230,14 @@ function fillCheck(check) {
   if (check.then !== undefined) setChecked("check-then", check.then);
 }
 
+// The timing line (asked every, for up to, and then) belongs to a command check or a query check:
+// with no check chosen its controls are off, and keep what they hold.
+function syncCheckTiming() {
+  const off = checkedValue("check") === "none";
+  for (const id of ["f-check-every", "f-check-up-to"]) byId(id).disabled = off;
+  for (const input of inputs("check-then")) input.disabled = off;
+}
+
 // The jobs this one can start after.
 function fillAfter(names) {
   byId("f-after").replaceChildren(...Object.entries(names).map(([key, name]) => option(key, name)));
@@ -246,7 +254,7 @@ function entryOf() {
     entry.sql = {
       connection: byId("f-sql-connection").value,
       query: byId("f-sql-query").value,
-      folder: byId("f-sql-folder").value.trim(),
+      folder: unquoted(byId("f-sql-folder").value.trim()),
       file: byId("f-sql-file").value.trim(),
     };
   } else {
@@ -302,6 +310,12 @@ function envOf(text) {
   return env;
 }
 
+// One pair of double quotes around the whole value is taken off, as Windows Explorer's "Copy as
+// path" puts them.
+function unquoted(text) {
+  return text.length >= 2 && text.startsWith('"') && text.endsWith('"') ? text.slice(1, -1) : text;
+}
+
 // One NAME=secret a line, read as the values box is, but each secret's name without the spaces
 // around it and without one pair of double quotes around it, as a jobs file writes it: a secret's
 // name never holds either, and a value may.
@@ -314,9 +328,7 @@ function secretsOf(text) {
       secrets[name] = null;
       continue;
     }
-    const trimmed = secret.trim();
-    const quoted = trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"');
-    secrets[name] = quoted ? trimmed.slice(1, -1) : trimmed;
+    secrets[name] = unquoted(secret.trim());
   }
   return secrets;
 }
@@ -451,6 +463,7 @@ async function openForm() {
   }
   fillAfter(doc.names);
   fill(doc.entry);
+  syncCheckTiming();
   byId("form-parts").disabled = false;
 }
 
@@ -460,6 +473,7 @@ function chooseByTyping(event) {
   if (choice === null) return;
   const own = choice.querySelector('input[type="radio"]');
   if (own !== event.target) own.checked = true;
+  syncCheckTiming();
 }
 
 form.addEventListener("input", chooseByTyping);
