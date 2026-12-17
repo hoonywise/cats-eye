@@ -9,10 +9,14 @@
 // kept copy, file and users are drawn as the dashboard reads them when the page loads and again on
 // Run the checks; a change goes through the dialog to the secrets' own routes. The value is typed
 // in the one editor, goes only with the request "Do it" sends (never with the preview), and its
-// box is emptied afterwards whatever came of it; no value is ever drawn. Checks: doctor's, each
-// line with its level's word from the page. Sending a test and running the checks can take a
-// while, so they wait longer than other requests, with the page's sentence shown meanwhile. When
-// Save, Send a test or Run the checks fails because the dashboard has restarted (a 403 for the
+// box is emptied afterwards whatever came of it; no value is ever drawn. Database connections:
+// each one's description, the name of its password's stored secret and its users; Add, Change and
+// Remove go through the dialog to the connections' own routes. The editor shows the fields of the
+// connection's shape (its kind, Oracle by TNS name or by server) and sends only those, each null
+// when blank. Test connects and signs in, runs nothing of the owner's and shows no data. Checks:
+// doctor's, each line with its level's word from the page. Sending a test, testing a connection
+// and running the checks can take a while, so they wait longer than other requests, with the
+// page's sentence shown meanwhile. When Save, Send a test, Test or Run the checks fails because the dashboard has restarted (a 403 for the
 // page's old token), the page says so as the dialog does and reloads (`failureWords`). Every word
 // is the page's or the dashboard's.
 import { get, post } from "./api.js";
@@ -35,6 +39,8 @@ const MAIL_FIELDS = [
 let doc = null; // the settings document, once it has come
 let mailBusy = false; // a Save or a Send a test is under way
 let editing = null; // the secret whose row opened the editor, as it was drawn; null for a new one
+let editingConnection = null; // the same for the connection editor: the name of the row, or null
+let testing = false; // a connection's Test is under way
 
 function byId(id) {
   return document.getElementById(id);
@@ -367,6 +373,246 @@ async function saveSecret(event) {
   }
 }
 
+// ---------------------------------------------------------------- database connections
+
+const CONNECTION_ROUTES = {
+  preview: "/api/settings/connections/preview",
+  send: "/api/settings/connections",
+};
+
+// The fields each shape sends, as [the request's field, the editor's box]: a shape is the kind,
+// with Oracle split by how it is reached. `database` is a different box for each.
+const SHAPES = {
+  "oracle-tns": [
+    ["tns", "c-tns"],
+    ["tns_folder", "c-tns-folder"],
+    ["user", "c-user"],
+    ["password", "c-password"],
+    ["thick", "c-thick"],
+    ["client_folder", "c-client-folder"],
+  ],
+  "oracle-server": [
+    ["server", "c-server"],
+    ["port", "c-port"],
+    ["database", "c-service"],
+    ["user", "c-user"],
+    ["password", "c-password"],
+    ["thick", "c-thick"],
+    ["client_folder", "c-client-folder"],
+  ],
+  postgresql: [
+    ["server", "c-server"],
+    ["port", "c-port"],
+    ["database", "c-database"],
+    ["user", "c-user"],
+    ["password", "c-password"],
+  ],
+  sqlite: [["database", "c-file"]],
+  other: [
+    ["url", "c-url"],
+    ["password", "c-password"],
+  ],
+};
+SHAPES.mysql = SHAPES.postgresql;
+const DEFAULT_PORTS = { oracle: "1521", postgresql: "5432", mysql: "3306" };
+
+// The shape the editor is in now.
+function connectionShape() {
+  const kind = byId("c-kind").value;
+  if (kind !== "oracle") return kind;
+  return `oracle-${document.querySelector('input[name="c-oracle-by"]:checked').value}`;
+}
+
+// Shows the fields of the current shape and hides the others; the port's hint is the kind's.
+function showShape() {
+  const shape = connectionShape();
+  for (const wrapper of byId("connection-edit").querySelectorAll("[data-shapes]")) {
+    wrapper.hidden = !wrapper.dataset.shapes.split(" ").includes(shape);
+  }
+  byId("c-port").placeholder = DEFAULT_PORTS[byId("c-kind").value] ?? "";
+}
+
+// The editor's request: only the current shape's fields, each null when blank. Text goes as it was
+// typed; the dashboard reads the port, as typed, and cleans the rest.
+function editedConnection(act) {
+  const body = { act, name: byId("c-name").value.trim(), kind: byId("c-kind").value };
+  for (const [field, id] of SHAPES[connectionShape()]) {
+    const box = byId(id);
+    if (field === "thick") body.thick = box.checked ? true : null;
+    else body[field] = box.value.trim() === "" ? null : box.value;
+  }
+  return body;
+}
+
+// The password list: none, then each stored secret; `chosen` is kept when it can be (a connection
+// may name a secret that is not set up here).
+function fillPasswords(secrets, chosen = byId("c-password").value) {
+  const names = secrets.map((secret) => secret.name);
+  if (chosen !== "" && !names.includes(chosen)) names.push(chosen);
+  byId("c-password").replaceChildren(
+    ...[["", "none"], ...names.map((name) => [name, name])].map(([value, label]) => {
+      const option = make("option", "", label);
+      option.value = value;
+      return option;
+    }),
+  );
+  byId("c-password").value = chosen;
+}
+
+function drawConnections(connections) {
+  const table = byId("connections-list");
+  table.tBodies[0].replaceChildren(
+    ...connections.map((connection) => {
+      const row = make("tr");
+      row.dataset.name = connection.name;
+      const where = make("td", "ce-conn-where");
+      where.append(make("div", "ce-conn-description", connection.description));
+      if (connection.kind !== "sqlite") {
+        const password =
+          connection.password === null
+            ? "none"
+            : `the stored secret ${connection.password}`;
+        where.append(make("div", "ce-conn-password", `password: ${password}`));
+      }
+      const users = make("ul", "ce-used-by");
+      const names = connection.used_by.length > 0 ? connection.used_by : [table.dataset.unused];
+      users.replaceChildren(...names.map((job) => make("li", "", job)));
+      users.classList.toggle("ce-unused", connection.used_by.length === 0);
+      const usersCell = make("td");
+      usersCell.append(users);
+      const acts = make("td", "ce-shared-acts");
+      for (const [act, label] of [
+        ["test", "Test"],
+        ["change", "Change"],
+        ["remove", "Remove"],
+      ]) {
+        const button = make("button", "ce-btn", label);
+        button.type = "button";
+        button.dataset.act = act;
+        button.disabled = testing;
+        button.addEventListener("click", () => connectionAct(button, connection, act));
+        acts.append(button, " ");
+      }
+      row.append(make("th", "ce-shared-key", connection.name), where, usersCell, acts);
+      return row;
+    }),
+  );
+  table.hidden = connections.length === 0;
+  byId("connections-none").hidden = connections.length > 0;
+}
+
+// The editor as it is for a new connection.
+function resetConnectionEditor() {
+  editingConnection = null;
+  byId("c-name").value = "";
+  byId("c-name").readOnly = false;
+  byId("c-kind").value = "oracle";
+  document.querySelector('input[name="c-oracle-by"][value="tns"]').checked = true;
+  for (const id of [
+    "c-tns",
+    "c-tns-folder",
+    "c-server",
+    "c-port",
+    "c-service",
+    "c-database",
+    "c-file",
+    "c-url",
+    "c-user",
+    "c-client-folder",
+  ]) {
+    byId(id).value = "";
+  }
+  byId("c-thick").checked = false;
+  byId("c-password").value = "";
+  byId("c-save").textContent = "Add";
+  showShape();
+}
+
+// The editor opened on `connection`, filled from its fields as they are kept.
+function openConnectionEditor(connection) {
+  resetConnectionEditor();
+  editingConnection = connection.name;
+  const fields = connection.fields;
+  byId("c-name").value = connection.name;
+  byId("c-name").readOnly = true;
+  byId("c-kind").value = connection.kind;
+  const by = fields.tns === undefined ? "server" : "tns";
+  document.querySelector(`input[name="c-oracle-by"][value="${by}"]`).checked = true;
+  const database = { oracle: "c-service", sqlite: "c-file" }[connection.kind] ?? "c-database";
+  const boxes = {
+    tns: "c-tns",
+    tns_folder: "c-tns-folder",
+    server: "c-server",
+    user: "c-user",
+    url: "c-url",
+    client_folder: "c-client-folder",
+  };
+  for (const [field, id] of Object.entries(boxes)) byId(id).value = fields[field] ?? "";
+  byId(database).value = fields.database ?? "";
+  byId("c-port").value = fields.port === undefined ? "" : String(fields.port);
+  byId("c-thick").checked = fields.thick === true;
+  fillPasswords(doc.secrets, connection.password ?? "");
+  byId("c-save").textContent = "Save";
+  showShape();
+  byId("c-user").focus();
+}
+
+// Asks the dialog to send `body`, titled by the button pressed and the connection's name; once it
+// is done the secrets and connections are drawn again. True when done.
+async function changeConnection(label, name, body) {
+  const done = await ask(`${label} \u00b7 ${name}`, body, { routes: CONNECTION_ROUTES });
+  if (done) await reload();
+  return done;
+}
+
+// A row's button: Change opens the editor on the connection; Test asks the dashboard to connect;
+// Remove goes through the dialog, and once done the editor, if it is open on the connection, is
+// closed.
+async function connectionAct(button, connection, act) {
+  if (act === "change") openConnectionEditor(connection);
+  else if (act === "test") await testConnection(connection.name);
+  else {
+    const body = { act, name: connection.name };
+    const done = await changeConnection(button.textContent, connection.name, body);
+    if (done && editingConnection === connection.name) resetConnectionEditor();
+  }
+}
+
+async function saveConnection(event) {
+  event.preventDefault();
+  const act = editingConnection === null ? "add" : "change";
+  const body = editedConnection(act);
+  if (body.name === "") {
+    byId("c-name").focus();
+    return;
+  }
+  if (await changeConnection(byId("c-save").textContent, body.name, body)) {
+    resetConnectionEditor();
+  }
+}
+
+// Every Test is switched off and the page's sentence shown until the dashboard has answered.
+async function testConnection(name) {
+  if (testing) return;
+  testing = true;
+  sayLines("connections-said", []);
+  sayError("connections-error", null);
+  byId("connections-waiting").hidden = false;
+  const buttons = () => byId("connections-list").querySelectorAll('[data-act="test"]');
+  for (const button of buttons()) button.disabled = true;
+  try {
+    const answer = await post("/api/settings/connections/test", { name }, { within: LONG_WAIT_MS });
+    if (answer.ok) sayLines("connections-said", answer.lines);
+    else sayError("connections-error", answer.lines.join(" "));
+  } catch (error) {
+    sayError("connections-error", await failureWords(error));
+  } finally {
+    testing = false;
+    byId("connections-waiting").hidden = true;
+    for (const button of buttons()) button.disabled = false;
+  }
+}
+
 // ---------------------------------------------------------------- checks
 
 async function runChecks() {
@@ -409,6 +655,7 @@ async function refreshSecrets() {
   doc.secrets = (await get("/api/settings")).secrets;
   sayError("settings-error", null);
   drawSecrets(doc.secrets);
+  fillPasswords(doc.secrets);
 }
 
 // A new document: the shared things and the secrets are drawn again; the mail fields are left as
@@ -423,6 +670,8 @@ async function reload() {
   sayError("settings-error", null);
   drawShared(doc.shared);
   drawSecrets(doc.secrets);
+  fillPasswords(doc.secrets);
+  drawConnections(doc.connections);
 }
 
 async function openPage() {
@@ -437,9 +686,13 @@ async function openPage() {
   fillMail(doc.mail);
   drawShared(doc.shared);
   drawSecrets(doc.secrets);
+  fillPasswords(doc.secrets);
+  drawConnections(doc.connections);
+  showShape();
   byId("mail-parts").disabled = false;
   byId("shared-parts").disabled = false;
   byId("secret-parts").disabled = false;
+  byId("connection-parts").disabled = false;
 }
 
 byId("mail-form").addEventListener("submit", saveMail);
@@ -459,5 +712,11 @@ byId("se-file").addEventListener("input", () => {
   sayError("se-keys-error", null);
 });
 byId("se-cancel").addEventListener("click", resetEditor);
+byId("connection-edit").addEventListener("submit", saveConnection);
+byId("c-kind").addEventListener("change", showShape);
+for (const radio of document.querySelectorAll('input[name="c-oracle-by"]')) {
+  radio.addEventListener("change", showShape);
+}
+byId("c-cancel").addEventListener("click", resetConnectionEditor);
 byId("checks-run").addEventListener("click", runChecks);
 openPage();

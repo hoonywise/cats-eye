@@ -7,15 +7,20 @@ headless."""
 
 import os
 from collections.abc import Iterator
+from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
+from cats_eye import doctor, mail, store
 from cats_eye.clock import FakeClock
+from tests.builders import LA
 from tests.cli_helpers import morning_in_the_database
 from tests.conftest import FakeKeyring
 from tests.dash_helpers import served_from
+from tests.helpers import FakeSMTP
 
 if TYPE_CHECKING:
     from playwright.sync_api import Browser, ConsoleMessage, Page
@@ -102,3 +107,52 @@ def let_go(page: "Page") -> Iterator[None]:
     ends is let go before the page closes. Asked for after `page`, so it ends first."""
     yield
     page.unroute_all(behavior="ignoreErrors")
+
+
+@dataclass
+class Settings:
+    """What `settings_served` gives: the dashboard's address and data folder, the stand-in mail
+    server, and the results the checks gave the last time they ran."""
+
+    url: str
+    home: Path
+    smtp: FakeSMTP
+    checked: list[doctor.Result]
+
+
+@pytest.fixture
+def settings_served(home, fake_keyring, monkeypatch):
+    """The morning, with mail set up and its password stored, the shared things bi-token (named
+    "BI token", shared by Publish and Refresh) and spare (no name, no job), served by a real
+    dashboard whose checks are doctor's with stand-ins for its commands, its platform and its
+    mail server. Nothing reaches a mail server: smtplib.SMTP is the stand-in too."""
+    from cats_eye.dashboard import app as app_module
+
+    smtp = FakeSMTP()
+    monkeypatch.setattr("smtplib.SMTP", smtp.factory)
+    checked: list[doctor.Result] = []
+
+    def no_command(args):
+        raise AssertionError(f"doctor ran {args!r}")
+
+    def checks(given_home, clock):
+        found = doctor.checks(
+            given_home, clock, tz=LA, run=no_command, platform="linux", smtp=smtp.factory
+        )
+        checked[:] = found
+        return found
+
+    made_by = app_module.create_app
+
+    def create_app(*args, **kwargs):
+        made = made_by(*args, **kwargs)
+        made.config["CHECKS"] = checks
+        return made
+
+    monkeypatch.setattr(app_module, "create_app", create_app)
+    with closing(morning_in_the_database(home)) as conn:
+        mail.save(conn, mail.read("mail.example", 587, None, "a@example.com", "b@example.com"))
+        store.replace_shared(conn, {"bi-token": "BI token", "spare": None})
+    fake_keyring.stored[("cats-eye", "mail")] = "s3cret-xyz"
+    with served_from(home) as (url, _, _):
+        yield Settings(url, home, smtp, checked)
