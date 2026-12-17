@@ -25,13 +25,23 @@
 
 <fieldset class="ce-part" id="runs">
 <legend>What it runs</legend>
-<p><label>It runs <input class="ce-field ce-wide" id="f-command" spellcheck="false"></label>
-<label>in the folder <input class="ce-field ce-wide" id="f-folder" spellcheck="false"></label></p>
-<p><label for="f-env">It is given these values, one NAME=value a line:</label></p>
-<textarea class="ce-field ce-wide" id="f-env" rows="3" spellcheck="false"></textarea>
+<div class="ce-choice"><label><input type="radio" name="runs" value="command" checked> It runs</label>
+<input class="ce-field ce-wide" id="f-command" aria-label="The command" spellcheck="false">
+<label>in the folder <input class="ce-field ce-wide" id="f-folder" spellcheck="false"></label>
 <p><label for="f-secrets">It is given these stored secrets, one NAME=secret a line:</label></p>
 <textarea class="ce-field ce-wide" id="f-secrets" rows="2" spellcheck="false"></textarea>
-<small class="ce-hint" id="f-secrets-known"></small>
+<small class="ce-hint" id="f-secrets-known"></small></div>
+<div class="ce-choice"><label><input type="radio" name="runs" value="sql"> It saves a query's rows as a CSV file</label>
+<label>on the connection <select class="ce-field" id="f-sql-connection"></select></label>
+<small class="ce-hint" id="f-connections-known"></small>
+<p><label for="f-sql-query">the query:</label></p>
+<textarea class="ce-field ce-wide" id="f-sql-query" rows="6" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+<p><small class="ce-hint">The query is for reading: cats-eye never keeps a change it makes. In the name, {date} is the run's day, as 2026-12-16; {date:%Y%m%d} writes it another way.</small></p>
+<p><label>saved in the folder <input class="ce-field ce-wide" id="f-sql-folder" placeholder="C:\exports" spellcheck="false"></label>
+<label>as <input class="ce-field ce-wide" id="f-sql-file" placeholder="orders_{date}.csv" spellcheck="false"></label>
+<small class="ce-hint" id="f-sql-today"></small></p></div>
+<p><label for="f-env">It is given these values, one NAME=value a line:</label></p>
+<textarea class="ce-field ce-wide" id="f-env" rows="3" spellcheck="false"></textarea>
 </fieldset>
 
 <fieldset class="ce-part" id="when">
@@ -63,12 +73,17 @@ counted from <input class="ce-field ce-short" id="f-from" aria-label="Counted fr
 <legend>A check to wait for</legend>
 <div class="ce-choice"><label><input type="radio" name="check" value="none" checked> It waits for no check.</label></div>
 <div class="ce-choice"><label><input type="radio" name="check" value="command"> It waits for the check</label>
-<input class="ce-field ce-wide" id="f-check-command" aria-label="The check" spellcheck="false">,
-asked every <input class="ce-field ce-short" id="f-check-every" value="{{ defaults.check_every }}" aria-label="Asked every" spellcheck="false">
+<input class="ce-field ce-wide" id="f-check-command" aria-label="The check" spellcheck="false">
+<small class="ce-hint">A command check passes when its command exits with code 0. A SQL export can wait only for a query.</small></div>
+<div class="ce-choice"><label><input type="radio" name="check" value="query"> It waits for a query</label>
+<label>on the connection <select class="ce-field" id="f-check-connection"></select></label>
+<small class="ce-hint" id="f-check-connections-known"></small>
+<p><textarea class="ce-field ce-wide" id="f-check-query" rows="4" aria-label="The query" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea></p>
+<small class="ce-hint">It passes when the first value is not empty, zero or NULL; no rows means not yet. It must answer within a minute.</small></div>
+<p>The check is asked every <input class="ce-field ce-short" id="f-check-every" value="{{ defaults.check_every }}" aria-label="Asked every" spellcheck="false">
 for up to <input class="ce-field ce-short" id="f-check-up-to" value="{{ defaults.check_up_to }}" aria-label="For up to" spellcheck="false">, and then:
 <label class="ce-tick"><input type="radio" name="check-then" value="run"{% if defaults.check_then == "run" %} checked{% endif %}> run it anyway</label>
-<label class="ce-tick"><input type="radio" name="check-then" value="skip"{% if defaults.check_then == "skip" %} checked{% endif %}> skip it</label></div>
-<small class="ce-hint">The check passes when its command exits with code 0.</small>
+<label class="ce-tick"><input type="radio" name="check-then" value="skip"{% if defaults.check_then == "skip" %} checked{% endif %}> skip it</label></p>
 </fieldset>
 
 <fieldset class="ce-part" id="not-yet">

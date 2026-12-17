@@ -1114,7 +1114,8 @@ textarea.ce-field {
 }
 
 .ce-shared tbody tr,
-.ce-secrets tbody tr {
+.ce-secrets tbody tr,
+.ce-connections tbody tr {
   cursor: default;
 }
 
@@ -1129,7 +1130,8 @@ textarea.ce-field {
   overflow-wrap: anywhere;
 }
 
-.ce-secret-edit p {
+.ce-secret-edit p,
+.ce-connection-edit p {
   margin: 0 0 6px;
 }
 

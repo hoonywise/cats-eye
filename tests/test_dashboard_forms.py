@@ -9,14 +9,15 @@ from datetime import UTC, date, datetime, time, timedelta
 
 import pytest
 
-from cats_eye import db, jobsfile, paths, store, stored_secrets
+from cats_eye import db, jobsfile, paths, sql_files, store, stored_secrets
 from cats_eye.clock import FakeClock
+from cats_eye.connections import Connection
 from cats_eye.dashboard import app, forms, pane
 from cats_eye.model import Check, Job, Request, SqlExport
 from cats_eye.proc import Lock
 from tests.builders import LA, WED, World, after, at, every, job, local
 from tests.cli_helpers import morning_in_the_database, saved
-from tests.dash_helpers import client_for, post
+from tests.dash_helpers import START, client_for, post
 from tests.test_jobsfile import EXAMPLE
 
 NAMES = {
@@ -213,10 +214,15 @@ def test_a_secret_named_twice_is_one_mistake(home, tmp_path, fake_keyring):
     assert asked == {"refusal": mistake, "mistakes": [mistake], "lines": []}
 
 
-SQL_ON_THE_PAGE = "This job runs SQL; the page cannot change it yet. Change it in a jobs file."
+def _warehouse(home, tmp_path):
+    """The connection `warehouse` is set up here."""
+    with closing(db.connect(home)) as conn:
+        store.put_connection(
+            conn, Connection("warehouse", "sqlite", database=str(tmp_path / "w.db"))
+        )
 
 
-def _runs_sql(home, tmp_path, how: str) -> Job:
+def _make_it_run_sql(home, tmp_path, how: str) -> Job:
     """The job report runs SQL, as a jobs file would have it: an export, or a wait for a query.
     Gives it as stored."""
     with closing(db.connect(home)) as conn:
@@ -236,48 +242,104 @@ def _runs_sql(home, tmp_path, how: str) -> Job:
 
 
 @pytest.mark.parametrize("how", ["export", "query check"])
-def test_a_job_that_runs_sql_is_not_saved_from_the_page(home, tmp_path, how):
-    """Until the page knows SQL, its form would lose a job's SQL (a query check came back as a
-    command named "undefined"): a save of such a job is refused, its preview too, and the job is
-    left as it is."""
+def test_a_job_that_runs_sql_is_saved_from_the_page_as_it_came(home, tmp_path, how):
     morning_in_the_database(home).close()
-    before = _runs_sql(home, tmp_path, how)
+    _warehouse(home, tmp_path)
+    before = _make_it_run_sql(home, tmp_path, how)
     client = client_for(home)
     opened = client.get("/api/jobs/report/entry").get_json()["entry"]
-    as_the_form_sends = {
-        **{k: v for k, v in opened.items() if k not in ("sql", "waits_for")},
-        "command": "undefined",
-        "folder": str(tmp_path),
-    }
-    for entry in (as_the_form_sends, opened):
-        body = save(entry, was=opened)
-        assert post(client, "/api/preview", body).get_json() == {
-            "refusal": SQL_ON_THE_PAGE,
-            "mistakes": [SQL_ON_THE_PAGE],
-            "lines": [],
-        }
-        assert post(client, "/api/requests", body).get_json() == {
-            "outcome": "refused",
-            "lines": [f"Not done: {SQL_ON_THE_PAGE}"],
-        }
+    body = save({**opened, "name": "Renamed"}, was=opened)
+    assert post(client, "/api/preview", body).get_json()["refusal"] is None
+    assert post(client, "/api/requests", body).get_json()["outcome"] == "done"
     with closing(db.connect(home)) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
-        assert store.get_job(conn, "report") == before
+        assert store.get_job(conn, "report") == replace(
+            before, name="Renamed", changed_on_page=True
+        )
 
 
-def test_a_job_that_would_run_sql_is_not_saved_from_the_page(home, tmp_path):
-    """Nor can the page make a job run SQL: a new entry with SQL in it is refused the same way."""
+def test_a_new_sql_export_is_added_from_the_page(home, tmp_path):
+    morning_in_the_database(home).close()
+    _warehouse(home, tmp_path)
+    client = client_for(home)
+    sql = {
+        "connection": "warehouse",
+        "query": "select 1",
+        "folder": str(tmp_path),
+        "file": "orders_{date}.csv",
+    }
+    body = save({"name": "Orders export", "sql": sql}, key="orders-export", new=True)
+    assert post(client, "/api/requests", body).get_json()["outcome"] == "done"
+    with closing(db.connect(home)) as conn:
+        found = store.get_job(conn, "orders-export")
+    assert found is not None
+    assert found.sql == SqlExport("warehouse", "select 1", str(tmp_path), "orders_{date}.csv")
+    assert found.command == ""
+
+
+def test_a_connection_not_set_up_here_is_refused(home, tmp_path):
     morning_in_the_database(home).close()
     client = client_for(home)
-    sql = {"connection": "warehouse", "query": "select 1", "folder": str(tmp_path), "file": "o.csv"}
-    query = {"connection": "warehouse", "query": "select 1"}
-    command = {"name": "Orders export", "command": "true", "folder": str(tmp_path)}
-    for entry in ({"name": "Orders export", "sql": sql}, {**command, "waits_for": query}):
-        body = save(entry, key="orders-export", new=True)
-        assert post(client, "/api/preview", body).get_json()["refusal"] == SQL_ON_THE_PAGE
-        assert post(client, "/api/requests", body).get_json()["outcome"] == "refused"
+    sql = {"connection": "gone", "query": "select 1", "folder": str(tmp_path), "file": "o.csv"}
+    entry = {
+        "name": "Orders export",
+        "sql": sql,
+        "waits_for": {"connection": "gone", "query": "select 1"},
+    }
+    body = save(entry, key="orders-export", new=True)
+    mistake = 'the database connection "gone" is not set up here; add it on the settings page first'
+    asked = post(client, "/api/preview", body).get_json()
+    assert asked == {"refusal": mistake, "mistakes": [mistake], "lines": []}
+    assert post(client, "/api/requests", body).get_json() == {
+        "outcome": "refused",
+        "lines": [f"Not done: {mistake}."],
+    }
     with closing(db.connect(home)) as conn:
         assert store.get_job(conn, "orders-export") is None
+        assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+
+
+def test_unknown_connections_names_each_once_in_order():
+    entry = {"sql": {"connection": "zeta"}, "waits_for": {"connection": "alpha"}}
+    assert forms.unknown_connections(entry, {"warehouse"}) == [
+        forms.CONNECTION_UNKNOWN.format(name="alpha"),
+        forms.CONNECTION_UNKNOWN.format(name="zeta"),
+    ]
+    same = {"sql": {"connection": "zeta"}, "waits_for": {"connection": "zeta"}}
+    assert len(forms.unknown_connections(same, set())) == 1
+    assert (
+        forms.unknown_connections({"sql": "x", "waits_for": {"connection": "Ware_House"}}, set())
+        == []
+    )
+
+
+def test_the_folder_warning_looks_at_an_exports_folder(tmp_path):
+    missing = str(tmp_path / "missing")
+    assert forms.folder_warning({"sql": {"folder": missing}}) == forms.FOLDER_MISSING.format(
+        folder=missing
+    )
+    assert forms.folder_warning({"sql": {"folder": str(tmp_path)}}) is None
+
+
+def test_the_form_documents_offer_the_connections(home, tmp_path):
+    morning_in_the_database(home).close()
+    _warehouse(home, tmp_path)
+    client = client_for(home)
+    assert client.get("/api/new-job").get_json()["connections"] == ["warehouse"]
+    assert client.get("/api/jobs/report/entry").get_json()["connections"] == ["warehouse"]
+
+
+def test_the_file_name_for_today(home):
+    client = client_for(home)
+    found = client.get("/api/file-name", query_string={"pattern": "orders_{date}.csv"})
+    assert found.get_json() == {
+        "name": sql_files.file_name("orders_{date}.csv", START.astimezone(LA)),
+        "problem": None,
+    }
+    bad = client.get("/api/file-name", query_string={"pattern": "orders_{time}.csv"})
+    assert bad.get_json() == {
+        "name": None,
+        "problem": "the file name may hold only {date} or {date:FORMAT}",
+    }
 
 
 @pytest.mark.parametrize("typed", ["Report_Token", ""])
@@ -351,6 +413,7 @@ def test_the_entry_route(home):
         "names": {key: name for key, name in NAMES.items() if key != "publish"},
         "shared": ["bi-token", "spare"],
         "secrets": [],
+        "connections": [],
     }
     missing = client.get("/api/jobs/nothing/entry")
     assert missing.status_code == 404
@@ -367,6 +430,7 @@ def test_a_new_jobs_entry_is_empty_and_its_key_is_made_from_its_name(home):
         "names": NAMES,
         "shared": ["bi-token"],
         "secrets": [],
+        "connections": [],
     }
     named = client.get("/api/new-job", query_string={"name": "Weekly extract"})
     assert named.get_json()["key"] == "weekly-extract"
@@ -405,6 +469,7 @@ def test_a_job_keyed_new_is_changed_like_any_other(home):
         "names": NAMES,
         "shared": [],
         "secrets": [],
+        "connections": [],
     }
     form = client.get("/jobs/new/edit").get_data(as_text=True)
     assert 'data-key="new"' in form and 'data-new="false"' in form

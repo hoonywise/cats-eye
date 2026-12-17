@@ -4,8 +4,9 @@ Also the requests a drag on the timeline becomes: a move of today's run, or the 
 the dragged time changed from now on.
 
 Whether a job can be saved is the rules' answer: they read the entry as a jobs file reads it, and
-their refusal names every mistake. One check comes before them, as the rules do not know the
-stored secrets: a job saved from the page may name only secrets set up here (`unknown_secrets`).
+their refusal names every mistake. Two checks come before them, as the rules do not know what is
+set up here: a job saved from the page may name only secrets and database connections set up here
+(`unknown_secrets`, `unknown_connections`).
 """
 
 import os
@@ -14,11 +15,14 @@ from collections.abc import Collection, Mapping
 from datetime import datetime, time, tzinfo
 from typing import Any
 
-from cats_eye import durations, rules, times
+from cats_eye import durations, rules, sql_files, times
 from cats_eye.model import SECRET_NAME, Check, Job, Request, State
 
 FOLDER_MISSING = "The folder does not exist on this PC: {folder}"
 SECRET_UNKNOWN = '"{name}" is not set up here; add it on the settings page first'
+CONNECTION_UNKNOWN = (
+    'the database connection "{name}" is not set up here; add it on the settings page first'
+)
 ONLY_TODAY = "it can only be moved within today"
 TWICE_TODAY = "that time comes twice today, and a drag can only choose the first"
 
@@ -75,10 +79,12 @@ def key_from_name(name: str, taken: Collection[str]) -> str:
 
 def folder_warning(entry: Mapping[str, Any]) -> str | None:
     """A warning when the entry's folder is text that names no folder on this PC; a job may be
-    saved before its folder is made, so this is never a refusal. A folder that cannot be looked
-    at (no permission, a name too long) is not known to exist, so it is warned about the same
-    way: `os.path.isdir` says False for it, where `Path.is_dir` would raise."""
-    folder = entry.get("folder")
+    saved before its folder is made, so this is never a refusal. A SQL export's folder is the one
+    in its `sql`. A folder that cannot be looked at (no permission, a name too long) is not known
+    to exist, so it is warned about the same way: `os.path.isdir` says False for it, where
+    `Path.is_dir` would raise."""
+    sql = entry.get("sql")
+    folder = sql.get("folder") if isinstance(sql, Mapping) else entry.get("folder")
     if isinstance(folder, str) and not os.path.isdir(folder):
         return FOLDER_MISSING.format(folder=folder)
     return None
@@ -96,6 +102,28 @@ def unknown_secrets(entry: Mapping[str, Any], defined: Collection[str]) -> list[
         {name for name in given.values() if isinstance(name, str) and SECRET_NAME.fullmatch(name)}
     )
     return [SECRET_UNKNOWN.format(name=name) for name in names if name not in defined]
+
+
+def unknown_connections(entry: Mapping[str, Any], defined: Collection[str]) -> list[str]:
+    """One mistake for each database connection name the entry's `sql` and `waits_for` give that
+    is not `defined`, each name once, in order of name. A part that is not a mapping has none to
+    check, nor has a name no connection can have: the rules refuse those, as for secrets."""
+    names: set[str] = set()
+    for part in (entry.get("sql"), entry.get("waits_for")):
+        if isinstance(part, Mapping):
+            name = part.get("connection")
+            if isinstance(name, str) and SECRET_NAME.fullmatch(name):
+                names.add(name)
+    return [CONNECTION_UNKNOWN.format(name=name) for name in sorted(names - set(defined))]
+
+
+def file_name_today(pattern: str, now: datetime, tz: tzinfo) -> dict[str, str | None]:
+    """What a SQL export's file name pattern makes today: its name, or the sentence that says why
+    it makes none."""
+    problem = sql_files.file_name_problem(pattern)
+    if problem is not None:
+        return {"name": None, "problem": problem}
+    return {"name": sql_files.file_name(pattern, now.astimezone(tz)), "problem": None}
 
 
 def form_link(key: str) -> str:

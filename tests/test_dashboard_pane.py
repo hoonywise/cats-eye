@@ -1,3 +1,4 @@
+import os
 from dataclasses import replace
 from datetime import date
 
@@ -7,7 +8,7 @@ from cats_eye import db, paths, rules, store, stored_secrets
 from cats_eye.clock import FakeClock, SystemClock, to_text
 from cats_eye.dashboard import app, pane
 from cats_eye.dashboard.app import TOKEN_HEADER
-from cats_eye.model import Check
+from cats_eye.model import Check, SqlExport
 from cats_eye.proc import Lock
 from tests.builders import LA, WED, World, after, at, every, job, local
 from tests.cli_helpers import a_scheduler, loaded, morning_in_the_database, removed, saved
@@ -961,6 +962,35 @@ def a_job_with_secrets(home, secrets):
 
 def runs_line(doc):
     return next(line for line in doc["rules"] if line["label"] == "Runs")
+
+
+def test_the_runs_line_of_a_sql_export(home, tmp_path):
+    export = SqlExport("warehouse", "select 1", str(tmp_path), "orders_{date}.csv")
+    conn = saved(home, World(job("orders", command="", folder="", sql=export), start=local(8)))
+    doc = pane.document(conn, "orders", local(8), LA, live=True)
+    assert doc is not None
+    assert without_edit([runs_line(doc)]) == [
+        {
+            "label": "Runs",
+            "text": "a SQL export on warehouse",
+            "more": f"saved to {os.path.join(str(tmp_path), 'orders_{date}.csv')}",
+        }
+    ]
+    assert runs_line(doc)["edit"] == "/jobs/orders/edit#runs"
+
+
+def test_the_waits_for_line_of_a_query_check(home):
+    check = Check(
+        "", every_s=300, up_to_s=2700, then="skip", connection="warehouse", query="select 1"
+    )
+    conn = saved(home, World(job("orders", waits_for=check), start=local(8)))
+    doc = pane.document(conn, "orders", local(8), LA, live=True)
+    assert doc is not None
+    waits = next(line for line in doc["rules"] if line["label"] == "Waits for")
+    assert waits["text"] == (
+        "a query on warehouse, asked every 5m for up to 45m, then it is skipped"
+    )
+    assert waits["edit"] == "/jobs/orders/edit#check"
 
 
 def test_the_runs_line_names_the_jobs_secrets(home):

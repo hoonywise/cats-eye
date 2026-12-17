@@ -21,6 +21,7 @@ from werkzeug.exceptions import HTTPException
 
 from cats_eye import (
     ask,
+    connections,
     db,
     doctor,
     jobsfile,
@@ -30,6 +31,7 @@ from cats_eye import (
     said,
     secret_files,
     secrets,
+    sql_launch,
     store,
     stored_secrets,
     today,
@@ -37,8 +39,8 @@ from cats_eye import (
 )
 from cats_eye.clock import Clock, from_text, show, show_time
 from cats_eye.connections import Connection
-from cats_eye.dashboard import HOST, address, day, forms, pane
-from cats_eye.model import WORDS, Job, Request, RunState, State
+from cats_eye.dashboard import HOST, address, databases, day, forms, pane
+from cats_eye.model import SECRET_NAME, WORDS, Job, Request, RunState, State
 
 TOKEN_HEADER = "X-Cats-Eye-Token"
 FAILED = "Something went wrong. The dashboard log has details."
@@ -100,8 +102,6 @@ NOT_MAIL_SETTINGS = (
     '"password".'
 )
 NOT_A_SECRET_CHANGE = "That is not a stored secret change."
-# Until the job form knows SQL (stage 4, pull request B), it would lose a job's SQL: refused.
-SQL_ON_THE_PAGE = "This job runs SQL; the page cannot change it yet. Change it in a jobs file."
 NO_PATH = "The keys cannot be read: no path was given."
 # How long the settings document waits, in all, for the states of the stored secrets, and the keys
 # route for the keys of a file: a file on a share that does not answer must not hold one of the
@@ -334,46 +334,36 @@ def _name(conn: sqlite3.Connection, key: str) -> str:
 
 def _form_reads(conn: sqlite3.Connection) -> tuple[dict[str, Job], dict[str, list[str]]]:
     """The jobs that are not removed, and the lists the job form offers: the keys of the shared
-    things and the names of the stored secrets; all read at one moment."""
+    things, the names of the stored secrets and of the database connections; all read at one
+    moment."""
     with store.one_reading(conn):
-        offered = {"shared": list(store.shared(conn)), "secrets": list(store.stored_secrets(conn))}
+        offered = {
+            "shared": list(store.shared(conn)),
+            "secrets": list(store.stored_secrets(conn)),
+            "connections": list(store.connections(conn)),
+        }
         return store.jobs(conn), offered
 
 
-def _unknown_secrets(conn: sqlite3.Connection, asked: Request) -> list[str]:
-    """The mistakes of a job to save that is given a secret not stored here; none for any other
-    request. A drag's retime keeps the job's secrets as they are and is not checked."""
+def _not_set_up(conn: sqlite3.Connection, asked: Request) -> list[str]:
+    """The mistakes of a job to save that is given a secret not stored here, then those of one
+    given a database connection not set up here; none for any other request. A drag's retime
+    keeps the job's secrets and connections as they are and is not checked."""
     if asked.kind != "save_job":
         return []
     job = asked.args.get("job")
     if not isinstance(job, Mapping):
         return []
-    return forms.unknown_secrets(job, store.stored_secrets(conn))
-
-
-def _runs_sql(conn: sqlite3.Connection, asked: Request) -> bool:
-    """Whether the request is a job saved from the page that runs SQL, as it is stored or as it
-    is sent: an export (`sql`), or a wait for a query. The form does not know SQL yet, and would
-    turn a query check into a command. Only a save as the page sends it: a drag's retime is made
-    from the job as it is stored, its SQL kept."""
-    if asked.kind != "save_job":
-        return False
-    entry = asked.args.get("job")
-    if isinstance(entry, Mapping):
-        waits = entry.get("waits_for")
-        if "sql" in entry or (isinstance(waits, Mapping) and "query" in waits):
-            return True
-    key = asked.job_key or ""
-    job = store.get_job(conn, key)
-    if job is None or store.removed_at(conn, key) is not None:
-        return False
-    return job.sql is not None or (job.waits_for is not None and job.waits_for.query is not None)
+    return [
+        *forms.unknown_secrets(job, store.stored_secrets(conn)),
+        *forms.unknown_connections(job, store.connections(conn)),
+    ]
 
 
 def _entry_document(conn: sqlite3.Connection, key: str) -> dict[str, Any] | None:
     """What the job form is filled from: the job's entry, the names of the other jobs (for
-    "after another job"), the keys of the shared things and the names of the stored secrets. None
-    for a key that is no job, or a removed one: it cannot be changed."""
+    "after another job"), the keys of the shared things, the names of the stored secrets and of the
+    database connections. None for a key that is no job, or a removed one: it cannot be changed."""
     jobs, offered = _form_reads(conn)
     job = jobs.get(key)
     if job is None:
@@ -608,6 +598,12 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         finally:
             conn.close()
 
+    @app.get("/api/file-name")
+    def file_name_today() -> ResponseReturnValue:
+        """The name a SQL export's file name pattern (`?pattern=`) makes today, or the sentence
+        that says why it makes none (`forms.file_name_today`)."""
+        return forms.file_name_today(request.args.get("pattern", ""), clock.now(), tz)
+
     @app.get("/api/jobs/<key>/entry")
     def job_entry(key: str) -> ResponseReturnValue:
         """The job form's document for the job `key`; 404 for a key that is no job, or a removed
@@ -641,9 +637,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         conn = db.connect(home)
         try:
             with store.one_reading(conn):
-                if _runs_sql(conn, asked):
-                    return _refused(SQL_ON_THE_PAGE)
-                unknown = _unknown_secrets(conn, asked)
+                unknown = _not_set_up(conn, asked)
                 if unknown:
                     return {"refusal": "; ".join(unknown), "mistakes": unknown, "lines": []}
                 sent = asked
@@ -688,9 +682,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             return {"error": asked}, 400
         conn = db.connect(home)
         try:
-            if _runs_sql(conn, asked):
-                return {"outcome": "refused", "lines": [f"Not done: {SQL_ON_THE_PAGE}"]}
-            unknown = _unknown_secrets(conn, asked)
+            unknown = _not_set_up(conn, asked)
             if unknown:
                 return {
                     "outcome": "refused",
@@ -747,6 +739,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
                 things, jobs = store.shared(conn), store.jobs(conn)
                 defined = store.stored_secrets(conn)
                 connected = store.connections(conn)
+                connections_list = databases.document(conn, connected, jobs.values())
         finally:
             conn.close()
         states = secret_states.of(defined, within_s=app.config["SECRET_STATES_WAIT_S"])
@@ -754,6 +747,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
             "mail": None if saved is None else _mail_document(saved),
             "shared": _shared_document(things, jobs),
             "secrets": _secrets_document(defined, states, jobs, connected),
+            "connections": connections_list,
             "address": address(port),
         }
 
@@ -831,6 +825,60 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         finally:
             conn.close()
         return {"outcome": "done", "lines": lines}
+
+    @app.post("/api/settings/connections/preview")
+    def preview_connection() -> ResponseReturnValue:
+        """What a database connection's change would do. Nothing is written."""
+        try:
+            act = databases.read_act(request.get_json(silent=True))
+        except databases.NotAChange:
+            return {"error": databases.NOT_A_CONNECTION_CHANGE}, 400
+        except connections.Refused as refused:
+            return {"refusal": str(refused), "lines": []}
+        conn = db.connect(home)
+        try:
+            return {"refusal": None, "lines": connections.preview(conn, act)}
+        except connections.Refused as refused:
+            return {"refusal": str(refused), "lines": []}
+        finally:
+            conn.close()
+
+    @app.post("/api/settings/connections")
+    def change_connection() -> ResponseReturnValue:
+        """Change a database connection through `connections.change`."""
+        try:
+            act = databases.read_act(request.get_json(silent=True))
+        except databases.NotAChange:
+            return {"error": databases.NOT_A_CONNECTION_CHANGE}, 400
+        except connections.Refused as refused:
+            return {"outcome": "refused", "lines": [f"Not done: {refused}."]}
+        conn = db.connect(home)
+        try:
+            lines = connections.change(conn, act)
+        except connections.Refused as refused:
+            return {"outcome": "refused", "lines": [f"Not done: {refused}."]}
+        finally:
+            conn.close()
+        return {"outcome": "done", "lines": lines}
+
+    @app.post("/api/settings/connections/test")
+    def test_connection() -> ResponseReturnValue:
+        """Test a connection as the SQL program reaches it: it connects and signs in, and runs no
+        query of the owner's. The sentence is the program's."""
+        body = request.get_json(silent=True)
+        name = body.get("name") if isinstance(body, dict) else None
+        if not isinstance(name, str) or not SECRET_NAME.fullmatch(name):
+            return {"error": databases.NOT_A_CONNECTION_CHANGE}, 400
+        conn = db.connect(home)
+        try:
+            known = store.connections(conn)
+        finally:
+            conn.close()
+        if name not in known:
+            sentence = f'there is no database connection "{name}" here'
+            return {"ok": False, "lines": [databases.tested_line(name, sentence)]}
+        ok, sentence = sql_launch.test(home, name)
+        return {"ok": ok, "lines": [databases.tested_line(name, sentence)]}
 
     @app.post("/api/settings/secrets/keys")
     def secret_keys() -> ResponseReturnValue:

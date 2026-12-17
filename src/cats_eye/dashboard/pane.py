@@ -9,6 +9,7 @@ A removed job keeps its pane for its history. It says when the job was removed, 
 control but Stop, and Stop only while the rules still accept it: while its run goes on.
 """
 
+import os
 import sqlite3
 from collections.abc import Iterable, Mapping
 from datetime import datetime, tzinfo
@@ -206,13 +207,24 @@ def _rules(
             lines.append(_line("Not yet", f"exit codes {_listed(codes, 'and')} mean not yet"))
     lines += [
         _line("Email me", _email(job.email)),
-        {"label": "Runs", "text": job.command, "more": _runs_more(job)},
+        _runs_line(job),
         _line("Usual length", length),
     ]
     if editable:
         for line in lines:
             line["edit"] = forms.edit_link(job.key, line["label"])
     return lines
+
+
+def _runs_line(job: Job) -> dict[str, str]:
+    """A command's line says what runs and where; a SQL export's says where its file is saved."""
+    if job.sql is None:
+        return {"label": "Runs", "text": job.command, "more": _runs_more(job)}
+    return {
+        "label": "Runs",
+        "text": f"a SQL export on {job.sql.connection}",
+        "more": "saved to " + os.path.join(job.sql.folder, job.sql.file),
+    }
 
 
 def _runs_more(job: Job) -> str:
@@ -241,7 +253,12 @@ def _waits_for(check: Check | None) -> str:
         return "nothing"
     then = "it is skipped" if check.then == "skip" else "it runs anyway"
     every, up_to = durations.show(check.every_s), durations.show(check.up_to_s)
-    return f'the check "{check.command}", asked every {every} for up to {up_to}, then {then}'
+    what = (
+        f"a query on {check.connection}"
+        if check.query is not None
+        else f'the check "{check.command}"'
+    )
+    return f"{what}, asked every {every} for up to {up_to}, then {then}"
 
 
 def _if_it_fails(job: Job) -> str:

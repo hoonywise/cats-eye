@@ -91,6 +91,58 @@
 </form>
 </section>
 
+<section class="ce-sec ce-set" id="connections" aria-labelledby="connections-title">
+<h2 id="connections-title">Database connections</h2>
+<p class="ce-hint">A SQL export or a query check reaches its database through one of these. Its password is a stored secret. A connection a job uses cannot be removed.</p>
+<table class="ce-list ce-connections" id="connections-list" data-unused="No job uses it." hidden>
+<thead>
+<tr><th scope="col">Name</th><th scope="col">Where it is</th><th scope="col">Used by</th><th scope="col"><span class="ce-sr">Change</span></th></tr>
+</thead>
+<tbody></tbody>
+</table>
+<p id="connections-none" hidden>There are no database connections.</p>
+<p class="ce-waiting" id="connections-waiting" hidden>Testing…</p>
+<ul class="ce-lines ce-said" id="connections-said" hidden></ul>
+<p class="ce-form-error" id="connections-error" role="alert" hidden></p>
+<form class="ce-add ce-connection-edit" id="connection-edit" novalidate>
+<fieldset class="ce-form-parts" id="connection-parts" disabled>
+<p><label>The connection's name <input class="ce-field" id="c-name" autocomplete="off" spellcheck="false" placeholder="warehouse"></label>
+<label>is a <select class="ce-field" id="c-kind">
+<option value="oracle">Oracle</option>
+<option value="postgresql">PostgreSQL</option>
+<option value="mysql">MySQL</option>
+<option value="sqlite">SQLite</option>
+<option value="other">Other</option>
+</select> database</label>
+<small class="ce-hint">A name uses lowercase letters, digits and hyphens.</small></p>
+<p data-shapes="oracle-tns oracle-server">Reached by
+<label><input type="radio" name="c-oracle-by" value="tns" checked> a TNS name</label>
+<label><input type="radio" name="c-oracle-by" value="server"> a server and service name</label></p>
+<p data-shapes="oracle-tns"><label>The TNS name <input class="ce-field" id="c-tns" autocomplete="off" spellcheck="false" placeholder="WH"></label>
+<label>in the folder <input class="ce-field ce-wide" id="c-tns-folder" autocomplete="off" spellcheck="false"></label>
+<small class="ce-hint">Leave it empty to use TNS_ADMIN.</small></p>
+<p data-shapes="oracle-server postgresql mysql"><label>The server <input class="ce-field ce-wide" id="c-server" autocomplete="off" spellcheck="false" placeholder="db.example.com"></label>
+<label>on port <input class="ce-field ce-short" id="c-port" inputmode="numeric" autocomplete="off"></label></p>
+<p data-shapes="oracle-server"><label>The service name <input class="ce-field" id="c-service" autocomplete="off" spellcheck="false" placeholder="WH"></label></p>
+<p data-shapes="postgresql mysql"><label>The database <input class="ce-field" id="c-database" autocomplete="off" spellcheck="false" placeholder="reports"></label></p>
+<p data-shapes="sqlite"><label>The file <input class="ce-field ce-wide" id="c-file" autocomplete="off" spellcheck="false"></label>
+<small class="ce-hint">The full path of the file. It is opened read-only.</small></p>
+<p data-shapes="other"><label>The URL <input class="ce-field ce-wide" id="c-url" autocomplete="off" spellcheck="false"></label>
+<small class="ce-hint">A SQLAlchemy URL, without a password.</small></p>
+<p data-shapes="oracle-tns oracle-server postgresql mysql"><label>Sign in as <input class="ce-field" id="c-user" autocomplete="off" spellcheck="false" placeholder="report_user"></label></p>
+<p data-shapes="oracle-tns oracle-server postgresql mysql other"><label>with the password of the stored secret <select class="ce-field" id="c-password"><option value="">none</option></select></label></p>
+<p data-shapes="oracle-tns oracle-server"><label><input type="checkbox" id="c-thick"> Use thick mode</label>
+<label>with the Oracle Client in <input class="ce-field ce-wide" id="c-client-folder" autocomplete="off" spellcheck="false"></label>
+<small class="ce-hint">For a database that needs Oracle's network encryption. The client folder is where the Oracle Client is; leave it empty to use PATH.</small></p>
+<div class="ce-buttons ce-form-buttons">
+<span class="ce-sp"></span>
+<button type="button" class="ce-btn" id="c-cancel">Cancel</button>
+<button type="submit" class="ce-btn pri" id="c-save">Add</button>
+</div>
+</fieldset>
+</form>
+</section>
+
 <section class="ce-sec ce-set" id="theme" aria-labelledby="theme-title">
 <h2 id="theme-title">Theme</h2>
 <span class="ce-seg" role="group" aria-label="Theme">
@@ -103,7 +155,7 @@
 
 <section class="ce-sec ce-set" id="checks" aria-labelledby="checks-title">
 <h2 id="checks-title">Checks</h2>
-<p class="ce-hint">The checks of <code>python -m cats_eye doctor</code>. They put a test value in the password store and sign in to the mail server; no email is sent.</p>
+<p class="ce-hint">The checks of <code>python -m cats_eye doctor</code>. They put a test value in the password store, sign in to the mail server and connect to each database connection; no email is sent.</p>
 <button type="button" class="ce-btn" id="checks-run">Run the checks</button>
 <p class="ce-waiting" id="checks-waiting" hidden>Running the checks…</p>
 <p class="ce-form-error" id="checks-error" role="alert" hidden></p>
