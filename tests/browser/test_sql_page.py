@@ -1,5 +1,6 @@
-"""The settings page's Database connections section in a real browser: add, test, change and
-remove a connection, the fields each kind shows and sends, and a connection a job uses."""
+"""The settings page's Database connections section and the job form's SQL export and query
+check in a real browser: add, test, change and remove a connection, the fields each kind shows
+and sends, a connection a job uses, and the form's choices, hints and file name line."""
 
 import json
 import re
@@ -26,7 +27,7 @@ from tests.dash_helpers import START
 expect: Any = pytest.importorskip("playwright.sync_api").expect
 
 if TYPE_CHECKING:
-    from playwright.sync_api import Page
+    from playwright.sync_api import Page, Route
 
 
 @pytest.fixture
@@ -210,6 +211,53 @@ def test_a_test_that_fails_is_shown_as_a_failure(settings_served, page, tmp_path
     expect(page.locator("#connections-waiting")).to_be_hidden()
 
 
+def test_a_held_test_disables_only_the_test_buttons_even_after_a_redraw(
+    settings_served, page, tmp_path
+):
+    with closing(db.connect(settings_served.home)) as conn:
+        for name in ("local", "other"):
+            store.put_connection(conn, Connection(name, "sqlite", database=str(tmp_path / "a.db")))
+    open_settings(page, settings_served)
+    held: list[Route] = []
+    page.route("**/api/settings/connections/test", lambda route: held.append(route))
+    local = page.locator("#connections-list tr[data-name=local]")
+    local.get_by_role("button", name="Test").click()
+    expect(page.locator("#connections-waiting")).to_be_visible()
+    # another row removed while the Test is held: the rows are drawn again
+    page.locator("#connections-list tr[data-name=other]").get_by_role(
+        "button", name="Remove"
+    ).click()
+    saved_from_the_dialog(page, "other will be removed.", "other is removed.")
+    expect(page.locator("#connections-list tr[data-name=other]")).to_have_count(0)  # drawn again
+    expect(page.locator("#connections-waiting")).to_be_visible()
+    expect(local.get_by_role("button", name="Test")).to_be_disabled()
+    expect(local.get_by_role("button", name="Change")).to_be_enabled()
+    expect(local.get_by_role("button", name="Remove")).to_be_enabled()
+    assert len(held) == 1
+    held[0].fulfill(json={"ok": True, "lines": ["local: Connected."]})
+    expect(page.locator("#connections-waiting")).to_be_hidden()
+    expect(local.get_by_role("button", name="Test")).to_be_enabled()
+    expect(local.get_by_role("button", name="Change")).to_be_enabled()
+    expect(local.get_by_role("button", name="Remove")).to_be_enabled()
+    expect(page.locator("#connections-said li")).to_have_text(["local: Connected."])
+
+
+def test_a_sqlite_connection_is_changed_to_another_file(settings_served, page, tmp_path):
+    with closing(db.connect(settings_served.home)) as conn:
+        store.put_connection(conn, Connection("local", "sqlite", database=str(tmp_path / "a.db")))
+    new = tmp_path / "b.db"
+    open_settings(page, settings_served)
+    row = page.locator("#connections-list tr[data-name=local]")
+    row.get_by_role("button", name="Change").click()
+    page.fill("#c-file", str(new))
+    page.locator("#c-save").click()
+    saved_from_the_dialog(page, f"local will become: SQLite, {new}.", "local is changed.")
+    expect(row.locator(".ce-conn-where")).to_contain_text(str(new))
+    expect(page.locator("#c-name")).to_have_value("")
+    expect(page.locator("#c-name")).not_to_have_attribute("readonly", "")
+    expect(page.locator("#c-save")).to_have_text("Add")
+
+
 QUERY = "select 'a;b' as x,\n  100 % 7 as y -- café\nfrom dual;\n"
 
 
@@ -269,6 +317,26 @@ def test_the_form_says_when_there_are_no_connections(served, page):
     expect(page.locator("#f-connections-known")).to_have_text(
         "There are no database connections yet. Add them on the settings page."
     )
+
+
+def test_the_form_says_when_there_are_no_connections_beside_both_choices(served, page):
+    url, _, _ = served
+    page.goto(f"{url}/jobs/new")
+    expect(page.locator("#form-parts")).to_be_enabled()
+    words = "There are no database connections yet. Add them on the settings page."
+    expect(page.locator("#f-connections-known")).to_have_text(words)
+    expect(page.locator("#f-check-connections-known")).to_have_text(words)
+
+
+def test_the_file_name_line_asks_with_the_trimmed_name(served, warehouse, page):
+    url, _, _ = served
+    page.goto(f"{url}/jobs/new")
+    expect(page.locator("#form-parts")).to_be_enabled()
+    page.fill("#f-sql-file", "orders_{date}.csv ")
+    today = sql_files.file_name("orders_{date}.csv", START.astimezone(LA))
+    expect(page.locator("#f-sql-today")).to_have_text(f"Today that is {today}.")
+    page.fill("#f-sql-file", "   ")
+    expect(page.locator("#f-sql-today")).to_have_text("")
 
 
 def test_a_query_is_kept_exactly_as_pasted(served, warehouse, page, tmp_path):

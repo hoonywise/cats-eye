@@ -40,7 +40,7 @@ from cats_eye import (
 from cats_eye.clock import Clock, from_text, show, show_time
 from cats_eye.connections import Connection
 from cats_eye.dashboard import HOST, address, databases, day, forms, pane
-from cats_eye.model import WORDS, Job, Request, RunState, State
+from cats_eye.model import SECRET_NAME, WORDS, Job, Request, RunState, State
 
 TOKEN_HEADER = "X-Cats-Eye-Token"
 FAILED = "Something went wrong. The dashboard log has details."
@@ -867,7 +867,7 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
         query of the owner's. The sentence is the program's."""
         body = request.get_json(silent=True)
         name = body.get("name") if isinstance(body, dict) else None
-        if not isinstance(name, str):
+        if not isinstance(name, str) or not SECRET_NAME.fullmatch(name):
             return {"error": databases.NOT_A_CONNECTION_CHANGE}, 400
         ok, sentence = sql_launch.test(home, name)
         return {"ok": ok, "lines": [databases.tested_line(name, sentence)]}

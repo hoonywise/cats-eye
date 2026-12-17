@@ -112,10 +112,12 @@ function fill(entry) {
       : `Stored secrets here: ${doc.secrets.join(", ")}.`;
   fillConnections(byId("f-sql-connection"), entry.sql?.connection);
   fillConnections(byId("f-check-connection"), entry.waits_for?.connection);
-  byId("f-connections-known").textContent =
+  const noConnections =
     doc.connections.length === 0
       ? "There are no database connections yet. Add them on the settings page."
       : "";
+  byId("f-connections-known").textContent = noConnections;
+  byId("f-check-connections-known").textContent = noConnections;
   if (entry.sql !== undefined) fillSql(entry.sql);
   if (entry.start !== undefined) fillStart(entry.start);
   fillShares(entry.shares ?? []);
@@ -195,7 +197,7 @@ function fillSql(sql) {
 // What the file name pattern makes today, or why it makes none, from the dashboard. An answer for
 // a pattern no longer in the box is let go.
 async function askToday() {
-  const pattern = byId("f-sql-file").value;
+  const pattern = byId("f-sql-file").value.trim();
   const asked = ++todayAsked;
   const today = byId("f-sql-today");
   if (pattern === "") {
@@ -230,13 +232,7 @@ function fillCheck(check) {
 
 // The jobs this one can start after.
 function fillAfter(names) {
-  byId("f-after").replaceChildren(
-    ...Object.entries(names).map(([key, name]) => {
-      const option = make("option", "", name);
-      option.value = key;
-      return option;
-    }),
-  );
+  byId("f-after").replaceChildren(...Object.entries(names).map(([key, name]) => option(key, name)));
 }
 
 // ---------------------------------------------------------------- the entry a jobs file holds
@@ -467,8 +463,8 @@ function chooseByTyping(event) {
 }
 
 form.addEventListener("input", chooseByTyping);
-byId("f-sql-file").addEventListener("input", askToday);
 form.addEventListener("change", chooseByTyping);
+byId("f-sql-file").addEventListener("input", askToday);
 form.addEventListener("submit", (event) => {
   event.preventDefault();
   save();

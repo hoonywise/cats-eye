@@ -1,29 +1,31 @@
 // The settings page, filled from the settings document (GET /api/settings) and switched off until
 // then.
 //
-// Mail: Save sends the fields as they are typed (POST /api/settings/mail), and the dashboard reads
-// them as `mail set` does; its sentence is shown under the buttons. The password field is always
-// empty: the word beside it says whether one is stored. Send a test sends with the saved settings.
-// Shared things: Rename, Add and Remove each send the whole table with that one change, through
-// the dialog (set_shared); whether it can be done is the rules' answer. Stored secrets: each one's
-// kept copy, file and users are drawn as the dashboard reads them when the page loads and again on
-// Run the checks; a change goes through the dialog to the secrets' own routes. The value is typed
-// in the one editor, goes only with the request "Do it" sends (never with the preview), and its
-// box is emptied afterwards whatever came of it; no value is ever drawn. Database connections:
-// each one's description, the name of its password's stored secret and its users; Add, Change and
-// Remove go through the dialog to the connections' own routes. The editor shows the fields of the
-// connection's shape (its kind, Oracle by TNS name or by server) and sends only those, each null
-// when blank. Test connects and signs in, runs nothing of the owner's and shows no data. Checks:
-// doctor's, each line with its level's word from the page. Sending a test, testing a connection
-// and running the checks can take a while, so they wait longer than other requests, with the
-// page's sentence shown meanwhile. When Save, Send a test, Test or Run the checks fails because the dashboard has restarted (a 403 for the
-// page's old token), the page says so as the dialog does and reloads (`failureWords`). Every word
-// is the page's or the dashboard's.
+// Mail: Save sends the fields as they are typed (POST /api/settings/mail), and the dashboard
+// reads them as `mail set` does; its sentence is shown under the buttons. The password field is
+// always empty: the word beside it says whether one is stored. Send a test sends with the saved
+// settings. Shared things: Rename, Add and Remove each send the whole table with that one change,
+// through the dialog (set_shared); whether it can be done is the rules' answer. Stored secrets:
+// each one's kept copy, file and users are drawn as the dashboard reads them when the page loads
+// and again on Run the checks; a change goes through the dialog to the secrets' own routes. The
+// value is typed in the one editor, goes only with the request "Do it" sends (never with the
+// preview), and its box is emptied afterwards whatever came of it; no value is ever drawn.
+// Database connections: each one's description, the name of its password's stored secret and its
+// users; Add, Change and Remove go through the dialog to the connections' own routes. The editor
+// shows the fields of the connection's shape (its kind, Oracle by TNS name or by server) and
+// sends only those, each null when blank. Test connects and signs in, runs nothing of the
+// owner's and shows no data. Checks: doctor's, each line with its level's word from the page.
+// Sending a test, testing a connection and running the checks can take a while, so they wait
+// longer than other requests, with the page's sentence shown meanwhile. When Save, Send a test,
+// Test or Run the checks fails because the dashboard has restarted (a 403 for the page's old
+// token), the page says so as the dialog does and reloads (`failureWords`). Every word is the
+// page's or the dashboard's.
 import { get, post } from "./api.js";
 import { ask, failureWords } from "./dialog.js";
 import { make } from "./dom.js";
 
-// They sign in to the mail server and run doctor's commands, each allowed half a minute.
+// They sign in to the mail server, connect to each database connection (the Test) and run
+// doctor's commands, each allowed half a minute.
 const LONG_WAIT_MS = 120_000;
 // How long to wait before asking again after a failure: the home page's pace.
 const RETRY_MS = 3000;
@@ -489,7 +491,7 @@ function drawConnections(connections) {
         const button = make("button", "ce-btn", label);
         button.type = "button";
         button.dataset.act = act;
-        button.disabled = testing;
+        button.disabled = testing && act === "test";
         button.addEventListener("click", () => connectionAct(button, connection, act));
         acts.append(button, " ");
       }

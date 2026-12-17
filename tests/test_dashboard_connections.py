@@ -120,7 +120,7 @@ def test_a_connection_a_job_uses_cannot_be_removed(home, fake_keyring, tmp_path)
         assert "warehouse" in store.connections(conn)
 
 
-@pytest.mark.parametrize("port", ["15x", "1 521", "-1", "1.5"])
+@pytest.mark.parametrize("port", ["15x", "1 521", "-1", "1.5", "1" * 5000])
 def test_a_port_typed_as_text_is_refused_in_words(home, fake_keyring, port):
     with closing(morning_in_the_database(home)) as conn:
         with_secret(conn)
@@ -212,6 +212,16 @@ def test_test_wants_a_name(home, body):
     answer = post(client_for(home), TEST, body)
     assert answer.status_code == 400
     assert answer.get_json() == {"error": WRONG}
+
+
+@pytest.mark.parametrize("name", ["--help", "Ware_House"])
+def test_test_refuses_a_name_that_is_not_a_secret_name(home, monkeypatch, name):
+    asked = []
+    monkeypatch.setattr(sql_launch, "test", lambda *args: asked.append(args) or (True, "fine"))
+    answer = post(client_for(home), TEST, {"name": name})
+    assert answer.status_code == 400
+    assert answer.get_json() == {"error": WRONG}
+    assert asked == []
 
 
 def test_the_connection_routes_need_the_token(home, fake_keyring):

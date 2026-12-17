@@ -77,6 +77,7 @@ counted from <input class="ce-field ce-short" id="f-from" aria-label="Counted fr
 <small class="ce-hint">A command check passes when its command exits with code 0. A SQL export can wait only for a query.</small></div>
 <div class="ce-choice"><label><input type="radio" name="check" value="query"> It waits for a query</label>
 <label>on the connection <select class="ce-field" id="f-check-connection"></select></label>
+<small class="ce-hint" id="f-check-connections-known"></small>
 <p><textarea class="ce-field ce-wide" id="f-check-query" rows="4" aria-label="The query" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea></p>
 <small class="ce-hint">It passes when the first value is not empty, zero or NULL; no rows means not yet. It must answer within a minute.</small></div>
 <p>The check is asked every <input class="ce-field ce-short" id="f-check-every" value="{{ defaults.check_every }}" aria-label="Asked every" spellcheck="false">
