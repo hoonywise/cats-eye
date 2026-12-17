@@ -32,8 +32,6 @@ const SPAN_GAP = 6; // pixels between the end of a piece's last mark and its lab
 const POINT_GAP = 12; // the same after a point or a pill, which reach past their moment
 const NO_MARKS_GAP = 8; // a piece with no marks has its label this far after all else in its row
 const CUT_GAP = 2; // pixels left between a label and the thing that limits it
-// A mark that begins within this many pixels of where a piece ends begins with it, not after it.
-const SAME_PLACE = 0.5;
 const LEAST_ROOM = 24; // a label with less room is not shown: its marks' titles hold its words
 const MOST_HOURS_LABELLED = 16; // with more hours than this, every other hour is labelled
 
@@ -65,6 +63,9 @@ export function lengthOf(range, pixels, width) {
 const drawnOn = new WeakMap();
 // Each drawn mark, with the piece of the document it belongs to.
 const pieceOfMark = new WeakMap();
+// The place in the range where each drawn mark's moment is, from 0 to 100, as `placeMark` last put
+// it: its drawn edge is not its moment, as a short run's pill and a cross reach past their moment.
+const startOfMark = new WeakMap();
 
 // The piece a drawn mark belongs to, or null for any other element.
 export function pieceOf(element) {
@@ -310,6 +311,7 @@ function placeMark(shape, mark, range, nowMs) {
     shape.style.width = percent(position(range, moment(mark.end, nowMs)) - left);
   }
   shape.style.left = percent(left);
+  startOfMark.set(shape, left);
 }
 
 // Moves a row's marks and label anchors to `nowMs`, and takes back the places of its labels so
@@ -337,15 +339,17 @@ function moveMarks(row, range, nowMs) {
 // A label begins at its anchor: just after its piece's last mark, or, for a piece with no marks,
 // just after everything else its row shows (at the left of the track when the row shows
 // nothing else). Its room runs to the nearest thing on its right: the start of another piece's
-// mark that begins after its own piece ends, even inside its gap (a run a minute after a short
-// one: else the older label would be drawn past the newer mark), a label already placed, or the
-// end of the track; things that begin before its piece ends do not limit it.
+// mark whose moment comes after its own piece ends, even when that mark begins inside its gap (a
+// run a minute after a short one: else the older label would be drawn past the newer mark), a
+// label already placed, or the end of the track; things whose moment is not after its piece's end
+// do not limit it.
 // Labels of pieces running or still to come are placed first, then the others, each from left
 // to right, and those with no marks last, as their anchors depend on all the rest. A label is
 // shown in full when it fits; cut short when it has LEAST_ROOM or more; else not shown at all,
 // and its piece's marks still hold its words in their title. A label the end of the track would
-// cut moves before its piece's first mark when it fits there in full. A label over another
-// piece's mark has no background, so the mark shows through it.
+// cut, or one left no room by a mark inside its gap, moves before its piece's first mark when it
+// fits there in full. A label over another piece's mark has no background, so the mark shows
+// through it.
 
 // A row as `placeLabels` needs it, read from the layout in pixels from the track's left edge:
 // its width, each drawn mark's edges, each label's full width and its anchor.
@@ -360,11 +364,11 @@ function measure({ track, pieces }) {
       gap,
       coming: COMING.has(piece.state),
       anchor: at === null ? null : (at / 100) * width + gap,
-      end: at === null ? null : (at / 100) * width, // where its piece ends: the anchor less its gap
       full: said.getBoundingClientRect().width,
       marks: drawn.map(({ shape }) => {
         const edges = shape.getBoundingClientRect();
-        return { left: edges.left - origin, right: edges.right - origin };
+        const at = startOfMark.get(shape);
+        return { left: edges.left - origin, right: edges.right - origin, at };
       }),
     })),
   };
@@ -410,11 +414,11 @@ function placeLabels({ width, pieces }) {
 // labels still to place.
 function placeAnchored(label, others, placed, waiting, width) {
   let limit = width;
-  let byEnd = true; // only the end of the track limits it
+  let byEnd = true; // only the end of the track, or a mark inside its gap, limits it
   for (const mark of others) {
-    if (mark.left > label.end + SAME_PLACE && mark.left < limit) {
+    if (mark.at > label.at && mark.left < limit) {
       limit = mark.left;
-      byEnd = false;
+      if (mark.left >= label.anchor) byEnd = false;
     }
   }
   for (const box of placed) {
