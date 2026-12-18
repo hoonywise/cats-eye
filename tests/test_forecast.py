@@ -267,6 +267,31 @@ def test_a_run_past_its_time_limit_times_out_in_the_plan():
     assert planned == live_the_day(w, usual, until=local(23, 59))
 
 
+def test_a_job_with_no_usual_length_is_planned_to_end_by_its_time_limit():
+    w = World(
+        job("a", start=at("08:00"), shares=("warehouse",), too_long_s=3600),
+        job("b", start=every("30m", start="08:30"), shares=("warehouse",)),
+        start=local(7),
+    )
+    usual = {"a": None, "b": 60}
+    items = forecast.plan(w.state, local(7), local(11), LA, usual)
+    a = [i for i in items if i.job_key == "a"]
+    assert [(i.start, i.end, i.note) for i in a] == [(local(8), local(9), "no estimate yet")]
+    b = [i for i in items if i.job_key == "b"]
+    # B's 8:30 run waits for A and starts when A ends at 9:00, so the rules skip B's 9:00 slot,
+    # which finds it still busy (as with a known length). Nothing later is skipped: A is not
+    # planned to run all day.
+    assert [(i.state, i.slot) for i in b if i.state == "skipped"] == [("skipped", local(9))]
+    assert {i.start for i in b if i.state == "planned"} >= {local(9), local(9, 30), local(10)}
+
+
+def test_a_real_try_with_no_usual_length_past_its_limit_is_not_longer_than_usual():
+    w = World(job("a", start=at("08:00"), too_long_s=3600), start=local(7))
+    w.to(local(9, 30))
+    (item,) = forecast.plan(w.state, local(9, 30), local(23, 59), LA, {"a": None})
+    assert (item.state, item.note) == ("running", "no estimate yet")
+
+
 def test_a_real_run_past_its_time_limit_times_out_in_the_plan():
     w = World(
         job("a", start=at("08:00"), too_long_s=3600), job("b", start=after("a")), start=local(7)

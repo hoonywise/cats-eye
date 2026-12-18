@@ -174,7 +174,7 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #16 `src/cats_eye/times.py:47`: slots() rebuilds every wall time for every padded day with a costly local_to_utc on each call
 - #17 `src/cats_eye/rules.py:954`: HH:MM parsing re-implemented: _HHMM regex and _clock_time duplicate jobsfile's _TIME regex and clock_time
 
-### PR #3: running jobs (39)
+### PR #3: running jobs (38)
 
 - #2 `src/cats_eye/runner.py:55`: A runner can execute a reloaded job specification while holding the shared resources from the previous specification.
 - #10 `src/cats_eye/today.py:109`: `today` adds every plan item without keeping to the local day. When the scheduler has been down since an earlier day, the catch-up 'missed' runs from those days are listed as today's rows, showing only a time of day.
@@ -192,7 +192,6 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #24 `src/cats_eye/mail.py:85`: A UnicodeError at login is always blamed on the password, but the user name is encoded in the same step
 - #25 `src/cats_eye/store.py:286`: `success_lengths` does not clamp negative durations caused by a backward clock jump during a try.
 - #26 `src/cats_eye/today.py:237`: `runs` prints a negative length when a run's end was recorded before its start (the clock was set back). `_ended_row` clamps this case to zero; `_run_line` does not. [same root cause also at: src/cats_eye/today.py:243, src/cats_eye/today.py:99]
-- #27 `src/cats_eye/forecast.py:274`: A job with a time limit but no usual length is planned to run forever, though the runner stops it at the limit.
 - #28 `src/cats_eye/runner.py:65`: The environment is built as {**os.environ, **job.env}, a plain dict merge. On Windows os.environ keys are upper-cased and the job's env keys keep their own case, so one variable can end up in the dict twice.
 - #31 `tests/test_runner.py:152`: Test relies on a fixed 0.8 s real sleep outracing a 0.3 s command that must also start Python [same root cause also at: tests/test_runner.py:176]
 - #33 `tests/test_runner.py:209`: `test_a_run_already_called_interrupted_keeps_that_but_the_try_is_recorded` races `interrupt_after=0.3` against runner startup and initial heartbeat.

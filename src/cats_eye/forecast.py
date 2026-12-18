@@ -167,7 +167,8 @@ class _Day:
         end = since + length
         if end < self.now:
             end = self.now + _PAST_ITS_END
-            self.longer.add(run.id)
+            if self._length(run.job_key) is not None:  # no usual length to be longer than
+                self.longer.add(run.id)
         self.ends[run.id] = end
 
     def stop_now(self, run: Run) -> None:
@@ -361,11 +362,15 @@ class _Day:
     def _try_length(self, job_key: str) -> tuple[timedelta, bool] | None:
         """How long a try of the job lasts in the plan, and whether it times out: its usual
         length, or its time limit when the usual length is longer, since the runner stops it
-        there. None when it has no usual length."""
+        there. With no usual length, its time limit, which ends it as surely; None when it has
+        neither (or the job is gone)."""
+        job = self.given.jobs.get(job_key)
+        if job is None:
+            return None
+        limit = job.too_long_s
         length = self._length(job_key)
         if length is None:
-            return None
-        limit = self.given.jobs[job_key].too_long_s
+            return None if limit is None else (timedelta(seconds=limit), True)
         if limit is not None and length > timedelta(seconds=limit):
             return timedelta(seconds=limit), True
         return length, False
