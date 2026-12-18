@@ -185,7 +185,7 @@ def test_after_downtime_one_email_lists_what_was_missed_and_what_started_late(ho
     assert body == (
         "cats-eye was not running from Tue Dec 8, 5:00 AM to Tue Dec 8, 9:10 AM.\n"
         "Missed: Warehouse build (due 5:30 AM)\n"
-        "Started late: Dashboard refresh (due 8:45 AM)\n"
+        "Starting late: Dashboard refresh (due 8:45 AM)\n"
     )
 
 
@@ -233,7 +233,7 @@ def test_a_short_restart_that_started_a_job_a_minute_late_is_told(home):
         (
             "cats-eye was not running for 2m",
             "cats-eye was not running from Tue Dec 8, 5:00 AM to Tue Dec 8, 5:02 AM.\n"
-            "Started late: Vendor load (due 5:01 AM)\n",
+            "Starting late: Vendor load (due 5:01 AM)\n",
         )
     ]
 
@@ -262,7 +262,7 @@ def test_the_lists_go_by_due_time_and_a_skipped_run_is_in_neither(home):
     assert body == (
         "cats-eye was not running from Tue Dec 8, 5:00 AM to Tue Dec 8, 9:10 AM.\n"
         "Missed: Warehouse build (due 5:30 AM), Vendor download (due 6:00 AM)\n"
-        "Started late: Weekly publish (due 8:30 AM), Dashboard refresh (due 8:45 AM)\n"
+        "Starting late: Weekly publish (due 8:30 AM), Dashboard refresh (due 8:45 AM)\n"
     )
 
 

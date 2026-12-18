@@ -229,7 +229,7 @@ A change to the standing rules is a separate action and lasts until changed agai
 
 ### 6.8 Missed and interrupted runs
 
-- **Missed.** When the scheduler starts, it looks for runs whose due time passed while it was down. For each job it considers only the latest one. If that run is still inside the job's catch-up time, it starts now, under the usual conditions. Every other one is marked missed. One email lists everything that was missed or started late (section 10).
+- **Missed.** When the scheduler starts, it looks for runs whose due time passed while it was down. For each job it considers only the latest one. If that run is still inside the job's catch-up time, it starts now, under the usual conditions. Every other one is marked missed. One email lists everything that was missed or is starting late (section 10).
 - **Interrupted.** A run whose runner has vanished is marked interrupted and an alert is sent. It is not run again by itself, because the job may have half-finished. A job can opt in to "run again if interrupted".
 - **Stopped and timed out.** The whole process tree is ended, not only the first process. Neither is retried.
 - **The jobs after it** follow the table in 6.9.
@@ -295,7 +295,7 @@ When a job's run ends, each job set to start after it does one of three things: 
 |---|---|
 | Dashboard dies | Jobs are unaffected. The keeper restarts it. |
 | Scheduler dies while a job runs | The runner finishes and records the result. The keeper restarts the scheduler, which picks up where things stand. |
-| Scheduler was down past a job's time | Catch-up or missed, as in 6.8. The scheduler sends one email saying how long it was down and what was missed or started late. |
+| Scheduler was down past a job's time | Catch-up or missed, as in 6.8. The scheduler sends one email saying how long it was down and what was missed or is starting late. |
 | PC restarts mid-run | The run is marked interrupted and an alert is sent. |
 | The keeper cannot start the scheduler | The keeper sends the alert itself. |
 | The keep-alive task is missing or has stopped firing | The scheduler sends one email, the dashboard shows a banner, and `python -m cats_eye doctor` reports it. |
@@ -409,7 +409,7 @@ In `drag.html` and `live-updates.html` the browser works out the plan, only to k
   - a run is interrupted;
   - a job is still waiting when its late-start time passes (6.1);
   - a check runs out of time and the job is skipped;
-  - the scheduler was down: one email with how long, what was missed and what started late;
+  - the scheduler was down: one email with how long, what was missed and what is starting late;
   - the keeper cannot start the scheduler;
   - the keep-alive has stopped checking in (section 7).
 - **An email contains** the job name, what happened, when, and the exit code. It never contains job output or data.
