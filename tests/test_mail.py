@@ -493,15 +493,12 @@ def test_the_two_sentences_the_command_line_and_the_page_share():
 TWO = mail.Settings("s", 25, "u", "me@example.com", ("a@example.com", "b@example.com"))
 
 
-def test_a_refused_recipient_is_an_error_that_names_it():
+def test_a_partly_refused_send_returns_the_refused_addresses():
     server = FakeSMTP()
     server.refused = {"b@example.com": (550, b"relay denied for secret-text")}
-    with pytest.raises(mail.SendFailed) as failure:
-        mail.send(TWO, "pw", "s", "b", smtp=server.factory)
-    text = str(failure.value)
-    assert "b@example.com" in text and "a@example.com" not in text
-    assert "550" in text and "secret-text" not in text
+    assert mail.send(TWO, "pw", "s", "b", smtp=server.factory) == {"b@example.com": 550}
     assert server.calls[-1] == "quit"
+    assert mail.send(TWO, "pw", "s", "b", smtp=FakeSMTP().factory) == {}
 
 
 def test_every_recipient_refused_is_named_too():
@@ -514,29 +511,67 @@ def test_every_recipient_refused_is_named_too():
     assert "a@example.com" in str(failure.value) and "b@example.com" in str(failure.value)
 
 
+def _two_set_up(home: Path, server: FakeSMTP, monkeypatch: pytest.MonkeyPatch):
+    conn = db.connect(home)
+    mail.save(conn, TWO)
+    secrets.put("mail", "pw")
+    monkeypatch.setattr("smtplib.SMTP", server.factory)
+    return conn
+
+
 def test_mail_test_says_which_recipient_was_refused(
     home: Path,
     fake_keyring: FakeKeyring,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ):
-    conn = db.connect(home)
-    mail.save(conn, TWO)
-    secrets.put("mail", "pw")
     server = FakeSMTP()
     server.refused = {"b@example.com": (550, b"relay denied")}
-    monkeypatch.setattr("smtplib.SMTP", server.factory)
+    _two_set_up(home, server, monkeypatch)
     assert cli.main(["--home", str(home), "mail", "test"]) == 1
-    out = capsys.readouterr().out
-    assert out.startswith("Not sent: ") and "b@example.com" in out and "Sent a test" not in out
+    out = capsys.readouterr().out.strip()
+    assert out == "Sent to a@example.com. The mail server refused b@example.com (code 550)."
 
 
-def test_an_alert_with_a_refused_recipient_stays_unsent(home: Path, fake_keyring: FakeKeyring):
+def test_a_partly_refused_alert_is_sent_and_the_refusal_is_a_standing_problem(
+    home: Path, fake_keyring: FakeKeyring
+):
     conn = db.connect(home)
     mail.save(conn, TWO)
     secrets.put("mail", "pw")
     server = FakeSMTP()
     server.refused = {"b@example.com": (550, b"relay denied")}
+    alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 2))
+    send = lambda c, s, b: mail.send_now(c, s, b, smtp=server.factory)  # noqa: E731
+    assert alerts.send_pending(conn, local(10, 2), send=send) == 1
+    assert alerts.waiting(conn) == (0, None)
+    assert store.get_setting(conn, mail.REFUSED) == "b@example.com (code 550)"
+    assert store.get_setting(conn, mail.REFUSED_AT) is not None
+    # a send every address accepts clears it
+    server.refused = {}
+    alerts.record(conn, "failed", 8, "refresh", "s2", "b2", local(10, 3))
+    assert alerts.send_pending(conn, local(10, 3), send=send) == 1
+    assert store.get_setting(conn, mail.REFUSED) is None
+    assert store.get_setting(conn, mail.REFUSED_AT) is None
+
+
+def test_changing_the_mail_settings_clears_the_refused_problem(home: Path):
+    conn = db.connect(home)
+    store.set_setting(conn, mail.REFUSED, "b@example.com (code 550)")
+    store.set_setting(conn, mail.REFUSED_AT, "2026-12-17T16:40:00Z")
+    mail.save(conn, TWO)
+    assert store.get_setting(conn, mail.REFUSED) is None
+    assert store.get_setting(conn, mail.REFUSED_AT) is None
+
+
+def test_an_alert_with_every_recipient_refused_stays_unsent(home: Path, fake_keyring: FakeKeyring):
+    conn = db.connect(home)
+    mail.save(conn, TWO)
+    secrets.put("mail", "pw")
+    server = FakeSMTP()
+    server.send_error = smtplib.SMTPRecipientsRefused(
+        {"a@example.com": (550, b"x"), "b@example.com": (553, b"y")}
+    )
     alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 2))
     alerts.send_pending(
         conn, local(10, 2), send=lambda c, s, b: mail.send_now(c, s, b, smtp=server.factory)

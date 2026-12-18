@@ -172,6 +172,18 @@ def test_send_a_test(home, fake_keyring, monkeypatch):
     assert server.sent is not None and server.sent["Subject"] == "cats-eye: test"
 
 
+def test_a_test_send_says_which_recipient_was_refused(home, fake_keyring, monkeypatch):
+    server = FakeSMTP()
+    server.refused = {"c@example.com": (550, b"relay denied")}
+    monkeypatch.setattr("smtplib.SMTP", server.factory)
+    client = client_for(home)
+    post(client, "/api/settings/mail", MAIL)
+    assert post(client, "/api/settings/mail/test", {}).get_json() == {
+        "ok": False,
+        "lines": ["Sent to b@example.com. The mail server refused c@example.com (code 550)."],
+    }
+
+
 def test_the_checks_are_doctors_own_words(home, fake_keyring):
     commands: list[list[str]] = []
     returned: list[doctor.Result] = []

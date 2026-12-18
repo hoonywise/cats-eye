@@ -155,6 +155,18 @@ def test_the_header_says_what_needs_attention(home):
     assert "1 alert has not been sent: mail is not set up." in lines
 
 
+def test_a_refused_address_is_a_notice_with_its_time(home):
+    conn = morning_in_the_database(home)
+    store.set_setting(conn, "mail.refused", "b@example.com (code 550)")
+    store.set_setting(conn, "mail.refused_at", to_text(local(8, 40)))
+    assert (
+        "The mail server refused alerts to b@example.com (code 550) at 8:40 AM. "
+        "Check the address: python -m cats_eye mail set"
+    ) in today.header(conn, local(9, 30), LA)
+    store.set_setting(conn, "mail.refused", None)
+    assert not any("refused" in line for line in today.header(conn, local(9, 30), LA))
+
+
 def test_several_unsent_alerts_are_counted(home):
     conn = morning_in_the_database(home)
     for run_id in (1, 2):

@@ -7,12 +7,16 @@ import sqlite3
 import ssl
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from email.message import EmailMessage
 from typing import Any
 
 from cats_eye import db, secrets, store
+from cats_eye.clock import to_text
 
 PASSWORD_NAME = "mail"
+REFUSED = "mail.refused"  # the addresses a server refused while taking others; unset when none
+REFUSED_AT = "mail.refused_at"  # when, as a stored moment
 NO_SERVER = "Give the name of the mail server."
 BAD_PORT = "The port must be a number from 1 to 65535."
 NO_RECIPIENT = "Give at least one address to send to."
@@ -102,6 +106,8 @@ def save(conn: sqlite3.Connection, settings: Settings) -> None:
         store.set_setting(conn, "mail.user", settings.user)
         store.set_setting(conn, "mail.sender", settings.sender)
         store.set_setting(conn, "mail.to", ",".join(settings.to))
+        store.set_setting(conn, REFUSED, None)
+        store.set_setting(conn, REFUSED_AT, None)
 
 
 def _code(error: BaseException) -> str:
@@ -110,13 +116,25 @@ def _code(error: BaseException) -> str:
     return f" (code {code})" if isinstance(code, int) else ""
 
 
-def _refused(recipients: dict[str, tuple[int, Any]]) -> SendFailed:
-    """The sentence for recipients the server would not take: each address and its reply's number,
-    never the server's own words."""
-    named = ", ".join(
-        f"{address} (code {reply[0]})" if isinstance(reply[0], int) else address
+def _codes(recipients: dict[str, tuple[int, Any]]) -> dict[str, int | None]:
+    """Each refused address and its reply's number (None when it has none), never the server's
+    own words."""
+    return {
+        address: reply[0] if isinstance(reply[0], int) else None
         for address, reply in recipients.items()
+    }
+
+
+def refused_words(refused: dict[str, int | None]) -> str:
+    """`b@x (code 550), c@y`: the refused addresses with their reply numbers."""
+    return ", ".join(
+        address if code is None else f"{address} (code {code})" for address, code in refused.items()
     )
+
+
+def _refused(recipients: dict[str, tuple[int, Any]]) -> SendFailed:
+    """The failure for a send every recipient of which was refused."""
+    named = refused_words(_codes(recipients))
     return SendFailed(f"the mail server refused these addresses: {named}")
 
 
@@ -146,10 +164,13 @@ def _session(
     timeout: float,
     smtp: Callable[..., Any] | None,
     message: EmailMessage | None,
-) -> None:
-    """Connect, protect the connection, sign in, send `message` when there is one, and quit. Any
-    failure is a SendFailed whose text is safe to store and print."""
+) -> dict[str, int | None]:
+    """Connect, protect the connection, sign in, send `message` when there is one, and quit. The
+    result is the recipients the server refused while taking the others (empty when it took them
+    all). Any failure, one where every recipient was refused included, is a SendFailed whose text
+    is safe to store and print."""
     connection = None
+    refused: dict[str, int | None] = {}
     step = "connect"
     try:
         connection = (smtp or smtplib.SMTP)(settings.server, settings.port, timeout=timeout)
@@ -159,11 +180,7 @@ def _session(
         connection.login(settings.user, password)
         if message is not None:
             step = "send"
-            refused = connection.send_message(message)
-            if refused:
-                raise _refused(refused)
-    except SendFailed:
-        raise
+            refused = _codes(connection.send_message(message))
     except Exception as error:
         raise _failure(step, error, settings.user) from None
     finally:
@@ -172,6 +189,7 @@ def _session(
                 connection.quit()
             except Exception:
                 pass
+    return refused
 
 
 def send(
@@ -181,15 +199,16 @@ def send(
     body: str,
     *,
     smtp: Callable[..., Any] | None = None,
-) -> None:
-    """Send one plain-text email: protect the connection, then sign in, then send. Any failure
-    is a SendFailed whose text is safe to store and print."""
+) -> dict[str, int | None]:
+    """Send one plain-text email: protect the connection, then sign in, then send. Returns the
+    recipients the server refused while taking the others (empty when none). Any failure is a
+    SendFailed whose text is safe to store and print."""
     message = EmailMessage()
     message["From"] = settings.sender
     message["To"] = ", ".join(settings.to)
     message["Subject"] = subject
     message.set_content(body, charset="utf-8")
-    _session(settings, password, 30, smtp, message)
+    return _session(settings, password, 30, smtp, message)
 
 
 def check_sign_in(
@@ -212,6 +231,25 @@ def password_words() -> str:
         return f"cannot be checked ({error})"
 
 
+def _send_saved(
+    conn: sqlite3.Connection,
+    subject: str,
+    body: str,
+    smtp: Callable[..., Any] | None,
+) -> dict[str, int | None]:
+    """Send with the saved settings and the stored password. A refused address is kept as a
+    standing problem (REFUSED, REFUSED_AT); a send every address accepted clears it."""
+    settings = load(conn)
+    password = secrets.get(PASSWORD_NAME) if settings is not None else None
+    if settings is None or not password:
+        raise NotSetUp("mail is not set up")
+    refused = send(settings, password, subject, body, smtp=smtp)
+    with db.transaction(conn):
+        store.set_setting(conn, REFUSED, refused_words(refused) if refused else None)
+        store.set_setting(conn, REFUSED_AT, to_text(datetime.now(UTC)) if refused else None)
+    return refused
+
+
 def send_now(
     conn: sqlite3.Connection,
     subject: str,
@@ -219,23 +257,28 @@ def send_now(
     *,
     smtp: Callable[..., Any] | None = None,
 ) -> None:
-    """Send with the saved settings and the stored password."""
-    settings = load(conn)
-    password = secrets.get(PASSWORD_NAME) if settings is not None else None
-    if settings is None or not password:
-        raise NotSetUp("mail is not set up")
-    send(settings, password, subject, body, smtp=smtp)
+    """Send with the saved settings and the stored password. An address the server refused while
+    taking another does not make the send fail: it is kept as a standing problem."""
+    _send_saved(conn, subject, body, smtp)
 
 
 def send_test(conn: sqlite3.Connection) -> tuple[bool, str]:
     """Send the test email with the saved settings and the stored password, as `mail test` does:
-    whether it was sent, and the sentence to say. A reason is the safe sentence of a SendFailed,
-    a NotSetUp or a `secrets.Unavailable`; any other error is named by its class alone."""
+    whether every address took it, and the sentence to say. A reason is the safe sentence of a
+    SendFailed, a NotSetUp or a `secrets.Unavailable`; any other error is named by its class
+    alone."""
     try:
         settings = load(conn)
-        send_now(conn, TEST_SUBJECT, TEST_BODY)
+        refused = _send_saved(conn, TEST_SUBJECT, TEST_BODY, None)
     except Exception as error:
         safe = (SendFailed, NotSetUp, secrets.Unavailable)
         return False, f"Not sent: {error if isinstance(error, safe) else type(error).__name__}."
-    recipients = ", ".join(settings.to) if settings else ""
-    return True, f"Sent a test email to {recipients}."
+    recipients = [
+        address for address in (settings.to if settings else ()) if address not in refused
+    ]
+    if refused:
+        return (
+            False,
+            f"Sent to {', '.join(recipients)}. The mail server refused {refused_words(refused)}.",
+        )
+    return True, f"Sent a test email to {', '.join(recipients)}."

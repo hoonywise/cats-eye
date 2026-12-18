@@ -6,8 +6,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 
-from cats_eye import alerts, durations, forecast, rules, sql_launch, store, times
-from cats_eye.clock import show, show_day, show_time
+from cats_eye import alerts, durations, forecast, mail, rules, sql_launch, store, times
+from cats_eye.clock import from_text, show, show_day, show_time
 from cats_eye.jobsfile import DAY_NAMES
 from cats_eye.keeper import PROBLEM as KEEPER_PROBLEM
 from cats_eye.model import (
@@ -128,6 +128,14 @@ def header(
         lines.append(_sentence(f"The keep-alive reported a problem: {problem}"))
     if store.get_setting(conn, KEEPALIVE_PROBLEM) is not None:
         lines.append("The keep-alive has stopped checking in.")
+    refused = store.get_setting(conn, mail.REFUSED)
+    if refused is not None:
+        at = store.get_setting(conn, mail.REFUSED_AT)
+        when = f" at {show_time(from_text(at), tz)}" if at else ""
+        lines.append(
+            f"The mail server refused alerts to {refused}{when}. "
+            "Check the address: python -m cats_eye mail set"
+        )
     unsent, error = alerts.waiting(conn)
     if unsent:
         lines.append(_sentence(alerts.unsent_sentence(unsent, error)))
