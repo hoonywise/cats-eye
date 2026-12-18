@@ -27,12 +27,15 @@ from tests.builders import LA, WED, after, at, job, local
 from tests.conftest import FakeKeyring
 from tests.helpers import (
     OWN_PASSWORD_VALUE,
+    SlowSMTP,
+    WatchedClock,
     at_now,
     fake_spawn,
     is_alive,
     latest,
     load,
     pass_time,
+    save_mail_settings,
     scheduler_with,
     script,
     state_of,
@@ -638,6 +641,7 @@ def test_an_alert_is_recorded_once_and_a_mail_error_does_not_stop_the_tick(
     s.tick()
     s.tick()
     assert alert_subjects(home) == ["cats-eye: Dashboard refresh failed"]
+    assert s.wait_for_mail(10)
     conn = db.connect(home)
     assert alerts.waiting(conn) == (1, "mail is not set up")
     conn.close()
@@ -1009,21 +1013,30 @@ def test_the_effects_of_a_tick_point_at_the_real_runs(home):
     assert (a.id, b.id) == (4, 5) and started == [4, 5]
 
 
-def test_alerts_are_sent_outside_the_ticks_transaction(home, monkeypatch):
+def test_alerts_are_sent_by_a_thread_of_their_own_that_a_failure_does_not_end(home, monkeypatch):
     clk = FakeClock(local(8))
     s = scheduler_with(home, job("a", command="x", start=at("08:00")), clock=clk, spawn=fake_spawn)
     asked = ask(home, Request("on", "a"), clk.now())
-    in_transaction: list[bool] = []
+    test_thread = threading.current_thread()
+    passes: list[tuple[bool, bool, bool]] = []
 
     def failing(self, conn, now, **kwargs):
-        in_transaction.append(conn.in_transaction)
-        raise RuntimeError("sending broke")
+        passes.append(
+            (threading.current_thread() is test_thread, conn is s.conn, conn.in_transaction)
+        )
+        if len(passes) == 1:
+            raise RuntimeError("smtp said: password=app-password-123")
+        return 0
 
     monkeypatch.setattr(alerts.Outbox, "send_pending", failing)
     s.tick()
-    assert in_transaction == [False]
     assert state_of(home, "a") == "running" and answer(home, asked) == ("done", None)
-    assert "sending broke" in log_of(home) and scheduler_beat(home) is not None
+    assert s.wait_for_mail(10)
+    log = log_of(home)
+    assert "could not send the alerts (RuntimeError)" in log
+    assert "app-password-123" not in log and "Traceback" not in log
+    assert s.wait_for_mail(10)  # it went on
+    assert len(passes) >= 2 and set(passes) == {(False, False, False)}
 
 
 def test_a_check_that_cannot_start_counts_as_not_yet(home):
@@ -1446,13 +1459,44 @@ def test_mail_that_fails_slowly_costs_one_try_every_five_minutes(home, monkeypat
         lambda self, c, now, **kw: real(self, c, now, send=dropped, **kw),
     )
     s.tick()
+    assert s.wait_for_mail(10)
     assert tried == ["subject 0"]
     next_tries = {row[0] for row in conn.execute("SELECT next_try_at FROM alerts")}
     assert next_tries == {to_text(local(8, 5, 30))}  # five minutes after the failure
     pass_time(s, clk, 295)
+    assert s.wait_for_mail(10)
     assert tried == ["subject 0"]
     pass_time(s, clk, 5)
+    assert s.wait_for_mail(10)
     assert tried == ["subject 0", "subject 1"]  # the one that failed drops behind
+    conn.close()
+
+
+def test_a_slow_mail_server_does_not_delay_a_start(home, fake_keyring, monkeypatch):
+    clk = WatchedClock(local(7, 59, 58))
+    server = SlowSMTP(clk, seconds=40)  # its STARTTLS answers at 8:00:38
+    monkeypatch.setattr("smtplib.SMTP", server.factory)
+    started: list[int] = []
+    s = scheduler_with(
+        home, job("a", command="x", start=at("08:00")), clock=clk, spawn=recording_spawn(started)
+    )
+    save_mail_settings(home)
+    conn = db.connect(home)
+    alerts.record(conn, "failed", None, "old", "cats-eye: Old failed", "body", clk.now())
+    s.tick()  # 7:59:58: the alert is to be sent
+    assert server.began.wait(10)
+    clk.advance(seconds=2)
+    s.tick()  # 8:00:00: the server has not answered yet
+    run = latest(home, "a")
+    assert (run.state, run.started_at) == (RunState.RUNNING, local(8)) and started == [run.id]
+    for _ in range(38):
+        beat = store.heartbeat(conn, "scheduler")
+        assert beat is not None and scheduler.heartbeat_is_fresh(beat.beat_at, clk.now())
+        clk.advance(seconds=1)
+        s.tick()
+    assert s.wait_for_mail(10)
+    assert server.calls == ["starttls", "login alerts@example.com", "send_message", "quit"]
+    assert alerts.waiting(conn) == (0, None)
     conn.close()
 
 

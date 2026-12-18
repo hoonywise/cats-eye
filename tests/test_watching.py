@@ -26,7 +26,6 @@ from cats_eye import (
     proc,
     rules,
     scheduler,
-    secrets,
     store,
     today,
 )
@@ -36,9 +35,12 @@ from tests.builders import LA, WED, at, every, job, local
 from tests.cli_helpers import a_scheduler, run_cli
 from tests.conftest import FakeKeyring
 from tests.helpers import (
+    SlowSMTP,
+    WatchedClock,
     fake_spawn,
     latest,
     load,
+    save_mail_settings,
     scheduler_again,
     scheduler_with,
     wait_until,
@@ -109,21 +111,7 @@ def log_of(home: Path, part: str) -> str:
 @pytest.fixture
 def mail_set_up(home: Path, fake_keyring: FakeKeyring) -> None:
     """Mail settings in the database and the mail password in a pretend password store."""
-    conn = db.connect(home)
-    try:
-        mail.save(
-            conn,
-            mail.Settings(
-                "smtp.example.com",
-                587,
-                "alerts@example.com",
-                "alerts@example.com",
-                ("pat@example.com",),
-            ),
-        )
-    finally:
-        conn.close()
-    secrets.put(mail.PASSWORD_NAME, "app-password")
+    save_mail_settings(home)
 
 
 @pytest.fixture(autouse=True)
@@ -478,6 +466,32 @@ def test_runs_missed_while_the_rules_failed_after_a_start_are_told(home, monkeyp
     assert body.endswith("Missed: Warehouse build (due 5:30 AM)\n")
 
 
+def test_a_slow_tick_is_not_reported_as_downtime(home):
+    clk = FakeClock(local(7, 59, 55))
+
+    def slow_start(args, log) -> proc.Spawned:  # a stand-in for any slow step of a tick
+        clk.advance(seconds=70)
+        return proc.Spawned(1, True)
+
+    s = scheduler_with(
+        home,
+        job("build", name="Warehouse build", command="x", start=at("07:59")),
+        job("refresh", name="Dashboard refresh", command="x", start=at("08:00")),
+        clock=clk,
+        spawn=slow_start,
+    )
+    s.tick()  # 7:59:55: starting the build takes until 8:01:05
+    conn = db.connect(home)
+    beat = store.heartbeat(conn, "scheduler")
+    conn.close()
+    clk.advance(seconds=1)
+    s.tick()  # 8:01:06: the refresh, due at 8:00, starts more than a minute late
+    assert alert_texts(home, "was_down") == []  # cats-eye was running all along
+    refresh = latest(home, "refresh")
+    assert (refresh.state, refresh.started_at) == (RunState.RUNNING, local(8, 1, 6))
+    assert beat is not None and beat.beat_at == local(8, 1, 5)  # it beat as the slow tick ended
+
+
 # ---------------------------------------------------------------- the keep-alive is watched
 
 
@@ -825,6 +839,38 @@ def test_an_unexpected_mail_error_does_not_stop_the_keeper_and_its_text_is_not_l
     assert code == 0
     log = log_of(home, "keeper")
     assert "RuntimeError" in log and "hunter2" not in log
+
+
+def test_the_keeper_does_not_call_a_busy_scheduler_not_responding(home, mail_set_up, monkeypatch):
+    clk = WatchedClock(local(8))
+    conn = db.connect(home)
+    alerts.record(conn, "failed", None, "build", "cats-eye: Warehouse build failed", "b", clk.now())
+    conn.close()
+    server = SlowSMTP(clk, seconds=70)  # sending the alert takes 70 s
+    monkeypatch.setattr("smtplib.SMTP", server.factory)
+    problems: list[str | None] = []
+    emailed: list[str] = []
+
+    def time_passes(seconds: float) -> None:  # the scheduler's sleep between its ticks
+        assert server.began.wait(10)
+        clk.advance(seconds=int(seconds))
+        if clk.now() >= local(8, 1, 5) and not problems:  # 65 s into the sending
+            dashboard_running(home, clk.now())  # the pass is about the scheduler only
+            keeper.run(
+                home,
+                clk,
+                spawn=started(home, clk),
+                sleep=lambda seconds: None,
+                send=lambda c, subject, b: emailed.append(subject),
+            )
+            read = db.connect(home)
+            problems.append(store.get_setting(read, keeper.PROBLEM))
+            read.close()
+
+    # The scheduler as it runs, holding its lock; the keeper's pass comes between two ticks.
+    assert scheduler.run(home, clk, sleep=time_passes, max_ticks=75) == 0
+    assert problems == [None] and emailed == []
+    assert server.calls[-2:] == ["send_message", "quit"]  # the alert went out all the same
 
 
 # ---------------------------------------------------------------- the scheduler's own alert
@@ -1527,8 +1573,8 @@ def test_the_heartbeat_is_saved_before_any_mail_is_sent(home, monkeypatch):
 
     monkeypatch.setattr(alerts.Outbox, "send_pending", sending)
     s.tick()
-    (beat,) = seen
-    assert beat is not None and beat.beat_at == local(5)
+    assert s.wait_for_mail(10)
+    assert seen and all(beat is not None and beat.beat_at == local(5) for beat in seen)
 
 
 def test_the_scheduler_ends_after_the_tick_that_accepts_a_shutdown(home):

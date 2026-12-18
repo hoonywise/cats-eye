@@ -1,7 +1,7 @@
 """The scheduler: one process, one lock, and a loop whose tick carries out requests and runs the
-rules (saved together with its heartbeat), starts runners and checks, records and sends alerts,
-checks itself, watches the keep-alive and the clock, and cleans up once a day. After it was
-down, it tells what it missed."""
+rules (saved together with its heartbeat), starts runners and checks, records alerts, checks
+itself, watches the keep-alive and the clock, and cleans up once a day. A thread of its own sends
+the alerts, so a slow mail server holds up no tick. After it was down, it tells what it missed."""
 
 import hashlib
 import logging
@@ -83,9 +83,11 @@ CLEANUP_WAIT_AT_MOST = timedelta(days=2)
 STOPPED_AT = "scheduler.stopped_at"  # when a scheduler last stopped for a shutdown request
 LOCK_WAIT_S = 5  # how long a starting scheduler, or the keeper, waits for a command's lock
 LOCK_TRY_EVERY_S = 0.2
-# A clock further than this from the last tick means the PC slept or the clock was set: runners
-# get time to check in again before any is judged gone.
+# A clock further than this from the end of the last tick means the PC slept or the clock was
+# set: runners get time to check in again before any is judged gone. A tick that is slow is no gap.
 AWAKE_GAP = timedelta(seconds=10)
+MAIL_EVERY_S = 5  # the mail thread looks for alerts to send this often, besides each tick's wake
+MAIL_STOP_WAIT_S = 3  # how long stopping waits for the mail thread; a step in progress is left
 REQUEST_FAILED = "cats-eye ran into an error while carrying it out; the scheduler log has details"
 NO_ZONE = (
     "The PC's time zone could not be read, so nothing can be scheduled. "
@@ -190,6 +192,77 @@ def _settled(
     return after, effects, None
 
 
+class _Mailer:
+    """Sends the alerts on a thread of its own, so a slow mail server (each SMTP step may wait
+    30 s) holds up no tick: no start or stop waits for it, and the heartbeat stays fresh. It has
+    its own connection to the database, since one is not shared between threads, and its own
+    `alerts.Outbox`. It is the only sender, so an alert is never sent twice.
+
+    A tick wakes it; it also looks every MAIL_EVERY_S. A pass that fails is logged by the error's
+    kind and where it was raised, never its text, which could quote the mail password, and the
+    thread goes on. It is a daemon: a process that ends does not wait for a step in progress."""
+
+    def __init__(self, home: Path, clock: Clock, log: logging.Logger) -> None:
+        self._home = home
+        self._clock = clock
+        self._log = log
+        self._outbox = alerts.Outbox()  # remembers an alert sent but not yet marked sent
+        self._woken = threading.Event()
+        self._stopping = threading.Event()
+        self._passes = threading.Condition()
+        self._begun = 0  # passes begun, and ended: under `_passes`
+        self._ended = 0
+        self._thread = threading.Thread(target=self._run, name="cats-eye mail", daemon=True)
+        self._thread.start()
+
+    def wake(self) -> None:
+        self._woken.set()
+
+    def wait(self, within_s: float) -> bool:
+        """Wake it, and wait up to `within_s` seconds for a whole pass that began after this
+        call; whether one ended in time."""
+        with self._passes:
+            wanted = self._begun + 1
+        self.wake()
+        with self._passes:
+            return self._passes.wait_for(lambda: self._ended >= wanted, within_s)
+
+    def stop(self, within_s: float) -> None:
+        """End the thread, waiting for it up to `within_s` seconds. A pass in progress is left
+        to finish or die with the process: its alert stays unsent, or sent but not marked, and
+        the next start sends it (one sent but not marked may then go out twice)."""
+        self._stopping.set()
+        self._woken.set()
+        self._thread.join(within_s)
+
+    def _run(self) -> None:
+        conn: sqlite3.Connection | None = None
+        try:
+            while True:
+                self._woken.wait(MAIL_EVERY_S)
+                self._woken.clear()
+                if self._stopping.is_set():
+                    return
+                with self._passes:
+                    self._begun += 1
+                try:
+                    if conn is None:
+                        conn = db.connect(self._home)
+                    self._outbox.send_pending(conn, self._clock.now(), clock=self._clock)
+                except Exception as error:
+                    self._log.error(
+                        "could not send the alerts (%s)\n%s",
+                        type(error).__name__,
+                        logs.where(error),
+                    )
+                with self._passes:
+                    self._ended += 1
+                    self._passes.notify_all()
+        finally:
+            if conn is not None:
+                conn.close()
+
+
 @dataclass(frozen=True)
 class _CheckGoing:
     """A check in progress: the tick that asked it, and when it started, once its stored secrets
@@ -216,11 +289,10 @@ class Scheduler:
         self.conn: sqlite3.Connection = db.connect(home)
         self.log = logs.setup(home, "scheduler")
         self.awake_since = clock.now()  # set again at the first tick
-        self._last_tick: datetime | None = None
+        self._last_tick: datetime | None = None  # when the last tick ended
         self._last_beat: datetime | None = None
         self._last_selfcheck: datetime | None = None
         self._checks: dict[int, _CheckGoing] = {}  # by run id
-        self._outbox = alerts.Outbox()  # remembers an alert sent but not yet marked sent
         self._problem_logged_at: datetime | None = None  # while the scheduler cannot decide
         # The downtime to tell (`_record_downtime`). `_last_alive`: when the scheduler before
         # this one was last alive, read before this one beats: its last heartbeat or, when it
@@ -251,9 +323,15 @@ class Scheduler:
                 self.log.info(
                     "request %s (shutdown) was for an earlier scheduler: cancelled", request_id
                 )
+        self._mailer = _Mailer(home, clock, self.log)
 
     def tick(self) -> None:
-        """One pass. Each step that fails is logged with its traceback, and the rest go on."""
+        """One pass. Each step that fails is logged with its traceback, and the rest go on. The
+        alerts it records are sent by the mail thread, which it wakes.
+
+        A gap is measured from the end of the last tick, so a tick that is slow (a check's stored
+        secrets looked up, a runner slow to start) is not taken for a PC that slept, nor told as
+        downtime. The heartbeat is written as the tick ends too, when one is due."""
         now = self.clock.now()
         previous = self._last_tick
         if previous is None or abs(now - previous) > AWAKE_GAP:
@@ -266,7 +344,6 @@ class Scheduler:
             self._note_jump(previous if previous is not None else self._last_alive, now)
         with self._step("save the clean-up's wait"):
             self._save_hold(now)
-        self._last_tick = now
         for run_id in list(self._checks):
             # Before the rules: a check that passed before its time was up counts by when it
             # ended, even if the rules would see its time is up now (`rules.check_result`).
@@ -296,18 +373,29 @@ class Scheduler:
             self._watch_keepalive(now)
         with self._step("watch the clock"):
             self._watch_clock(now)
-        with self._step("send the alerts"):
-            # Outside any transaction: a rollback would make an alert that was sent look unsent.
-            self._outbox.send_pending(self.conn, now, clock=self.clock)
+        with self._step("wake the mail thread"):
+            self._mailer.wake()
         with self._step("check itself"):
             if _due(now, self._last_selfcheck, SELFCHECK_EVERY):
                 self._last_selfcheck = now  # first: a check that fails waits its hour like the rest
                 self._selfcheck(now)
         with self._step("clean up old runs and output"):
             self._clean_up(now)
+        ended = self.clock.now()
+        with self._step("write the heartbeat as the tick ends"):
+            if self._beat_due(ended):
+                store.beat(self.conn, "scheduler", os.getpid(), ended)
+                self._last_beat = ended
+        self._last_tick = ended
 
     def _beat_due(self, now: datetime) -> bool:
         return _due(now, self._last_beat, timedelta(seconds=BEAT_EVERY_S))
+
+    def wait_for_mail(self, within_s: float) -> bool:
+        """Wait up to `within_s` seconds for the mail thread to have looked at every alert recorded
+        so far (a whole pass that began after this call); whether it did. For tests, which tick
+        the scheduler by hand."""
+        return self._mailer.wait(within_s)
 
     @contextmanager
     def _step(self, what: str) -> Iterator[None]:
@@ -330,7 +418,7 @@ class Scheduler:
         The scheduler's heartbeat is saved in the same transaction, every BEAT_EVERY_S and always
         at the tick that tells the downtime and clears `stopped_at`. The next start learns when
         this one was last alive from the heartbeat or `stopped_at`, so no commit may leave the
-        database with neither, and no slow step (runners, checks, mail) may come between a saved
+        database with neither, and no slow step (runners, checks) may come between a saved
         tick and its heartbeat.
 
         Returns the runners and checks to start, every run id a real one, and the first error
@@ -876,12 +964,14 @@ class Scheduler:
         return "ok"
 
     def close(self) -> None:
-        """End every check still going, and close the database.
+        """Stop the mail thread, waiting for it at most MAIL_STOP_WAIT_S; end every check still
+        going; and close the database.
 
         A scheduler that stops for a shutdown request removes its heartbeat, so the keep-alive's
         next pass sees no scheduler and starts one; it keeps the moment it stopped in
         `scheduler.stopped_at`, so the next one can still tell how long it was down. One ended
         by a signal keeps its heartbeat."""
+        self._mailer.stop(MAIL_STOP_WAIT_S)
         for going in self._checks.values():
             going.child.kill_tree()
         self._checks.clear()
