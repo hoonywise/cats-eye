@@ -63,6 +63,9 @@ DOWN_AFTER_S = 300  # a gap between heartbeats this long is told even when nothi
 RESTART_DOWN_AFTER_S = 900
 LATE_AFTER_S = 60  # a run made this long after its due time is starting late
 KEEPALIVE_QUIET = timedelta(minutes=20)  # without a heartbeat this long it has stopped (spec 7)
+# `restart` is refused when the keep-alive last checked in this long ago: two keep-alive passes
+# missed, so it may be stopped, and nothing would start the scheduler again.
+KEEPALIVE_MISSED = timedelta(minutes=10)
 KEEPALIVE_PROBLEM = "keepalive.problem"  # set while the keep-alive has stopped checking in
 # Set once the clock is found more than CLOCK_BEHIND behind `scheduled_through`, until it reaches
 # that moment: no scheduled run starts before then. Further than a time sync's usual correction.
@@ -93,10 +96,16 @@ _Spawn = Callable[[Sequence[str], Path], proc.Spawned]
 _log = logging.getLogger("cats_eye.scheduler")  # the logger logs.setup(home, "scheduler") gives
 
 
+def keepalive_is_missed(beat_at: datetime, now: datetime) -> bool:
+    """True when the keep-alive's last heartbeat is KEEPALIVE_MISSED or more from now, before or
+    after. `restart` is refused then, and doctor warns."""
+    return abs(now - beat_at) >= KEEPALIVE_MISSED
+
+
 def keepalive_is_quiet(beat_at: datetime, now: datetime) -> bool:
     """True when the keep-alive's last heartbeat is KEEPALIVE_QUIET or more from now, before or
     after: one dated ahead was written before the clock was set back, so it says nothing about
-    now. The one limit `restart`, doctor and the scheduler's watch all use."""
+    now. The limit of the scheduler's alert and of doctor's failure."""
     return abs(now - beat_at) >= KEEPALIVE_QUIET
 
 

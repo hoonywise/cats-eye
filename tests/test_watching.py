@@ -1308,8 +1308,8 @@ def no_keeper(home: Path) -> None:
     pass
 
 
-def keeper_25_minutes_ago(home: Path) -> None:
-    keeper_checked_in(home, local(9) - timedelta(minutes=25))
+def keeper_ten_minutes_ago(home: Path) -> None:
+    keeper_checked_in(home, local(9) - timedelta(minutes=10))
 
 
 def keeper_with_a_problem(home: Path) -> None:
@@ -1319,7 +1319,7 @@ def keeper_with_a_problem(home: Path) -> None:
     conn.close()
 
 
-@pytest.mark.parametrize("keep_alive", [no_keeper, keeper_25_minutes_ago, keeper_with_a_problem])
+@pytest.mark.parametrize("keep_alive", [no_keeper, keeper_ten_minutes_ago, keeper_with_a_problem])
 def test_restart_refuses_when_nothing_would_start_the_scheduler_again(home, keep_alive):
     keep_alive(home)
     held = proc.Lock.acquire(paths.lock_file(home))  # a scheduler is running

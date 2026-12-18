@@ -293,7 +293,7 @@ def test_restart_dashboard_with_none_running(home: Path, last_beat: datetime | N
 
 
 def test_restart_dashboard_is_refused_without_a_keep_alive(home: Path):
-    beat(home, "keeper", NINE - timedelta(minutes=25))  # four passes missed
+    beat(home, "keeper", NINE - timedelta(minutes=10))  # two passes missed
     beat(home, "dashboard", NINE, DASHBOARD_PID)
     assert restart(home, "dashboard") == (1, DASHBOARD_REFUSED)
     assert end_asked(home) is None
@@ -367,19 +367,24 @@ def test_a_keepalive_beat_dated_ahead_counts_as_silent(home: Path):
     assert end_asked(home) is None
 
 
-def test_restart_and_doctor_agree_on_a_quiet_keep_alive(home: Path, fake_keyring):  # type: ignore[no-untyped-def]
+@pytest.mark.parametrize(
+    ("minutes", "allowed", "level"), [(5, True, "ok"), (12, False, "warn"), (25, False, "fail")]
+)
+def test_restart_and_doctor_agree_on_a_quiet_keep_alive(
+    home: Path,
+    fake_keyring,  # type: ignore[no-untyped-def]
+    minutes: int,
+    allowed: bool,
+    level: str,
+):
     from cats_eye import doctor
 
-    def doctor_level() -> str:
-        results = doctor.checks(home, clock.FakeClock(NINE))
-        (keeper,) = [r for r in results if r.text.startswith("Keep-alive:")]
-        return keeper.level
-
-    beat(home, "keeper", NINE - timedelta(minutes=12))
-    with closing(db.connect(home)) as conn:
-        assert cli._keep_alive_works(conn, NINE)
-    assert doctor_level() == "ok"
-    beat(home, "keeper", NINE - timedelta(minutes=25))
-    with closing(db.connect(home)) as conn:
-        assert not cli._keep_alive_works(conn, NINE)
-    assert doctor_level() == "fail"
+    beat(home, "keeper", NINE - timedelta(minutes=minutes))
+    beat(home, "dashboard", NINE, DASHBOARD_PID)
+    code, out = restart(home, "dashboard")
+    assert (out != DASHBOARD_REFUSED) is allowed
+    results = doctor.checks(home, clock.FakeClock(NINE))
+    (keeper,) = [r for r in results if r.text.startswith("Keep-alive:")]
+    assert keeper.level == level
+    if level == "warn":
+        assert "restart will be refused" in keeper.text

@@ -580,12 +580,12 @@ def _stop(args: argparse.Namespace) -> int:
 
 
 def _keep_alive_works(conn: sqlite3.Connection, now: datetime) -> bool:
-    """The keep-alive checked in within scheduler.KEEPALIVE_QUIET (not dated ahead of now) and
+    """The keep-alive checked in within scheduler.KEEPALIVE_MISSED (two passes; not dated ahead) and
     the scheduler has not found it silent, so something will start the scheduler again."""
     beat = store.heartbeat(conn, "keeper")
     return (
         beat is not None
-        and not scheduler.keepalive_is_quiet(beat.beat_at, now)
+        and not scheduler.keepalive_is_missed(beat.beat_at, now)
         and store.get_setting(conn, scheduler.KEEPALIVE_PROBLEM) is None
     )
 
