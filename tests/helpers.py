@@ -69,6 +69,7 @@ class FakeSMTP:
         self.login_error = login_error
         self.starttls_error: Exception | None = None
         self.send_error: Exception | None = None
+        self.refused: dict[str, tuple[int, bytes]] = {}
         self.context: ssl.SSLContext | None = None
 
     def factory(self, server: str, port: int, timeout: float | None = None) -> "FakeSMTP":
@@ -87,11 +88,14 @@ class FakeSMTP:
         if self.login_error is not None:
             raise self.login_error
 
-    def send_message(self, message: EmailMessage) -> None:
+    def send_message(self, message: EmailMessage) -> dict[str, tuple[int, bytes]]:
+        """Like `smtplib.SMTP.send_message`: the recipients the server refused while taking the
+        others (`refused`, empty by default)."""
         self.calls.append("send_message")
         if self.send_error is not None:
             raise self.send_error
         self.sent = message
+        return self.refused
 
     def quit(self) -> None:
         self.calls.append("quit")

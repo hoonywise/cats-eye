@@ -173,10 +173,9 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #10 `src/cats_eye/jobsfile.py:470`: job_to_dict omits if_fails.wait when tries > 0 and retry_wait_s == 0, which from_dict rejects
 - #17 `src/cats_eye/rules.py:954`: HH:MM parsing re-implemented: _HHMM regex and _clock_time duplicate jobsfile's _TIME regex and clock_time
 
-### PR #3: running jobs (34)
+### PR #3: running jobs (32)
 
 - #2 `src/cats_eye/runner.py:55`: A runner can execute a reloaded job specification while holding the shared resources from the previous specification.
-- #11 `src/cats_eye/mail.py:112`: Partially refused SMTP deliveries are treated as fully successful.
 - #12 `src/cats_eye/cli.py:105`: `mail set` writes the password to the password store before the settings are saved, so a later database failure leaves the new password with the old settings. [same root cause also at: src/cats_eye/cli.py:95]
 - #13 `src/cats_eye/alerts.py:156`: A DB failure while marking an alert sent is not caught, so send_pending can raise after the mail was already sent
 - #14 `src/cats_eye/today.py:105`: forecast.plan can raise RuntimeError (the _MAX_STEPS guard) or a rules error, and today.rows does not catch it, so `today` crashes with a traceback and shows no plan.
@@ -186,7 +185,6 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #21 `src/cats_eye/alerts.py:163`: `alerts.waiting` returns the error of the newest alert by id, not the newest error. The `today` header can name a stale failure reason.
 - #22 `src/cats_eye/runner.py:161`: On a stop request or timeout, Outcome(child.poll(), ...) may record exit_code None or a signal code. The stop-request and time-limit checks also run only when the child has not just exited.
 - #23 `src/cats_eye/scheduler.py:254`: _fail_unstarted does not record the failure in a way the rules see if the process dies after spawn failure
-- #24 `src/cats_eye/mail.py:85`: A UnicodeError at login is always blamed on the password, but the user name is encoded in the same step
 - #28 `src/cats_eye/runner.py:65`: The environment is built as {**os.environ, **job.env}, a plain dict merge. On Windows os.environ keys are upper-cased and the job's env keys keep their own case, so one variable can end up in the dict twice.
 - #31 `tests/test_runner.py:152`: Test relies on a fixed 0.8 s real sleep outracing a 0.3 s command that must also start Python [same root cause also at: tests/test_runner.py:176]
 - #33 `tests/test_runner.py:209`: `test_a_run_already_called_interrupted_keeps_that_but_the_try_is_recorded` races `interrupt_after=0.3` against runner startup and initial heartbeat.

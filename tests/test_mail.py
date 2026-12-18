@@ -488,3 +488,75 @@ def test_mail_set_accepts_the_edges_of_the_port_range(
 def test_the_two_sentences_the_command_line_and_the_page_share():
     assert mail.password_not_saved(ValueError("locked")) == "The password was not saved: locked."
     assert mail.set_up_words("me@example.org") == "Mail is set up to send from me@example.org."
+
+
+TWO = mail.Settings("s", 25, "u", "me@example.com", ("a@example.com", "b@example.com"))
+
+
+def test_a_refused_recipient_is_an_error_that_names_it():
+    server = FakeSMTP()
+    server.refused = {"b@example.com": (550, b"relay denied for secret-text")}
+    with pytest.raises(mail.SendFailed) as failure:
+        mail.send(TWO, "pw", "s", "b", smtp=server.factory)
+    text = str(failure.value)
+    assert "b@example.com" in text and "a@example.com" not in text
+    assert "550" in text and "secret-text" not in text
+    assert server.calls[-1] == "quit"
+
+
+def test_every_recipient_refused_is_named_too():
+    server = FakeSMTP()
+    server.send_error = smtplib.SMTPRecipientsRefused(
+        {"a@example.com": (550, b"x"), "b@example.com": (553, b"y")}
+    )
+    with pytest.raises(mail.SendFailed) as failure:
+        mail.send(TWO, "pw", "s", "b", smtp=server.factory)
+    assert "a@example.com" in str(failure.value) and "b@example.com" in str(failure.value)
+
+
+def test_mail_test_says_which_recipient_was_refused(
+    home: Path,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    conn = db.connect(home)
+    mail.save(conn, TWO)
+    secrets.put("mail", "pw")
+    server = FakeSMTP()
+    server.refused = {"b@example.com": (550, b"relay denied")}
+    monkeypatch.setattr("smtplib.SMTP", server.factory)
+    assert cli.main(["--home", str(home), "mail", "test"]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("Not sent: ") and "b@example.com" in out and "Sent a test" not in out
+
+
+def test_an_alert_with_a_refused_recipient_stays_unsent(home: Path, fake_keyring: FakeKeyring):
+    conn = db.connect(home)
+    mail.save(conn, TWO)
+    secrets.put("mail", "pw")
+    server = FakeSMTP()
+    server.refused = {"b@example.com": (550, b"relay denied")}
+    alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 2))
+    alerts.send_pending(
+        conn, local(10, 2), send=lambda c, s, b: mail.send_now(c, s, b, smtp=server.factory)
+    )
+    count, error = alerts.waiting(conn)
+    assert count == 1 and error is not None and "b@example.com" in error
+
+
+def test_a_non_ascii_sign_in_name_is_not_blamed_on_the_password():
+    server = _failing_server("plain-pw", "unicode")
+    accented = mail.Settings("s", 25, "r\u00e9ports", "me@example.com", ("a@example.com",))
+    with pytest.raises(mail.SendFailed) as failure:
+        mail.send(accented, "plain-pw", "s", "b", smtp=server.factory)
+    text = str(failure.value)
+    assert "sign-in name" in text and "password" not in text
+
+
+def test_mail_set_refuses_a_non_ascii_sign_in_name():
+    with pytest.raises(ValueError) as failure:
+        mail.read("s", 25, "r\u00e9ports", "me@example.com", "a@example.com")
+    assert "sign-in name" in str(failure.value) and "nothing was changed" in str(failure.value)
+    with pytest.raises(ValueError):
+        mail.read("s", 25, "me@example.com\u200b", "me@example.com", "a@example.com")

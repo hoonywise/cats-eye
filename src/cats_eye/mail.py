@@ -16,6 +16,7 @@ PASSWORD_NAME = "mail"
 NO_SERVER = "Give the name of the mail server."
 BAD_PORT = "The port must be a number from 1 to 65535."
 NO_RECIPIENT = "Give at least one address to send to."
+BAD_USER = "The sign-in name has a character the mail server cannot accept, so nothing was changed."
 NO_PASSWORD = "No password was given, so nothing was changed."
 TEST_SUBJECT = "cats-eye: test"
 TEST_BODY = "This is a test from cats-eye."
@@ -66,7 +67,10 @@ def read(server: str, port: int, user: str | None, sender: str, to: str) -> Sett
     for address in (sender, *recipients):
         if not _ADDRESS.fullmatch(address):
             raise ValueError(f"{address!r} is not an email address, so nothing was changed.")
-    return Settings(server, port, (user or "").strip() or sender, sender, recipients)
+    sign_in = (user or "").strip() or sender
+    if not sign_in.isascii():
+        raise ValueError(BAD_USER)
+    return Settings(server, port, sign_in, sender, recipients)
 
 
 def load(conn: sqlite3.Connection) -> Settings | None:
@@ -106,7 +110,17 @@ def _code(error: BaseException) -> str:
     return f" (code {code})" if isinstance(code, int) else ""
 
 
-def _failure(step: str, error: BaseException) -> SendFailed:
+def _refused(recipients: dict[str, tuple[int, Any]]) -> SendFailed:
+    """The sentence for recipients the server would not take: each address and its reply's number,
+    never the server's own words."""
+    named = ", ".join(
+        f"{address} (code {reply[0]})" if isinstance(reply[0], int) else address
+        for address, reply in recipients.items()
+    )
+    return SendFailed(f"the mail server refused these addresses: {named}")
+
+
+def _failure(step: str, error: BaseException, user: str = "") -> SendFailed:
     """A sentence about a failed step, built only from the step, the exception's class and an
     SMTP reply's number. The exception's own text is never used: it can echo the password."""
     kind = type(error).__name__
@@ -116,10 +130,13 @@ def _failure(step: str, error: BaseException) -> SendFailed:
         return SendFailed(f"the mail server did not accept a protected connection ({kind})")
     if step == "login":
         if isinstance(error, UnicodeError):
-            return SendFailed("the password has a character the mail server cannot accept")
+            part = "sign-in name" if not user.isascii() else "password"
+            return SendFailed(f"the {part} has a character the mail server cannot accept")
         if isinstance(error, smtplib.SMTPException):
             return SendFailed(f"the mail server refused the sign-in{_code(error)}")
         return SendFailed(f"the sign-in could not be completed ({kind})")
+    if isinstance(error, smtplib.SMTPRecipientsRefused):
+        return _refused(error.recipients)
     return SendFailed(f"the email could not be sent ({kind}){_code(error)}")
 
 
@@ -142,9 +159,13 @@ def _session(
         connection.login(settings.user, password)
         if message is not None:
             step = "send"
-            connection.send_message(message)
+            refused = connection.send_message(message)
+            if refused:
+                raise _refused(refused)
+    except SendFailed:
+        raise
     except Exception as error:
-        raise _failure(step, error) from None
+        raise _failure(step, error, settings.user) from None
     finally:
         if connection is not None:
             try:
