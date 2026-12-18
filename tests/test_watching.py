@@ -530,6 +530,30 @@ def test_untold_downtime_survives_a_restart_after_a_tick_that_was_undone(home, m
     assert alert_texts(home, "was_down") == [OFF_OVERNIGHT]
 
 
+@pytest.mark.parametrize(
+    "kept",
+    [
+        "not json",
+        '[["x", "y"]]',
+        '[["not a time", "2026-12-08T17:00:00Z", false]]',
+        "[[1, 2, true]]",
+        "7",
+        '{"from": 1}',
+        "null",
+    ],
+)
+def test_a_downtime_setting_that_cannot_be_read_does_not_stop_the_scheduler(home, kept):
+    scheduler_ran_until(home, local(8, 59))
+    conn = db.connect(home)
+    store.set_setting(conn, scheduler.DOWNTIME, kept)
+    assert scheduler.run(home, FakeClock(local(9)), sleep=lambda s: None, max_ticks=1) == 0
+    beat = store.heartbeat(conn, "scheduler")
+    assert beat is not None and beat.beat_at == local(9)
+    assert store.get_setting(conn, scheduler.DOWNTIME) is None  # put right by the tick that told
+    conn.close()
+    assert "scheduler.downtime could not be read (" in log_of(home, "scheduler")
+
+
 def test_a_second_gap_while_rules_fail_is_in_the_email(home, monkeypatch):
     clk = FakeClock(local(22))
     s = scheduler_with(

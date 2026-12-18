@@ -343,7 +343,17 @@ class Scheduler:
         self._last_alive = max(alive, default=None)
         # It stopped on purpose (`restart`) when the moment it stopped is the latest one.
         self._stopped_on_purpose = stopped is not None and stopped == self._last_alive
-        self._gaps = _gaps_from(store.get_setting(self.conn, DOWNTIME))
+        try:
+            self._gaps = _gaps_from(store.get_setting(self.conn, DOWNTIME))
+        except (ValueError, TypeError) as error:  # it must not stop the scheduler from starting
+            # Its text is not logged. The tick that tells the downtime clears it; one whose rules
+            # fail writes it again.
+            self.log.warning(
+                "%s could not be read (%s): the downtime it kept is not told",
+                DOWNTIME,
+                type(error).__name__,
+            )
+            self._gaps = []
         self._gaps_saved = True
         self._down_missed: list[tuple[Job, Run]] = []
         self._down_late: list[tuple[Job, Run]] = []
