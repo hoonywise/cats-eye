@@ -10,7 +10,7 @@ pass changes nothing. New runs and changes get negative ids; the store gives the
 
 import itertools
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping, Set
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Set
 from dataclasses import replace
 from datetime import datetime, time, timedelta, tzinfo
 from typing import Any
@@ -213,7 +213,7 @@ def _interrupted(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
                 with_followers=reaches_followers(run, job),
             )
             changed[run.id] = ended
-            count = _not_run(state.jobs, ended, RunState.INTERRUPTED, now)
+            count = _not_run(state, ended, RunState.INTERRUPTED, now)
             effects += _alert("interrupted", run, job, count=count)
     return _with(state, changed), effects
 
@@ -248,7 +248,7 @@ def _after_ended(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
         if job is None:
             continue
         if run.state in FAILED:
-            count = _not_run(state.jobs, run, run.state, now)
+            count = _not_run(state, run, run.state, now, runs.values())
             effects += _alert("failed", run, job, count=count)
         if not followers_follow(run) or run.state is RunState.NOT_YET:
             continue
@@ -339,16 +339,26 @@ def not_run_after(
     *,
     ended_at: datetime | None = None,
     now: datetime | None = None,
+    busy: Collection[str] = (),
 ) -> int:
     """How many jobs down the chain will be skipped when a run of this job ends that way.
 
     Each job that is on and is skipped by spec 6.9 counts, with those after it by the "skipped"
-    row. A job that starts ends the count on its branch: how its own run ends is not known yet.
-    Given the moment the run ended, a job turned on after it does not count (`_followers`); the
-    runs skipped down the chain end `now`, so the jobs after them count from then.
+    row, but for a job in `busy` (still waiting, running or trying again): its skipped run counts,
+    and passes nothing on (phase 3), so the jobs after it do not. A job that starts ends the count
+    on its branch: how its own run ends is not known yet. Given the moment the run ended, a job
+    turned on after it does not count (`_followers`); the runs skipped down the chain end `now`,
+    so the jobs after them count from then.
     """
     return sum(
-        1 + not_run_after(jobs, follower.key, RunState.SKIPPED, ended_at=now, now=now)
+        1
+        + (
+            0
+            if follower.key in busy
+            else not_run_after(
+                jobs, follower.key, RunState.SKIPPED, ended_at=now, now=now, busy=busy
+            )
+        )
         for follower, rule in _followers(jobs, job_key, ended_at)
         if _starts(ended_as, rule) is False
     )
@@ -373,12 +383,18 @@ def _followers(
     return found
 
 
-def _not_run(jobs: Mapping[str, Job], run: Run, ended_as: RunState, now: datetime) -> int:
+def _not_run(
+    state: State, run: Run, ended_as: RunState, now: datetime, runs: Iterable[Run] | None = None
+) -> int:
     """The count for an alert about a run that ended that way, when it ended or else now; 0 for a
-    run that reaches no one (`followers_follow`)."""
+    run that reaches no one (`followers_follow`). It is the runs phase 3 will skip: a job that is
+    busy now (in `runs`, by default the state's) gets one, and passes nothing on."""
     if not followers_follow(run):
         return 0
-    return not_run_after(jobs, run.job_key, ended_as, ended_at=run.ended_at or now, now=now)
+    busy = {r.job_key for r in (state.runs if runs is None else runs) if r.state in ACTIVE}
+    return not_run_after(
+        state.jobs, run.job_key, ended_as, ended_at=run.ended_at or now, now=now, busy=busy
+    )
 
 
 def _starts(ended_as: RunState, rule: After) -> bool | None:
@@ -500,7 +516,7 @@ def _checks(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect
                 changed[run.id] = replace(
                     run, state=RunState.SKIPPED, reason=CHECK_RAN_OUT, ended_at=now
                 )
-                count = _not_run(state.jobs, run, RunState.SKIPPED, now)
+                count = _not_run(state, run, RunState.SKIPPED, now)
                 effects += _alert("check", run, job, count=count)
             else:
                 changed[run.id] = replace(run, state=RunState.WAITING_TURN)

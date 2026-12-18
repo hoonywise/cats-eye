@@ -109,6 +109,22 @@ def test_a_skip_travels_down_the_chain_and_the_alert_counts_it():
     assert Alert("failed", w.run("a").id, "a", not_run_after=2) in w.effects
 
 
+def test_the_failure_email_counts_only_skipped_followers():
+    w = World(
+        job("extract", start=at("08:00")),
+        job("load", start=after("extract")),
+        job("report", start=after("load")),
+        start=local(7),
+    )
+    assert w.request("run_now", "load", with_followers=True) is None  # "load" is busy
+    w.to(local(8))
+    w.finish("extract", exit_code=1)
+    skipped = [r for r in w.runs("load") if r.state is RunState.SKIPPED]
+    assert [r.reason for r in skipped] == ["Extract failed"]
+    assert [r.state for r in w.runs("report")] == []  # not skipped: it follows the busy run
+    assert Alert("failed", w.run("extract").id, "extract", not_run_after=1) in w.effects
+
+
 def test_run_now_leaves_the_jobs_after_it_alone_unless_asked():
     w = World(job("a", start=at("08:00")), job("b", start=after("a")), start=local(9))
     assert w.request("run_now", "a", with_followers=False) is None
@@ -664,6 +680,8 @@ def test_not_run_after_counts_down_the_chain_and_stops_where_a_job_starts():
     assert rules.not_run_after(jobs, "a", RunState.SUCCEEDED) == 0
     assert rules.not_run_after(jobs, "a", RunState.NOT_YET) == 0
     assert rules.not_run_after(jobs, "b", RunState.STOPPED) == 3  # c, d and e
+    # "d" is busy: its run is skipped, and the job after it ("e") is not
+    assert rules.not_run_after(jobs, "b", RunState.STOPPED, busy={"d"}) == 2  # c and d
 
 
 # ---------------------------------------------------------------- what a run holds
