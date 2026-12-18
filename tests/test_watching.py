@@ -1205,6 +1205,23 @@ def test_a_clock_set_200_days_ahead_deletes_nothing_and_set_right_again_loses_no
     assert kept(home, runs)  # 11 to 13 days old: nothing was lost
 
 
+def test_a_clock_set_ahead_inside_a_tick_deletes_nothing(home, monkeypatch):
+    runs = history(home)
+    cleaned = counting_clean_ups(monkeypatch)
+    clk = FakeClock(local(9))
+    scheduler_ran_until(home, local(8, 59))
+
+    def set_ahead(args, log) -> proc.Spawned:  # the clock is set 400 days ahead meanwhile
+        clk.advance(hours=24 * 400)
+        return proc.Spawned(1, True)
+
+    s = scheduler_with(home, job("a", command="x", start=at("09:00")), clock=clk, spawn=set_ahead)
+    s.tick()  # 9:00: Tuesday's clean-up, then a's runner is started
+    clk.advance(seconds=1)
+    s.tick()  # another local day by the wrong clock
+    assert kept(home, runs) and cleaned == [local(9)]
+
+
 def test_after_a_real_200_day_gap_the_old_runs_go_a_day_later(home, monkeypatch):
     runs = history(home)
     clk = FakeClock(local(9))

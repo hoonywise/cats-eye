@@ -83,8 +83,9 @@ CLEANUP_WAIT_AT_MOST = timedelta(days=2)
 STOPPED_AT = "scheduler.stopped_at"  # when a scheduler last stopped for a shutdown request
 LOCK_WAIT_S = 5  # how long a starting scheduler, or the keeper, waits for a command's lock
 LOCK_TRY_EVERY_S = 0.2
-# A clock further than this from the end of the last tick means the PC slept or the clock was
-# set: runners get time to check in again before any is judged gone. A tick that is slow is no gap.
+# A clock further than this from the start of the last tick means the PC slept or the clock was
+# set: runners get time to check in again before any is judged gone. Downtime is told only from
+# the end of the last tick, so a tick that is slow is never told as downtime.
 AWAKE_GAP = timedelta(seconds=10)
 MAIL_EVERY_S = 5  # the mail thread looks for alerts to send this often, besides each tick's wake
 MAIL_STOP_WAIT_S = 3  # how long stopping waits for the mail thread; a step in progress is left
@@ -289,7 +290,8 @@ class Scheduler:
         self.conn: sqlite3.Connection = db.connect(home)
         self.log = logs.setup(home, "scheduler")
         self.awake_since = clock.now()  # set again at the first tick
-        self._last_tick: datetime | None = None  # when the last tick ended
+        self._last_tick_began: datetime | None = None
+        self._last_tick_ended: datetime | None = None
         self._last_beat: datetime | None = None
         self._last_selfcheck: datetime | None = None
         self._checks: dict[int, _CheckGoing] = {}  # by run id
@@ -329,21 +331,24 @@ class Scheduler:
         """One pass. Each step that fails is logged with its traceback, and the rest go on. The
         alerts it records are sent by the mail thread, which it wakes.
 
-        A gap is measured from the end of the last tick, so a tick that is slow (a check's stored
-        secrets looked up, a runner slow to start) is not taken for a PC that slept, nor told as
-        downtime. The heartbeat is written as the tick ends too, when one is due."""
+        A sleep or a clock change is looked for from the start of the last tick, so one that came
+        in the middle of a tick is still seen: runners get their time to check in again, and the
+        clean-up waits after a jump. Downtime is told only from the end of the last tick, so a
+        tick that is slow (a check's stored secrets looked up, a runner slow to start) is not
+        told as downtime. The heartbeat is written as the tick ends too, when one is due."""
         now = self.clock.now()
-        previous = self._last_tick
-        if previous is None or abs(now - previous) > AWAKE_GAP:
+        began, ended = self._last_tick_began, self._last_tick_ended
+        if began is None or abs(now - began) > AWAKE_GAP:
             self.awake_since = now
-        if previous is None:
+        if ended is None:
             self._back_at = now
-        elif now - previous > AWAKE_GAP:  # forward only: a clock set back arms nothing
-            self._lived_through_gap(previous, now)
+        elif now - ended > AWAKE_GAP:  # forward only: a clock set back arms nothing
+            self._lived_through_gap(ended, now)
         with self._step("note a jump in time"):
-            self._note_jump(previous if previous is not None else self._last_alive, now)
+            self._note_jump(began if began is not None else self._last_alive, now)
         with self._step("save the clean-up's wait"):
             self._save_hold(now)
+        self._last_tick_began = now
         for run_id in list(self._checks):
             # Before the rules: a check that passed before its time was up counts by when it
             # ended, even if the rules would see its time is up now (`rules.check_result`).
@@ -386,7 +391,7 @@ class Scheduler:
             if self._beat_due(ended):
                 store.beat(self.conn, "scheduler", os.getpid(), ended)
                 self._last_beat = ended
-        self._last_tick = ended
+        self._last_tick_ended = ended
 
     def _beat_due(self, now: datetime) -> bool:
         return _due(now, self._last_beat, timedelta(seconds=BEAT_EVERY_S))
@@ -492,9 +497,10 @@ class Scheduler:
         return {run.id for run in unsaved}
 
     def _lived_through_gap(self, previous: datetime, now: datetime) -> None:
-        """The PC slept or the clock jumped forward while this process lived: that is downtime
-        too, told as a stop that was not on purpose. A gap that comes while an earlier one is
-        still to be told is told with it, from the earlier one's start."""
+        """The PC slept or the clock jumped forward between two ticks while this process lived
+        (`previous` is when the last one ended): that is downtime too, told as a stop that was not
+        on purpose. A gap that comes while an earlier one is still to be told is told with it,
+        from the earlier one's start."""
         if self._downtime_looked or self._last_alive is None:
             self._last_alive = previous
             self._back_at = now

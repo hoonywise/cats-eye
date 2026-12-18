@@ -710,6 +710,36 @@ def test_waking_from_sleep_does_not_interrupt_a_running_job(home):  # Review Foc
     assert state_of(home, "a") == "running"
 
 
+def test_a_sleep_inside_a_tick_does_not_interrupt_a_running_job(home):
+    clk = FakeClock(local(8))
+    starts: list[str] = []
+
+    def spawn(args: Sequence[str], log: Path) -> proc.Spawned:
+        starts.append(args[-1])
+        if len(starts) == 2:  # the PC sleeps 3 hours as b's runner is started
+            clk.advance(hours=3)
+        return proc.Spawned(1, True)
+
+    s = scheduler_with(
+        home,
+        job("a", command="x", start=at("08:00")),
+        job("b", command="x", start=at("08:01")),
+        clock=clk,
+        spawn=spawn,
+    )
+    conn = db.connect(home)
+    s.tick()  # 8:00:00 starts a
+    a = latest(home, "a")
+    while clk.now() < local(8, 1):  # a's runner checks in every second
+        clk.advance(seconds=1)
+        store.beat_run(conn, a.id, clk.now())
+        s.tick()  # at 8:01:00 b starts, and the PC sleeps until 11:01:00
+    conn.close()
+    clk.advance(seconds=1)
+    s.tick()  # the first tick after the wake, before a's runner has checked in again
+    assert state_of(home, "a") == "running" and "interrupted" not in alert_kinds(home)
+
+
 def test_a_clock_set_back_gives_runners_time_again(home, fake_keyring: FakeKeyring):
     clk = FakeClock(local(8))
     s = scheduler_with(home, job("a", command="x", start=at("08:00")), clock=clk, spawn=fake_spawn)
