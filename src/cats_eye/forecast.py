@@ -9,16 +9,18 @@ when a run starts, so the plan is the one the scheduler follows when the day goe
   "until it succeeds" with "not yet" codes) ends with its lowest "not yet" code instead: it is
   assumed to keep saying "not yet". A run whose usual length is longer than its job's time limit
   is stopped at the limit and times out, as the runner would stop it. A run with no usual length
-  never ends. So that a job's later runs are not called skipped only because the job has no
-  length to go on, a run the rules drop while an earlier run of its job runs with no expected end
-  is planned at its due time, with no estimate (note 6.3); not a run the owner asked to skip, which
-  stays as the rules dropped it.
+  ends at its job's time limit, the latest it can end, as any run ends in the plan (not timed
+  out); with no time limit either, it never ends. So that a job's later runs are not called
+  skipped only because the job has no length to go on, a run the rules drop while an earlier run
+  of its job runs with no expected end is planned at its due time, with no estimate (note 6.3);
+  not a run the owner asked to skip, which stays as the rules dropped it.
 - A run asked to stop while it runs ends the moment the plan is made, stopped, as its runner
   ends it at once; the rules then do to the jobs after it what they do after a stop. A run of a
   removed job is the exception: with no job to end it with, the plan leaves it as it was.
 - A check passes the moment it is asked.
-- No runner vanishes: in the copy, every running run's heartbeat is beyond the end of the plan,
-  so the rules never call it interrupted and `rules.next_time` does not step once a minute.
+- No runner vanishes: each tick sees every running run's heartbeat at that tick's moment, so
+  the rules never call it interrupted; `rules.next_time` is asked with the heartbeats a day
+  ahead, so it does not step once a minute.
 
 Runs that end at one moment all end before the tick at that moment, as a scheduler tick just
 after it would see them.
@@ -73,7 +75,9 @@ class PlanItem:
     # When the run started, in fact or in the plan, or its due time when it is planned with no
     # estimate (note 6.3); None if it never starts.
     start: datetime | None
-    end: datetime | None  # when it ends in the plan; None if it never starts or has no estimate
+    # When it ends in the plan; None if it never starts, or it has neither an estimate nor a time
+    # limit to end by.
+    end: datetime | None
     note: str
     due: datetime | None = None  # the run's due time; None for a job that gets no run
     run_id: int | None = None  # the run's id when it was in the state the plan was given
@@ -362,15 +366,17 @@ class _Day:
     def _try_length(self, job_key: str) -> tuple[timedelta, bool] | None:
         """How long a try of the job lasts in the plan, and whether it times out: its usual
         length, or its time limit when the usual length is longer, since the runner stops it
-        there. With no usual length, its time limit, which ends it as surely; None when it has
-        neither (or the job is gone)."""
+        there. With no usual length, its time limit, the latest it can end: it ends there as a
+        run ends in the plan, not timed out, since nothing says it will run that long, and the
+        jobs after it show the latest time they can start. None when it has neither (or the job
+        is gone)."""
         job = self.given.jobs.get(job_key)
         if job is None:
             return None
         limit = job.too_long_s
         length = self._length(job_key)
         if length is None:
-            return None if limit is None else (timedelta(seconds=limit), True)
+            return None if limit is None else (timedelta(seconds=limit), False)
         if limit is not None and length > timedelta(seconds=limit):
             return timedelta(seconds=limit), True
         return length, False

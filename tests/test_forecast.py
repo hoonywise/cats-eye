@@ -285,6 +285,25 @@ def test_a_job_with_no_usual_length_is_planned_to_end_by_its_time_limit():
     assert {i.start for i in b if i.state == "planned"} >= {local(9), local(9, 30), local(10)}
 
 
+def test_the_jobs_after_a_job_with_only_a_time_limit_are_not_planned_as_skipped():
+    """With no usual length, A is planned to end at its limit as a run ends in the plan, with its
+    expected exit code: the scheduler does not know A will time out, so neither does the plan.
+    The jobs after it show the latest time they can start."""
+    w = World(
+        job("a", start=at("08:00"), too_long_s=3600),
+        job("b", start=after("a")),
+        job("c", start=after("b")),
+        start=local(7),
+    )
+    usual = {"a": None, "b": 10 * MIN, "c": 10 * MIN}
+    items = forecast.plan(w.state, local(7), local(23, 59), LA, usual)
+    assert [(i.job_key, i.state, i.start, i.end, i.note) for i in items] == [
+        ("a", "planned", local(8), local(9), "no estimate yet"),
+        ("b", "planned", local(9), local(9, 10), ""),
+        ("c", "planned", local(9, 10), local(9, 20), ""),
+    ]
+
+
 def test_a_real_try_with_no_usual_length_past_its_limit_is_not_longer_than_usual():
     w = World(job("a", start=at("08:00"), too_long_s=3600), start=local(7))
     w.to(local(9, 30))
