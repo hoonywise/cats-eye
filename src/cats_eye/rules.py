@@ -36,6 +36,8 @@ from cats_eye.model import (
 Phase = Callable[[State, datetime, tzinfo], tuple[State, list[Effect]]]
 Handler = Callable[[State, Request, datetime, tzinfo, bool], tuple[State, str | None]]
 
+# A skip travels one job down a chain per pass, so a tick may need a pass for every job on top
+# of these; a state that still changes after that is a real loop.
 _MAX_PASSES = 100
 _LOOK_AHEAD_DAYS = (1, 8)  # the near day first; 8 days is as far as times.next_slot looks
 _HHMM = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
@@ -77,12 +79,13 @@ _ENDS_EVERY_CHAIN = frozenset({RunState.STOPPED, RunState.INTERRUPTED})
 
 
 class DidNotSettle(RuntimeError):
-    """The rules did not settle within `_MAX_PASSES` passes of one tick."""
+    """The rules did not settle within `_MAX_PASSES` passes (plus one per job) of one tick."""
 
 
 def tick(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]]:
     effects: list[Effect] = []
-    for _ in range(_MAX_PASSES):
+    max_passes = _MAX_PASSES + len(state.jobs)
+    for _ in range(max_passes):
         before = state
         for phase in _PHASES:
             state, made = phase(state, now, tz)
@@ -90,7 +93,7 @@ def tick(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]]:
         if state == before:
             break
     else:
-        raise DidNotSettle(f"the rules did not settle after {_MAX_PASSES} passes at {now}")
+        raise DidNotSettle(f"the rules did not settle after {max_passes} passes at {now}")
     # Only now, with every pass done, are expired changes dropped: a change's slot is never
     # later than its expiry, so `scheduled_through = now` has already gone past it. Dropping one
     # inside the loop would let a later pass see its slot again, with the old scheduled_through.

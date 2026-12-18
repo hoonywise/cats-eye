@@ -685,7 +685,7 @@ def test_the_oldest_kept_day_has_no_day_before(home):
 
 def test_rules_that_do_not_settle_are_a_plan_that_could_not_be_made(home, monkeypatch):
     conn = morning_in_the_database(home)
-    monkeypatch.setattr(rules, "_MAX_PASSES", 0)  # the rules' own guard trips on the first tick
+    monkeypatch.setattr(rules, "_MAX_PASSES", -100)  # no pass is allowed, so the guard trips
     shown = today.shown(conn, local(9, 30), LA)
     assert shown.plan_failed
     assert [entry.job for entry in shown.entries] == ["Build", "Download"]

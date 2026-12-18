@@ -168,9 +168,8 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #56 `tests/test_cli.py:22`: The version string "cats-eye 0.1.0" is hardcoded in two tests
 - #57 `tests/test_proc.py:187`: Fixed time.sleep(1) stands in for waiting until the command has ended
 
-### PR #2: the rules (5)
+### PR #2: the rules (4)
 
-- #7 `src/cats_eye/rules.py:82`: A valid long dependency chain can exhaust the fixed-point limit and crash the tick.
 - #10 `src/cats_eye/jobsfile.py:470`: job_to_dict omits if_fails.wait when tries > 0 and retry_wait_s == 0, which from_dict rejects
 - #14 `src/cats_eye/rules.py:593`: A passing check result is accepted after the check deadline.
 - #16 `src/cats_eye/times.py:47`: slots() rebuilds every wall time for every padded day with a costly local_to_utc on each call

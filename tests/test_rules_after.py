@@ -109,6 +109,28 @@ def test_a_skip_travels_down_the_chain_and_the_alert_counts_it():
     assert Alert("failed", w.run("a").id, "a", not_run_after=2) in w.effects
 
 
+def test_a_chain_of_150_jobs_settles_when_its_first_fails():
+    keys = [f"j{n:03d}" for n in range(150)]
+    jobs = [job(keys[0], start=at("08:00"))]
+    jobs += [job(key, start=after(before)) for before, key in zip(keys, keys[1:], strict=False)]
+    w = World(*jobs, start=local(7))
+    w.to(local(8))
+    w.finish(keys[0], exit_code=1)
+    assert [w.run(key).state for key in keys[1:]] == ["skipped"] * 149
+
+
+def test_rules_that_never_settle_still_raise_with_many_jobs(monkeypatch):
+    keys = [f"j{n:03d}" for n in range(150)]
+    w = World(*[job(key, start=at("08:00")) for key in keys], start=local(7))
+
+    def always_new(state, now, tz):
+        return replace(state, scheduled_through=state.scheduled_through + timedelta(seconds=1)), []
+
+    monkeypatch.setattr(rules, "_PHASES", (*rules._PHASES, always_new))
+    with pytest.raises(rules.DidNotSettle):
+        rules.tick(w.state, local(8), w.tz)
+
+
 def test_the_failure_email_counts_only_skipped_followers():
     w = World(
         job("extract", start=at("08:00")),
