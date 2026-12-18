@@ -134,12 +134,10 @@ These are the minor findings that each stage 1 pull request's CrossCheck review 
 
 The list was kept only in the plan's scratch folder, and branch clean-up cleared it. It was recovered on 2026-12-17 from the record of the session that built stage 1.
 
-### PR #1: base and keep-alive (26)
+### PR #1: base and keep-alive (23)
 
 - #8 `docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:1902`: The plan commits schedule state before recording or carrying out its effects, so effects can be lost permanently.
 - #9 `docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:1306`: A run is declared interrupted from the runner's stale heartbeat alone. Nothing ends the job's process tree, and the runner keeps no kill-on-close handle. When a runner dies or stalls while the job lives, the job keeps running after cats-eye has released its shared things or started it again.
-- #10 `src/cats_eye/setup_cmd.py:20`: Data folder is wrapped in plain double quotes inside the task's -Argument string. A folder ending in a backslash, such as a drive root, breaks the command line.
-- #20 `src/cats_eye/setup_cmd.py:43`: On non-Windows, `setup` drops the chosen data folder (and does not quote the Python path), so the command it tells you to run uses a different folder
 - #25 `src/cats_eye/keeper.py:62`: Keeper reports 'running but not responding' when it meets a scheduler that has just started [same root cause also at: docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:2269]
 - #28 `src/cats_eye/doctor.py:241`: The Windows keep-alive check decodes schtasks /XML output using the OEM codepage, but the XML declares its own encoding. [same root cause also at: docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:786]
 - #30 `src/cats_eye/proc.py:110`: The Windows command can start descendants before it is assigned to its job object.
@@ -152,7 +150,6 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #42 `src/cats_eye/store.py:32`: beat() treats an equal pid as the same process, so a reused pid keeps the old started_at
 - #43 `src/cats_eye/proc.py:309`: Lock.acquire leaks the open file when _lock raises anything other than the expected 'held' error
 - #44 `src/cats_eye/proc.py:249`: spawn_detached drops the Popen object without ever waiting on it
-- #45 `src/cats_eye/setup_cmd.py:11`: `_q` only doubles the ASCII apostrophe, but PowerShell also treats curly single quotes as quote characters.
 - #46 `src/cats_eye/doctor.py:176`: The data-folder check overwrites and deletes an existing file named .write-check.
 - #47 `tests/test_secrets.py:36`: The broken-store test never exercises the keyring.get_keyring() failure path in secrets._store, so that branch has no coverage.
 - #48 `tests/helpers.py:22`: script() builds a shell string with only double quotes, so $, backtick or embedded quote characters in a path or argument are not escaped
