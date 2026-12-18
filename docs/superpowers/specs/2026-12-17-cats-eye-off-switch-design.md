@@ -32,7 +32,7 @@ A run is **by hand** when its origin is `manual` (Run now, and Run again). Every
    - Runs that wait for their check or their turn are skipped, as today.
 2. **A run by hand is left alone by Off,** whether Off comes from the dashboard, the command line or a jobs file that says the job is off. It waits, runs, tries again and starts the jobs after it (when its box was ticked) as it would for a job that is on. Stop cancels it.
 3. **Skip on a job that is off is refused** with "it is off". The dashboard's Skip button shows that reason, as it shows its others. Turning the job on and then skipping does the same thing on purpose. A skip made while the job was on stays and expires as today.
-4. **The Off confirmation,** when the job has a run of the schedule's going, adds: "The run going now finishes, with no more tries."
+4. **The Off confirmation** (the what-if lines shown before the request is sent) already says "Its run going now is not stopped." For a run of the schedule's it says instead: "Its run going now is not stopped, but it gets no more tries." The jobs after it are no longer said to be still planned after it.
 5. **The downtime email's "Started late:" line becomes "Starting late:".** A run listed there may still be waiting for its check, which can take a long time.
 
 ## Not changed
@@ -42,10 +42,10 @@ A run is **by hand** when its origin is `manual` (Run now, and Run again). Every
 
 ## Where it goes
 
-- The rules in `rules.py`, as pure functions, so the scheduler, the runner and the forecast all follow them: `finish_try`, `_interrupted`, `_after_ended`, `_not_run`, `_skip_waiting` and `_skip`.
-- The confirmation in `said.py`, the email line in `alerts.py`.
+- The rules in `rules.py`, as pure functions, so the scheduler, the runner and the forecast all follow them: `finish_try`, `_interrupted`, `_after_ended`, `_not_run`, `_skip_waiting` and `_skip`, with one public helper, `reaches_followers(run, job)`, that the forecast and the what-if lines ask instead of deciding it themselves.
+- The confirmation in `whatif.py`, the email line in `alerts.py`.
 - The main design: section 6.2 gains a "Turned off" paragraph, 6.7 says Skip is refused for a job that is off and Run now is not dropped by Off, and 6.8, 7 and 10 say "starting late".
-- Tests first, in the rules, forecast, alerts, said and pane tests, with made-up jobs.
+- Tests first, in the rules, forecast, what-if, downtime email and pane tests, with made-up jobs.
 
 ## Also answered (no code)
 
