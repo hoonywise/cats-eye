@@ -169,6 +169,8 @@ This is the pass the Off switch note promised, done thoroughly.
 
 The screenshot is `docs/images/dashboard.png`, made by a script in the repository that fills a temporary data folder with made-up jobs and runs, starts the dashboard and takes the picture with the browser tests' Playwright. The README links it by its full `raw.githubusercontent.com` address, so it shows on PyPI too.
 
+Every link in the README is a full `https://` address, the picture and the links of item 7 alike: on pypi.org a relative link such as `docs/setup.md` leads nowhere, and someone who installed from PyPI could not reach the setup guide.
+
 ### 5.6 The setup guide
 
 `docs/setup.md`, every command checked against `--help`:
@@ -194,7 +196,7 @@ The screenshot is `docs/images/dashboard.png`, made by a script in the repositor
 5. Make the repository public, with its description, topics and a link to PyPI.
 6. Upload to PyPI. The first upload uses a token for the whole account, since the project does not exist yet; then a token for cats-eye only replaces it, and the first is deleted. The owner makes the tokens; the token is kept in the Keychain through `keyring` and read by `twine`, never printed or written to a file.
 7. Tag `v0.1.0` on the release commit and make a GitHub release with notes: what cats-eye does, the install line, the setup guide.
-8. From a fresh environment, `python -m pip install cats-eye` from PyPI works, and the PyPI page shows the README and its picture.
+8. From a fresh environment, `python -m pip install cats-eye` from PyPI works, and the PyPI page shows the README and its picture. Each link on the PyPI page is followed and opens its page (none is relative, section 5.5).
 9. workpc moves to the release commit as one step (pull, install, `restart all`).
 
 Steps 4 to 7 change things outside the PC; Claude does each only on the owner's word at that moment.

@@ -39,7 +39,7 @@
 
 ### Task 1: Sort the 93 stage 1 findings
 
-**Files:** Create `.superpowers/sdd/stage-5-recheck-sort.md` (scratch, gitignored).
+**Files:** Create `.superpowers/sdd/2026-12-17-cats-eye-stage-5-release/stage-5-recheck-sort.md` (scratch, gitignored), the path the fix tasks read (Global Constraints).
 
 - [ ] **Step 1:** Split the stage 1 section of `docs/deferred.md` by its four headings (PR #1: 31, PR #2: 9, PR #3: 40, PR #4: 13) and give each to its own reader, in parallel. Each reader reads the code each finding names as it is today; a finding that names a plan line is traced to the code that plan step became.
 - [ ] **Step 2:** Each reader returns, per finding, one line: `PR#<n> #<k> | <pile> | <file:line evidence> | <what goes wrong, in plain words> | <anti-goal broken, or none>`. Piles: `fixed`, `gone`, `real-user`, `real-inside`. Plain words are needed only for `real-user`.
@@ -64,7 +64,7 @@
 - [ ] **Step 3: Fix.** `keeper.alerted` is set only after a send succeeded, and holds which problem it was for; a pass that finds a different problem emails again. A healthy pass still clears it.
 - [ ] **Step 4:** Run, PASS; four checks; commit; `docs/deferred.md` loses both findings.
 
-### Task 4b: Heartbeats dated in the future, and one keep-alive limit
+### Task 4b: Heartbeats dated in the future, and two keep-alive limits
 
 **Findings:** PR#4 #4, PR#2 #6, PR#4 #21. **Files:** `src/cats_eye/cli.py` (`_keep_alive_works`), `src/cats_eye/scheduler.py` (keep-alive quiet check), `src/cats_eye/doctor.py` (`_keeper`), `src/cats_eye/rules.py` (`_interrupted`), `src/cats_eye/runner.py` (its beat); tests in `tests/test_cli.py`, `tests/test_scheduler.py`, `tests/test_doctor.py`, `tests/test_rules_waiting.py` (or the rules test file that holds `_interrupted`'s tests), `tests/test_runner.py`.
 
@@ -555,7 +555,7 @@
   - install and quick start;
   - a made-up jobs file;
   - security and limits, including the line that a PC where several people are signed in at once is out of scope;
-  - links.
+  - links, each a full `https://` address (the README is also the PyPI page, where a relative link leads nowhere).
   
   Every command is `python -m …`, with one line on why.
 - [ ] **Step 2:** `uv build && uvx twine check dist/*`. Expected: PASSED for both files.
@@ -590,5 +590,5 @@
 - [ ] **Step 3:** On the owner's word, make the repository public with `gh repo edit --visibility public --accept-visibility-change-consequences`, and set its description, topics and the PyPI link.
 - [ ] **Step 4:** On the owner's word, upload with twine and the account-wide token the owner made. Then the owner makes a token for cats-eye only, which replaces the first in the Keychain, and deletes the first on PyPI.
 - [ ] **Step 5:** On the owner's word, tag `v0.1.0`, push the tag, and run `gh release create v0.1.0` with the notes.
-- [ ] **Step 6:** In a fresh environment, `python -m pip install cats-eye` from PyPI, then `python -m cats_eye --version` prints `0.1.0`. The PyPI page shows the README and the picture.
+- [ ] **Step 6:** In a fresh environment, `python -m pip install cats-eye` from PyPI, then `python -m cats_eye --version` prints `0.1.0`. The PyPI page shows the README and the picture, and each of its links opens its page.
 - [ ] **Step 7:** workpc moves to the release commit as one step. Then the checkpoint.
