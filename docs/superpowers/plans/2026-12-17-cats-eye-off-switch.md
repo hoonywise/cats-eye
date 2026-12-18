@@ -4,7 +4,7 @@
 
 **Goal:** Off turns off a job's schedule and nothing the owner started by hand; Skip is refused for a job that is off; the downtime email says "Starting late".
 
-**Architecture:** Every rule change is in `rules.py`, as pure functions that the scheduler, the runner, the forecast and the what-if lines already call. One new public helper, `rules.reaches_followers`, replaces `followers_follow` wherever the question is "do the jobs after this run follow it". Wording changes are in `whatif.py` and `alerts.py`.
+**Architecture:** Every rule change is in `rules.py`, as pure functions that the scheduler, the runner, the forecast and the what-if lines already call. One new public helper, `rules.reaches_followers`, replaces `followers_follow` wherever the question is "do the jobs after this run follow it". (As built: `rules.schedule_off` is public too, since the what-if lines ask it; and a run records the answer as it ends, in its `with_followers`, so phase 3 reads `followers_follow` again.) Wording changes are in `whatif.py` and `alerts.py`.
 
 **Tech Stack:** Python 3.12+, pytest; the `World` test driver in `tests/builders.py`.
 
@@ -185,7 +185,7 @@ Run: `.venv/bin/python -m pytest -q tests/test_rules_after.py tests/test_forecas
 Expected: the tests from Steps 1 and 2 fail (retries still happen, `next` starts, the Run now is skipped, `B` is still planned); every other test passes.
 
 - [ ] **Step 4: Implement the rule in `src/cats_eye/rules.py`.**
-  - Add `reaches_followers(run: Run, job: Job | None) -> bool` next to `followers_follow`, as in Interfaces, with a docstring naming spec 6.2 "Turned off". A private `_schedule_off(run, job) -> bool` (job off and run not by hand) may serve the other functions.
+  - Add `reaches_followers(run: Run, job: Job | None) -> bool` next to `followers_follow`, as in Interfaces, with a docstring naming spec 6.2 "Turned off". A private `_schedule_off(run, job) -> bool` (job off and run not by hand) may serve the other functions. (As built: public `schedule_off`, which `whatif._stays` also asks for its "no more tries" line.)
   - `finish_try`: where it would return `RETRYING`, a run of the schedule's whose job is off instead ends `FAILED` with `reason=TURNED_OFF`. Stopped, timed out, succeeded and not yet are unchanged.
   - `_interrupted`: a run of the schedule's whose job is off is not put back in line; it is interrupted.
   - `_after_ended`: skip making follower runs when `not reaches_followers(run, job)` (replacing the `followers_follow` test there; keep the `NOT_YET` test). The failure or interruption alert is still sent.

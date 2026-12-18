@@ -93,16 +93,15 @@ class Played(World):
 
     def _check_off_jobs(self, before: State, started: list[int]) -> None:
         """A job that is off (or removed) gets no run by itself and starts none: only a Run now
-        does. A run that was going when its job was turned off may still try again."""
+        does. A run of the schedule's that was going when its job was turned off gets no more
+        tries (spec 6.2), so it starts none either."""
         known = {r.id for r in before.runs}
         for run in self.state.runs:
             job = self.state.jobs.get(run.job_key)
             if run.origin == "manual" or (job is not None and job.on):
                 continue
             assert run.id in known, f'"{run.job_key}" is off and got a run by itself'
-            assert run.id not in started or run.tries_used > 1, (
-                f'"{run.job_key}" is off and started a run by itself'
-            )
+            assert run.id not in started, f'"{run.job_key}" is off and started a run by itself'
 
     def _check_skips_used(self, before: State) -> None:
         """A run skipped by the owner had a skip for it that had not expired at its due time."""

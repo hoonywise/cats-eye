@@ -166,7 +166,7 @@ Jobs that start after another job form chains. A chain may not loop back on itse
 
 **Turned back on.** A job that is turned on again first runs at its next due time.
 
-**Turned off.** Off turns off the job's schedule, not what the owner starts by hand; Stop ends what is going (owner's decision, 2026-12-17). The job's runs waiting for a check or a turn are skipped. A run going finishes its try and gets no more tries: it ends failed if that try fails, or at once if it was waiting to try again, and it is not run again if interrupted. The jobs after it do not start. A run started with Run now is left alone.
+**Turned off.** Off turns off the job's schedule, not what the owner starts by hand; Stop ends what is going (owner's decision, 2026-12-17). The job's runs waiting for a check or a turn are skipped. A run going finishes its try and gets no more tries: it ends failed if that try fails, or at once if it was waiting to try again (or, that wait over, for its turn), and it is not run again if interrupted. The jobs after it do not start. Whether they follow a run is settled when the run ends, by the job as it is then. A run started with Run now is left alone.
 
 ### 6.3 Shared things
 
@@ -230,7 +230,7 @@ A change to the standing rules is a separate action and lasts until changed agai
 ### 6.8 Missed and interrupted runs
 
 - **Missed.** When the scheduler starts, it looks for runs whose due time passed while it was down. For each job it considers only the latest one. If that run is still inside the job's catch-up time, it starts now, under the usual conditions. Every other one is marked missed. One email lists everything that was missed or is starting late (section 10).
-- **Interrupted.** A run whose runner has vanished is marked interrupted and an alert is sent. It is not run again by itself, because the job may have half-finished. A job can opt in to "run again if interrupted".
+- **Interrupted.** A run whose runner has vanished is marked interrupted and an alert is sent. It is not run again by itself, because the job may have half-finished. A job can opt in to "run again if interrupted", except for a run of the schedule's whose job is off (6.2).
 - **Stopped and timed out.** The whole process tree is ended, not only the first process. Neither is retried.
 - **The jobs after it** follow the table in 6.9.
 

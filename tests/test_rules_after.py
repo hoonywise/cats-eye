@@ -955,14 +955,49 @@ def test_a_job_turned_off_and_on_again_while_it_runs_ends_as_a_job_that_is_on():
 
 
 def test_a_run_whose_job_was_turned_off_is_not_run_again_when_interrupted():
-    w = World(job("a", start=at("08:45"), if_interrupted="run_again"), start=local(8))
+    w = World(
+        job("a", start=at("08:45"), if_interrupted="run_again"),
+        job("next", start=after("a")),
+        start=local(8),
+    )
     w.to(local(8, 45))
     w.request("off", "a")
     w.runner_dies("a")
     w.to(local(8, 46))
     r = w.run("a")
     assert (r.state, r.tries_used) == ("interrupted", 1)
+    assert w.runs("next") == []
     assert alerts(w) == [Alert("interrupted", r.id, "a", not_run_after=0)]
+
+
+def test_the_jobs_after_a_run_follow_it_as_its_job_was_when_it_ended():
+    w = World(job("a", start=at("08:00")), job("b", start=after("a")), start=local(7))
+    w.to(local(8))
+    w._put(rules.finish_try(w.run("a"), w.state.jobs["a"], local(8, 30), exit_code=0))
+    # cats-eye is down; at 8:32 the command line turns a off itself
+    w.state, refused = rules.request(w.state, Request("off", "a"), local(8, 32), LA, live=False)
+    assert refused is None
+    w.down_until(local(8, 35))
+    assert [(r.due_at, r.state) for r in w.runs("b")] == [(local(8, 30), "running")]
+
+
+def test_a_run_that_ended_while_its_job_was_off_reaches_no_one_when_the_job_is_on_again():
+    w = World(
+        job("a", start=at("08:00"), tries=1, retry_wait_s=600),
+        job("b", start=after("a", either_way=True)),
+        start=local(7),
+    )
+    w.to(local(8))
+    w.request("off", "a")
+    w._put(rules.finish_try(w.run("a"), w.state.jobs["a"], local(8, 30), exit_code=1))
+    # cats-eye is down; at 8:32 the command line turns a on again
+    w.state, refused = rules.request(w.state, Request("on", "a"), local(8, 32), LA, live=False)
+    assert refused is None
+    w.down_until(local(8, 35))
+    r = w.run("a")
+    assert (r.state, r.reason) == ("failed", "the job was turned off")
+    assert w.runs("b") == []
+    assert alerts(w) == [Alert("failed", r.id, "a", not_run_after=0)]
 
 
 def test_turning_a_job_off_leaves_a_run_now_alone():
