@@ -359,6 +359,51 @@ def get_run(conn: sqlite3.Connection, run_id: int) -> Run | None:
     return None if row is None else _run(row)
 
 
+class JobAtTurnUnreadable(Exception):
+    """The job a run kept at its turn cannot be read: its text is not what `keep_job_at_turn`
+    writes, or it no longer reads as a job. It is never taken for the job as it is now."""
+
+
+def keep_job_at_turn(conn: sqlite3.Connection, run_id: int, job: Job) -> None:
+    """Keep on the run the job as it is when the run takes its turn: the job its runner runs, and
+    the one the shares it holds came from. The scheduler keeps it in the transaction that saves
+    the run as running, so no runner reads a running run without it, and afresh at each turn.
+
+    As JSON: the job's entry as the jobs table keeps it (`jobsfile.job_to_dict`), with what that
+    table keeps in columns of its own and the entry leaves out."""
+    text = json.dumps(
+        {
+            "job": jobsfile.job_to_dict(job),
+            "on_since": None if job.on_since is None else to_text(job.on_since),
+            "changed_on_page": job.changed_on_page,
+        }
+    )
+    with db.transaction(conn):
+        conn.execute("UPDATE runs SET job_at_turn = ? WHERE id = ?", (text, run_id))
+
+
+def job_at_turn(conn: sqlite3.Connection, run: Run) -> Job | None:
+    """The job as it was when the run last took its turn (`keep_job_at_turn`). A run that kept
+    none, made before cats-eye kept it, gets its job as it is now (`get_job`): None when there is
+    no such job. JobAtTurnUnreadable when the job it kept cannot be read."""
+    row = conn.execute("SELECT job_at_turn FROM runs WHERE id = ?", (run.id,)).fetchone()
+    text = None if row is None else row["job_at_turn"]
+    if text is None:
+        return get_job(conn, run.job_key)
+    try:
+        kept = json.loads(text)
+        job = jobsfile.job_from_dict(run.job_key, kept["job"])
+        on_since = kept["on_since"]
+        return replace(
+            job,
+            on_since=None if on_since is None else from_text(on_since),
+            changed_on_page=bool(kept["changed_on_page"]),
+        )
+    except (ValueError, TypeError, KeyError, jobsfile.Problems) as error:
+        why = f"the job it was given its turn with cannot be read ({type(error).__name__})"
+        raise JobAtTurnUnreadable(why) from error
+
+
 def save_run(conn: sqlite3.Connection, run: Run, *, only_if_try: int | None = None) -> bool:
     """Write every field of a stored run; False when nothing was written.
 

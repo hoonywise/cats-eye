@@ -1637,3 +1637,91 @@ def test_a_time_zone_that_cannot_be_read_stops_the_scheduler(
         "Run: python -m cats_eye doctor\n"
     )
     assert err == ""
+
+
+def job_at_turn(home: Path, run: Run):
+    conn = db.connect(home)
+    try:
+        return store.job_at_turn(conn, run)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("saved_first", [False, True])
+def test_a_run_keeps_the_job_its_holds_came_from_when_the_job_is_saved_at_its_turn(
+    home, saved_first
+):
+    """A Run now and a save of the job on the page, read at one tick. Asked first, the run takes
+    its turn with the job as it was, and keeps that job, whose shares it holds, though the save
+    changes it in the same tick; asked second, it takes its turn, and keeps, the saved job."""
+    clk = FakeClock(local(8))
+    first = job("nightly-export", command="python export.py", shares=("warehouse",))
+    s = scheduler_with(home, first, clock=clk, spawn=fake_spawn)
+    then = replace(first, command="python export.py --all", shares=("warehouse", "token"))
+    run_now = Request("run_now", first.key, {"with_followers": False})
+    save = Request("save_job", first.key, {"job": rules.entry_of(then), "new": False})
+    for req in (save, run_now) if saved_first else (run_now, save):
+        ask(home, req, clk.now())
+    s.tick()
+    run = latest(home, first.key)
+    kept = job_at_turn(home, run)
+    assert run.state is RunState.RUNNING and kept is not None
+    assert (kept.command, kept.shares) == (
+        (then.command, then.shares) if saved_first else (first.command, first.shares)
+    )
+    assert run.holds == kept.shares
+
+
+def test_a_job_saved_after_its_run_took_its_turn_leaves_the_kept_job_alone(home):
+    clk = FakeClock(local(8))
+    first = job("nightly-export", command="python export.py", shares=("warehouse",))
+    s = scheduler_with(home, first, clock=clk, spawn=fake_spawn)
+    ask(home, Request("run_now", first.key, {"with_followers": False}), clk.now())
+    s.tick()
+    then = replace(first, command="python export.py --all", shares=("warehouse", "token"))
+    ask(
+        home, Request("save_job", first.key, {"job": rules.entry_of(then), "new": False}), clk.now()
+    )
+    clk.advance(seconds=1)
+    s.tick()
+    run = latest(home, first.key)
+    kept = job_at_turn(home, run)
+    assert kept is not None and (kept.command, kept.shares) == (first.command, first.shares)
+    assert run.state is RunState.RUNNING and run.holds == kept.shares
+
+
+def test_each_turn_keeps_the_job_as_it_is_then(home):
+    """A try fails with a try left; the job is saved while the run waits to try again. The retry
+    takes its turn with the saved job, and keeps it."""
+    clk = FakeClock(local(8))
+    first = job("nightly-export", command="python export.py", tries=1, retry_wait_s=60)
+    s = scheduler_with(home, first, clock=clk, spawn=fake_spawn)
+    ask(home, Request("run_now", first.key, {"with_followers": False}), clk.now())
+    s.tick()
+    runner_ends(home, first.key, clk.now(), exit_code=1)
+    then = replace(first, command="python export.py --again", shares=("warehouse",))
+    ask(
+        home, Request("save_job", first.key, {"job": rules.entry_of(then), "new": False}), clk.now()
+    )
+    pass_time(s, clk, 60)
+    run = latest(home, first.key)
+    kept = job_at_turn(home, run)
+    assert (run.state, run.tries_used, run.holds) == (RunState.RUNNING, 2, ("warehouse",))
+    assert kept is not None and kept.command == then.command
+
+
+def test_a_turn_whose_job_cannot_be_kept_is_not_given(home, monkeypatch):
+    """The job is kept in the transaction that saves the run as running: if it cannot be kept,
+    the tick is rolled back, so no runner is started for a run with no job kept."""
+    started: list[int] = []
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, job("nightly-export"), clock=clk, spawn=recording_spawn(started))
+    asked = ask(home, Request("run_now", "nightly-export", {"with_followers": False}), clk.now())
+
+    def busy(conn, run_id, a_job):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "keep_job_at_turn", busy)
+    s.tick()
+    assert started == [] and state_of(home, "nightly-export") is None
+    assert answer(home, asked) == ("new", None)

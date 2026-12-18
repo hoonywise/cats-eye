@@ -290,6 +290,48 @@ def test_a_run_of_the_other_kind_is_said(tmp_path):
     assert do(sql.check, home, run_id) == (1, f"cats-eye: run {run_id} has no query to ask.\n")
 
 
+def saved_after_its_turn(home: Path, run_id: int, query: str) -> None:
+    """Keep the job of the run as it is, as the scheduler keeps it at the run's turn; then save
+    the job with another query."""
+    conn = db.connect(home)
+    try:
+        at_turn = store.get_job(conn, "orders")
+        assert at_turn is not None and at_turn.sql is not None
+        changed = replace(at_turn, sql=replace(at_turn.sql, query=query))
+        now = datetime.now(UTC)
+        with db.transaction(conn):
+            store.keep_job_at_turn(conn, run_id, at_turn)
+            store.save_state(
+                conn,
+                State({"orders": at_turn}, (), (), now, now),
+                State({"orders": changed}, (), (), now, now),
+                now,
+            )
+    finally:
+        conn.close()
+
+
+def test_an_export_runs_the_query_of_the_job_its_run_took_its_turn_with(tmp_path):
+    home, run_id = set_up(tmp_path, "select region from orders order by region")
+    saved_after_its_turn(home, run_id, "select amount from orders")
+    code, out = do(sql.export, home, run_id)
+    assert code == 0, out
+    written = (tmp_path / "out" / "orders_2026-12-16.csv").read_bytes()
+    assert written.decode("utf-8-sig").splitlines() == ["region", "north", "south"]
+
+
+def test_an_export_whose_kept_job_cannot_be_read_is_said_as_no_export(tmp_path):
+    home, run_id = set_up(tmp_path, "select region from orders")
+    saved_after_its_turn(home, run_id, "select amount from orders")
+    conn = db.connect(home)
+    try:
+        with db.transaction(conn):
+            conn.execute("UPDATE runs SET job_at_turn = '[]' WHERE id = ?", (run_id,))
+    finally:
+        conn.close()
+    assert do(sql.export, home, run_id) == (1, f"cats-eye: run {run_id} is not a SQL export.\n")
+
+
 def test_test_connects_and_says_so(tmp_path):
     home, _ = set_up(tmp_path, "select 1")
     code, out = do(sql.test, home, "warehouse")

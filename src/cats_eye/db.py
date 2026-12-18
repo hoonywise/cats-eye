@@ -67,6 +67,9 @@ CREATE TABLE secret_uses (job_key TEXT NOT NULL, env_name TEXT NOT NULL, secret 
     "CREATE TABLE connections (name TEXT PRIMARY KEY, spec TEXT NOT NULL);",
     # 6: when an alert's last error happened, so the newest error can be told.
     "ALTER TABLE alerts ADD COLUMN error_at TEXT;",
+    # 7: the job as it was when the run last took its turn, which its runner runs (JSON: see
+    # store.keep_job_at_turn). Empty on a run that has not taken a turn since this step.
+    "ALTER TABLE runs ADD COLUMN job_at_turn TEXT;",
 )
 SCHEMA_VERSION = len(_STEPS)
 

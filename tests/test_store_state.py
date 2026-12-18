@@ -3,10 +3,12 @@ import sqlite3
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from cats_eye import db, jobsfile, paths, store
 from cats_eye.clock import from_text, to_text
-from cats_eye.model import Change, Request, Run, RunState, State
-from tests.builders import WED, after, at, job, local
+from cats_eye.model import Change, Check, Request, Run, RunState, SqlExport, State
+from tests.builders import WED, after, at, every, job, local
 
 NOW = local(9)
 EMPTY = State({}, (), (), NOW, NOW)
@@ -579,3 +581,102 @@ def test_tries_of_gives_each_runs_tries_in_order_in_one_query(home):
     conn.set_trace_callback(seen.append)
     store.tries_of(conn, [first_run, second_run])
     assert len([q for q in seen if q.lstrip().upper().startswith("SELECT")]) == 1
+
+
+def a_running_run(conn, a_job) -> Run:
+    """A run of the job that has taken its turn, saved with the job."""
+    run = Run(-1, a_job.key, "manual", NOW, RunState.RUNNING, NOW, tries_used=1, holds=a_job.shares)
+    with db.transaction(conn):
+        ids = store.save_state(
+            conn, EMPTY, replace(EMPTY, jobs={a_job.key: a_job}, runs=(run,)), NOW
+        )
+    saved = store.get_run(conn, ids[-1])
+    assert saved is not None
+    return saved
+
+
+def test_the_job_kept_at_a_runs_turn_reads_back_exactly_as_it_was(home, tmp_path):
+    """Every setting a job can have, its moment on and whether it was changed on the page: the
+    copy the run keeps reads back as the same job, whatever becomes of the job afterwards."""
+    conn = db.connect(home)
+    command = replace(
+        job("nightly-export", command="python export.py --all", folder=str(tmp_path)),
+        name="Nightly export",
+        on=False,
+        env={"REGION": "west", "MODE": "full"},
+        secrets={"REPORT_TOKEN": "report-token"},
+        start=every("2h", start="06:30"),
+        shares=("warehouse", "token"),
+        waits_for=Check("python ready.py", 120, 1800, "skip"),
+        not_yet=frozenset({75, 76}),
+        tries=2,
+        retry_wait_s=600,
+        too_long_s=5400,
+        if_missed_s=600,
+        late_start_s=900,
+        if_interrupted="run_again",
+        email=frozenset({"failed", "late"}),
+        usual_length_s=1200,
+        on_since=local(7, 15),
+        changed_on_page=True,
+    )
+    export = replace(
+        job("sales-export", command="", folder=""),
+        name="Sales export",
+        sql=SqlExport("warehouse", "select * from sales", str(tmp_path), "sales-{date}.csv"),
+        start=at("05:00", days="mon tue"),
+        waits_for=Check("", 300, 2700, "run", "warehouse", "select 1 from ready"),
+        on_since=local(6),
+    )
+    for a_job in (command, export):
+        run = a_running_run(conn, a_job)
+        with db.transaction(conn):
+            store.keep_job_at_turn(conn, run.id, a_job)
+        changed = replace(a_job, name="Changed", shares=("other",), not_yet=frozenset())
+        with db.transaction(conn):
+            store.save_state(
+                conn,
+                replace(EMPTY, jobs={a_job.key: a_job}),
+                replace(EMPTY, jobs={a_job.key: changed}),
+                NOW,
+            )
+        assert store.get_job(conn, a_job.key) == changed
+        assert store.job_at_turn(conn, run) == a_job
+
+
+def test_each_turn_keeps_a_fresh_copy(home):
+    conn = db.connect(home)
+    first = job("nightly-export", command="python export.py", shares=("warehouse",), on_since=NOW)
+    run = a_running_run(conn, first)
+    with db.transaction(conn):
+        store.keep_job_at_turn(conn, run.id, first)
+    again = replace(first, command="python export.py --again")
+    with db.transaction(conn):
+        store.keep_job_at_turn(conn, run.id, again)
+    assert store.job_at_turn(conn, run) == again
+
+
+def test_a_run_with_no_copy_of_its_job_reads_the_job_as_it_is(home):
+    conn = db.connect(home)
+    a_job = job("nightly-export", command="python export.py", on_since=NOW)
+    run = a_running_run(conn, a_job)
+    assert store.job_at_turn(conn, run) == a_job
+    assert store.job_at_turn(conn, replace(run, job_key="nobody")) is None
+
+
+def test_a_copy_that_cannot_be_read_is_never_the_job_as_it_is(home):
+    """Text that is not JSON, JSON of another shape, and a job that no longer reads: each is an
+    error, never the job as it is now."""
+    conn = db.connect(home)
+    a_job = job("nightly-export", command="python export.py", on_since=NOW)
+    run = a_running_run(conn, a_job)
+    for text in (
+        "{not json",
+        "[]",
+        '{"job": {"name": "Nightly export"}, "on_since": null, "changed_on_page": false}',
+        '{"job": {"name": "N", "command": "x", "folder": "."}, "on_since": "noon"}',
+    ):
+        with db.transaction(conn):
+            conn.execute("UPDATE runs SET job_at_turn = ? WHERE id = ?", (text, run.id))
+        with pytest.raises(store.JobAtTurnUnreadable):
+            store.job_at_turn(conn, run)

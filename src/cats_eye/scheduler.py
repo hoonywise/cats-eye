@@ -165,6 +165,15 @@ def _gaps_from(text: str | None) -> list[_Gap]:
     return [_Gap(from_text(a), from_text(b), bool(on)) for a, b, on in json.loads(text)]
 
 
+def _turns_taken(state: State, effects: Sequence[Effect]) -> dict[int, Job]:
+    """Each run these effects start a try of, with the job it took its turn with: its job in
+    `state`, the state the rules gave the turns in, whose shares it holds. A request read later
+    in the same tick may save that job again: the run still runs the job it took its turn with
+    (`store.keep_job_at_turn`)."""
+    starting = {effect.run_id for effect in effects if isinstance(effect, StartTry)}
+    return {run.id: state.jobs[run.job_key] for run in state.runs if run.id in starting}
+
+
 def handle_requests(conn: sqlite3.Connection, now: datetime, tz: tzinfo, *, live: bool) -> int:
     """Carry out and answer each pending request, oldest first, and save the state, in one
     transaction, without the rest of a tick: for the command line when no scheduler is running.
@@ -487,8 +496,10 @@ class Scheduler:
 
     def _decide(self, now: datetime) -> tuple[list[StartTry | AskCheck], Exception | None]:
         """In one transaction: the rules, then each pending request, oldest first, each read
-        against the state the rules settled after the one before; the state saved; and each
-        alert recorded, so an event is never marked handled without its alert.
+        against the state the rules settled after the one before; the state saved, with the job
+        each run given its turn took it with (`_turns_taken`), so no runner reads a running run
+        without it; and each alert recorded, so an event is never marked handled without its
+        alert.
 
         While a downtime is still to be told, it also looks at the runs this tick made, and tells
         it at a tick whose rules did not fail (`_record_downtime`), clearing `scheduler.downtime`
@@ -512,6 +523,7 @@ class Scheduler:
         with db.transaction(self.conn):
             before = store.load_state(self.conn, self.awake_since, now=now)
             state, effects, failure = _settled(before, now, self.tz)
+            turns = _turns_taken(state, effects)
             for request_id, req in store.pending_requests(self.conn):
                 state, accepted = _answer(
                     self.conn, state, request_id, req, now, self.tz, live=True
@@ -520,9 +532,13 @@ class Scheduler:
                     shutdown = shutdown or req.kind == "shutdown"
                     state, made, failed = _settled(state, now, self.tz)
                     effects += made
+                    turns |= _turns_taken(state, made)
                     failure = failure or failed
             ids = store.save_state(self.conn, before, state, now)
             unsaved = self._unsaved(state, ids)
+            for run_id, job in turns.items():
+                if run_id not in unsaved:
+                    store.keep_job_at_turn(self.conn, ids.get(run_id, run_id), job)
             effects = [
                 replace(e, run_id=ids.get(e.run_id, e.run_id))
                 for e in effects

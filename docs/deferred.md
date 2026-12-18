@@ -163,9 +163,8 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #10 `src/cats_eye/jobsfile.py:470`: job_to_dict omits if_fails.wait when tries > 0 and retry_wait_s == 0, which from_dict rejects
 - #17 `src/cats_eye/rules.py:954`: HH:MM parsing re-implemented: _HHMM regex and _clock_time duplicate jobsfile's _TIME regex and clock_time
 
-### PR #3: running jobs (28)
+### PR #3: running jobs (27)
 
-- #2 `src/cats_eye/runner.py:55`: A runner can execute a reloaded job specification while holding the shared resources from the previous specification.
 - #14 `src/cats_eye/today.py:105`: forecast.plan can raise RuntimeError (the _MAX_STEPS guard) or a rules error, and today.rows does not catch it, so `today` crashes with a traceback and shows no plan.
 - #15 `src/cats_eye/runner.py:217`: _finish counts only its own 3 s sleeps toward GIVE_UP_AFTER_S, not sqlite's 30 s busy wait inside each attempt, so a database that is really locked is retried for about 55 minutes rather than 5
 - #16 `src/cats_eye/runner.py:213`: The `_finish` retry loop catches every sqlite3.OperationalError, not just 'database is locked', and uses a `now` taken once before the loop.

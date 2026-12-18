@@ -8,14 +8,14 @@ from pathlib import Path
 
 import pytest
 
-from cats_eye import db, proc, runner, sql_files, store, today
+from cats_eye import db, proc, rules, runner, sql_files, store, today
 from cats_eye.clock import SystemClock, local_zone, show
 from cats_eye.connections import Connection
-from cats_eye.model import Job, Run, RunState, SqlExport, State
+from cats_eye.model import Job, Request, Run, RunState, SqlExport, State
 from cats_eye.stored_secrets import Act, Secret, change
 from tests.builders import job
 from tests.conftest import FakeKeyring, RaisingKeyring
-from tests.helpers import OWN_PASSWORD_VALUE, is_alive, script, wait_until
+from tests.helpers import OWN_PASSWORD_VALUE, is_alive, scheduler_with, script, wait_until
 
 NOW = SystemClock().now()
 EMPTY = State({}, (), (), NOW, NOW)
@@ -1150,3 +1150,86 @@ def test_a_runner_beats_after_the_clock_is_set_back(home, monkeypatch):
     assert runner.run(home, run_id, SetBack(NOW), poll_every=0.05, beat_every=0.1) == 0
     assert written and max(written) > NOW  # beats before the set-back
     assert any(at < NOW for at in written), "no beat after the clock was set back"
+
+
+def test_a_job_changed_as_its_runner_starts_runs_as_it_was_given_its_turn(home):
+    """The run takes its turn with command A, sharing warehouse; the job is then saved on the page
+    with command B, sharing warehouse and token, in the second its runner's Python takes to start.
+    The runner runs A, the job whose shares the scheduler counts as held: B would fail."""
+    started: list[int] = []
+
+    def spawn(args, log) -> proc.Spawned:
+        started.append(int(args[-1]))  # the runner is run below, by hand
+        return proc.Spawned(1, True)
+
+    first = job("nightly-export", command=script("exit_with.py", 0), shares=("warehouse",))
+    s = scheduler_with(home, first, spawn=spawn)
+    conn = db.connect(home)
+    try:
+        store.add_request(conn, Request("run_now", first.key, {"with_followers": False}), NOW)
+        s.tick()
+        (run_id,) = started
+        then = replace(first, command=script("exit_with.py", 3), shares=("warehouse", "token"))
+        entry = rules.entry_of(then)
+        saved = store.add_request(
+            conn, Request("save_job", first.key, {"job": entry, "new": False}), NOW
+        )
+        s.tick()
+        assert store.request_result(conn, saved) == ("done", None)
+        current = store.get_job(conn, first.key)
+        assert current is not None and current.command == then.command
+    finally:
+        conn.close()
+    assert stored(home, run_id).holds == ("warehouse",)
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 0
+    (one,) = tries_of(home, run_id)
+    assert (one.exit_code, stored(home, run_id).state) == (0, "succeeded")
+
+
+def given_its_turn_then_saved(home: Path, at_turn: Job, now_is: Job) -> int:
+    """A run of the job, running as it was given its turn with `at_turn`, kept as the scheduler
+    keeps it; the job then saved as `now_is`. The run's id."""
+    run_id = save(home, at_turn, holds=at_turn.shares)
+    conn = db.connect(home)
+    try:
+        with db.transaction(conn):
+            store.keep_job_at_turn(conn, run_id, at_turn)
+            jobs = replace(EMPTY, jobs={at_turn.key: at_turn})
+            store.save_state(conn, jobs, replace(EMPTY, jobs={at_turn.key: now_is}), NOW)
+    finally:
+        conn.close()
+    return run_id
+
+
+def test_its_exit_code_is_judged_by_the_job_that_ran_and_what_follows_by_the_job_now(home):
+    """75 was a "not yet" code of the job that ran: its try ended not yet, though the job saved
+    since has none. A failure gets the tries and the wait of the job as it is now: they decide
+    what happens next."""
+    waits = job("vendor-download", command=script("exit_with.py", 75), not_yet=frozenset({75}))
+    run_id = given_its_turn_then_saved(home, waits, replace(waits, not_yet=frozenset()))
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 0
+    assert stored(home, run_id).state == "not_yet"
+
+    fails = job("nightly-export", command=script("exit_with.py", 3))
+    run_id = given_its_turn_then_saved(home, fails, replace(fails, tries=1, retry_wait_s=300))
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 0
+    run = stored(home, run_id)
+    assert run.state == "retrying" and run.retry_at is not None
+
+
+def test_a_job_kept_at_its_turn_that_cannot_be_read_is_not_run(home, tmp_path):
+    """Never the job as it is now instead: the runner says so and runs nothing, and the scheduler
+    then finds the run interrupted, which it tells."""
+    mark = tmp_path / "ran.txt"
+    a_job = job("nightly-export", command=script("write_later.py", mark, 0))
+    run_id = given_its_turn_then_saved(home, a_job, a_job)
+    conn = db.connect(home)
+    try:
+        with db.transaction(conn):
+            conn.execute("UPDATE runs SET job_at_turn = '{not json' WHERE id = ?", (run_id,))
+    finally:
+        conn.close()
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 1
+    assert tries_of(home, run_id) == [] and not mark.exists()
+    assert stored(home, run_id).state == "running"
+    assert f"run {run_id}: the job it was given its turn with cannot be read" in runner_log(home)
