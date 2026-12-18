@@ -552,7 +552,7 @@ def _turns(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]
 
     No turn is given while an ended run waits to be handled (phases 4 and 5 can end runs after
     phase 3). The next pass handles it first, so every run the tick makes for the jobs after it
-    is here in time, and spec 6.3 holds within a tick: by due time, ties by job name.
+    is here in time, and spec 6.3 holds within a tick: by due time, ties by job name, ignoring case.
     """
     if _unhandled(state.runs):
         return state, []
@@ -561,7 +561,7 @@ def _turns(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]
     started: dict[int, Run] = {}
     waiting = sorted(
         ((run, job) for run, job in _runs_with_jobs(state) if run.state is RunState.WAITING_TURN),
-        key=lambda pair: (pair[0].due_at, pair[1].name),
+        key=lambda pair: (pair[0].due_at, pair[1].name.casefold(), pair[1].key),
     )
     for run, job in waiting:
         things = set(job.shares)

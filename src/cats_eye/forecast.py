@@ -313,7 +313,13 @@ class _Day:
                 found.append(PlanItem(key, PLANNED, None, None, note))
                 leads.add(key)
         return sorted(
-            found, key=lambda i: (i.start is None, i.start or self.now, self._name(i.job_key))
+            found,
+            key=lambda i: (
+                i.start is None,
+                i.start or self.now,
+                self._name(i.job_key).casefold(),
+                i.job_key,
+            ),
         )
 
     def _state(self, run: Run, before: Run | None) -> str:

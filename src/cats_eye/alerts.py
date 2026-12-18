@@ -111,7 +111,10 @@ def compose_downtime(
         by_job: dict[str, tuple[Job, list[datetime]]] = {}
         for job, run in pairs:
             by_job.setdefault(job.key, (job, []))[1].append(run.due_at)
-        ordered = sorted(by_job.values(), key=lambda entry: (min(entry[1]), entry[0].name))
+        ordered = sorted(
+            by_job.values(),
+            key=lambda entry: (min(entry[1]), entry[0].name.casefold(), entry[0].key),
+        )
         parts = []
         for job, dues in ordered:
             name = " ".join(job.name.split())  # one line, so a name cannot add mail headers

@@ -702,3 +702,15 @@ def test_next_time_is_the_heartbeat_and_the_first_minute_after_waking():
     w.runner_dies("a")
     w.down_until(local(10, 45))
     assert rules.next_time(w.state, w.now, LA) == local(10, 46)
+
+
+def test_turns_at_the_same_moment_go_alphabetically_ignoring_case():
+    w = World(
+        replace(
+            job("refresh", start=at("06:00"), shares=("warehouse",)), name="Refresh dashboards"
+        ),
+        replace(job("build", start=at("06:00"), shares=("warehouse",)), name="build extract"),
+        start=local(5),
+    )
+    w.to(local(6))
+    assert w.states() == {"build": "running", "refresh": "waiting_turn"}

@@ -688,3 +688,19 @@ def _exit_code(j: Job) -> int:
     if isinstance(j.start, Every) and j.start.until_success and j.not_yet:
         return min(j.not_yet)
     return 0
+
+
+def test_the_plan_orders_ties_the_same_way():
+    w = World(
+        replace(
+            job("refresh", start=at("06:00"), shares=("warehouse",)), name="Refresh dashboards"
+        ),
+        replace(job("build", start=at("06:00"), shares=("warehouse",)), name="build extract"),
+        replace(job("zeta", start=at("06:00")), name="Zeta load"),
+        replace(job("alpha", start=at("06:00")), name="alpha load"),
+        start=local(5),
+    )
+    items = forecast.plan(w.state, local(5), local(23, 59), LA, {"refresh": 600, "build": 600})
+    starts = {i.job_key: i.start for i in items}
+    assert starts["build"] == local(6) and starts["refresh"] == local(6, 10)
+    assert [i.job_key for i in items if i.start == local(6)] == ["alpha", "build", "zeta"]
