@@ -227,6 +227,13 @@ def test_slots_match_converting_each_time_alone_around_a_clock_change(tz, change
         return times.local_to_utc(day, time(0, 0), tz)
 
     one_day = timedelta(days=1)
+    # The day must be a real change day, or the test passes without testing one (the zone rules
+    # can change): one of the days around it is not 24 hours long. Santiago's clock moves at
+    # midnight, so that day may be the one before or after.
+    assert any(
+        midnight(d + one_day) - midnight(d) != one_day
+        for d in (change_day - one_day, change_day, change_day + one_day)
+    ), f"{change_day} is not a clock change day in {tz}"
     windows = [(midnight(change_day - 2 * one_day), midnight(change_day + 3 * one_day))]
     windows += [
         (midnight(change_day + k * one_day), midnight(change_day + (k + 1) * one_day))

@@ -290,15 +290,21 @@ def test_a_command_ends_when_its_runner_dies(tmp_path: Path):
         text=True,
     ) as runner:
         assert runner.stdout is not None
-        holder = int(runner.stdout.readline())  # printed once the command is started
-        wait_until(pidfile.exists)
-        program = int(pidfile.read_text())
+        # Everything is inside the try: a failure anywhere must end the runner, or leaving the
+        # block waits for it, and it sleeps an hour.
+        program: int | None = None
         try:
+            holder = int(runner.stdout.readline())  # printed once the command is started
+            wait_until(pidfile.exists)
+            program = started = int(pidfile.read_text())
             os.kill(holder, signal.SIGTERM)  # on Windows it is ended at once, as Task Manager does
-            wait_until(lambda: not is_alive(program), seconds=5)
+            wait_until(lambda: not is_alive(started), seconds=5)
         finally:
             runner.kill()
-            end_if_alive(program)
+            if program is None and pidfile.exists():  # written whole (write_pid_then_sleep.py)
+                program = int(pidfile.read_text())
+            if program is not None:
+                end_if_alive(program)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="job objects exist on Windows only")

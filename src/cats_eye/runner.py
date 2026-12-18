@@ -51,7 +51,7 @@ def run(
     seconds the time limit is measured in (default: a clock that counts time asleep)."""
     log = logs.setup(home, "runner")
     conn = db.connect(home)
-    watch = monotonic or _awake_clock()
+    watch = monotonic if monotonic is not None else _awake_clock()
     try:
         return _run(home, conn, run_id, clock, poll_every, beat_every, sleep, watch, log)
     finally:

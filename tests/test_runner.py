@@ -491,19 +491,39 @@ def test_a_time_limit_is_measured_on_the_monotonic_clock_it_is_given(home):
     assert one.result == "timed_out"
 
 
-def test_the_runner_measures_its_limit_with_a_clock_that_counts_sleep():
-    # Sleep cannot be simulated, so check which clock it reads on this system.
-    if sys.platform == "win32":
-        assert runner._awake_clock() is time.monotonic  # QueryPerformanceCounter counts sleep
-        return
-    if sys.platform == "darwin":  # time.monotonic stops while asleep there, CLOCK_MONOTONIC not
-        same = time.clock_gettime(time.CLOCK_MONOTONIC)
-    elif sys.platform == "linux":
-        same = time.clock_gettime(time.CLOCK_BOOTTIME)
+@pytest.mark.parametrize(
+    ("platform", "clock"),
+    [
+        ("darwin", "CLOCK_MONOTONIC"),  # time.monotonic stops while asleep there; this does not
+        ("linux", "CLOCK_BOOTTIME"),
+        ("win32", None),  # time.monotonic (QueryPerformanceCounter) counts sleep
+        ("freebsd14", None),
+    ],
+)
+def test_the_runner_measures_its_limit_with_a_clock_that_counts_sleep(
+    monkeypatch: pytest.MonkeyPatch, platform: str, clock: str | None
+):
+    """Sleep cannot be simulated, so check the clock it chooses on each system: a named clock is
+    read with `time.clock_gettime`, else it is `time.monotonic`. The clocks are pretend ones, so
+    every system is checked on every system."""
+    numbers = {"CLOCK_MONOTONIC": 6, "CLOCK_BOOTTIME": 7}
+    read: list[int] = []
+
+    def clock_gettime(clock_id: int) -> float:
+        read.append(clock_id)
+        return 42.0
+
+    monkeypatch.setattr(sys, "platform", platform)
+    for name, number in numbers.items():
+        monkeypatch.setattr(time, name, number, raising=False)
+    monkeypatch.setattr(time, "clock_gettime", clock_gettime, raising=False)
+    chosen = runner._awake_clock()
+    if clock is None:
+        assert chosen is time.monotonic
+        assert read == []
     else:
-        assert runner._awake_clock() is time.monotonic
-        return
-    assert abs(runner._awake_clock()() - same) < 1.0
+        assert chosen() == 42.0
+        assert read == [numbers[clock]]
 
 
 def test_a_timed_out_try_records_no_exit_code(home):
