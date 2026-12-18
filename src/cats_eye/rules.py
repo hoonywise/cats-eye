@@ -192,7 +192,9 @@ def _interrupted(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
     if now - state.awake_since < _HEARTBEAT_LIMIT:
         return state, []
     changed: dict[int, Run] = {}
-    effects: list[Effect] = []
+    # (kind, run, job, the run as it ended): the counts wait until every run of the tick is
+    # judged, so a job whose own run was interrupted too is not counted as busy.
+    judged: list[tuple[str, Run, Job | None, Run]] = []
     for run in state.runs:
         if run.state is not RunState.RUNNING or abs(now - _last_beat(run)) < _HEARTBEAT_LIMIT:
             continue
@@ -206,7 +208,7 @@ def _interrupted(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
             changed[run.id] = replace(
                 run, state=RunState.WAITING_TURN, rerun_after_interrupt=True, holds=()
             )
-            effects += _alert("rerun", run, job, event="interrupted")
+            judged.append(("rerun", run, job, changed[run.id]))
         else:
             ended = replace(
                 run,
@@ -216,9 +218,16 @@ def _interrupted(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
                 with_followers=reaches_followers(run, job),
             )
             changed[run.id] = ended
-            count = _not_run(state, ended, RunState.INTERRUPTED, now)
+            judged.append(("interrupted", run, job, ended))
+    after = _with(state, changed)
+    effects: list[Effect] = []
+    for kind, run, job, ended in judged:
+        if kind == "rerun":
+            effects += _alert("rerun", run, job, event="interrupted")
+        else:
+            count = _not_run(after, ended, RunState.INTERRUPTED, now)
             effects += _alert("interrupted", run, job, count=count)
-    return _with(state, changed), effects
+    return after, effects
 
 
 # ---------------------------------------------------------------- phase 3: the jobs after it
@@ -507,7 +516,9 @@ def _checks(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect
     """A run waiting for its check: when the time is up, it waits its turn or is skipped, as the
     check says; otherwise the check is asked whenever it is due."""
     changed: dict[int, Run] = {}
-    effects: list[Effect] = []
+    # In order, each check to ask, or a run skipped with its job: a skip's count waits until every
+    # run of the tick is judged, so a job whose own run was skipped too is not counted as busy.
+    steps: list[Effect | tuple[Run, Job]] = []
     for run, job in _runs_with_jobs(state):
         if run.state is not RunState.WAITING_CHECK:
             continue
@@ -519,14 +530,22 @@ def _checks(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect
                 changed[run.id] = replace(
                     run, state=RunState.SKIPPED, reason=CHECK_RAN_OUT, ended_at=now
                 )
-                count = _not_run(state, run, RunState.SKIPPED, now)
-                effects += _alert("check", run, job, count=count)
+                steps.append((run, job))
             else:
                 changed[run.id] = replace(run, state=RunState.WAITING_TURN)
         elif run.check_next_at is None or now >= run.check_next_at:
             changed[run.id] = replace(run, check_next_at=now + timedelta(seconds=check.every_s))
-            effects.append(AskCheck(run.id))
-    return _with(state, changed), effects
+            steps.append(AskCheck(run.id))
+    after = _with(state, changed)
+    effects: list[Effect] = []
+    for step in steps:
+        if isinstance(step, tuple):
+            run, job = step
+            count = _not_run(after, run, RunState.SKIPPED, now)
+            effects += _alert("check", run, job, count=count)
+        else:
+            effects.append(step)
+    return after, effects
 
 
 # ---------------------------------------------------------------- phase 6: retries

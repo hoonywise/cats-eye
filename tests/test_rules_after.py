@@ -1286,6 +1286,52 @@ def test_a_check_that_ran_out_counts_the_jobs_after_it():
     assert (w.run("b").state, w.run("c").state) == ("skipped", "running")
 
 
+def test_two_runs_of_one_chain_interrupted_in_one_tick_count_from_after_both():
+    """Load is no longer busy once its own run is interrupted in the same tick, so the skip after
+    extract travels on to report: two jobs do not run after extract, not one."""
+    w = World(
+        job("extract", start=at("08:00")),
+        job("load", start=after("extract")),
+        job("report", start=after("load")),
+        start=local(7),
+    )
+    assert w.request("run_now", "load", with_followers=True) is None
+    w.to(local(8))
+    w.runner_dies("load")
+    w.runner_dies("extract")
+    w.to(local(8, 1))
+    load = next(r for r in w.runs("load") if r.origin == "manual")
+    assert [r.reason for r in w.runs("load") if r.state is RunState.SKIPPED] == [
+        "Extract was interrupted"
+    ]
+    assert alerts(w) == [
+        Alert("interrupted", load.id, "load", not_run_after=1),
+        Alert("interrupted", w.runs("extract")[0].id, "extract", not_run_after=2),
+    ]
+
+
+def test_two_checks_of_one_chain_running_out_in_one_tick_count_from_after_both():
+    """Load's check and extract's 8:15 check both run out at 9:00: load is skipped then too, so
+    the skip after extract travels on to report."""
+    w = World(
+        job("extract", start=at("08:00", "08:15"), waits_for=Check("ready", then="skip")),
+        job("load", start=after("extract"), waits_for=Check("ready", then="skip", up_to_s=3600)),
+        job("report", start=after("load")),
+        start=local(7),
+    )
+    w.to(local(8))
+    w.check("extract", True)
+    w.finish("extract")  # load waits for its check until 9:00
+    w.to(local(8, 15))  # extract's 8:15 run waits for its check until 9:00
+    w.to(local(9))
+    load, extract = w.runs("load")[0], w.runs("extract")[1]
+    assert (load.state, extract.state) == ("skipped", "skipped")
+    assert alerts(w) == [
+        Alert("check", load.id, "load", not_run_after=1),
+        Alert("check", extract.id, "extract", not_run_after=2),
+    ]
+
+
 def test_a_reload_that_turns_a_job_off_skips_its_waiting_run():
     w = World(
         job("a", start=at("08:00"), shares=("t",)),
