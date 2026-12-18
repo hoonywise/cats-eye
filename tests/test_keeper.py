@@ -198,7 +198,8 @@ def test_it_stays_when_windows_would_not_let_the_scheduler_leave(home: Path):
     assert store.get_setting(conn, "keeper.mode") == "stays"
     assert sleeps == [60, 60] and len(spawn.calls) == 1
     beat = store.heartbeat(conn, "keeper")
-    assert beat is not None and beat.beat_at == clk.now()
+    # It beats at each pass; it started once, when the keeper did.
+    assert beat is not None and (beat.started_at, beat.beat_at) == (NOW, clk.now())
 
 
 def test_while_it_stays_a_pass_that_fails_is_logged_and_the_passes_go_on(

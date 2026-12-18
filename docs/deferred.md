@@ -87,7 +87,7 @@ Found while fixing the stage 1 findings: by the review of each fix, and by the f
 - A doctor test picks its data folder by looking for "My Data" in its parameter (`tests/test_doctor.py:98-110`). (Review of the fix for stage 1 PR#1 #19.)
 - The curly-apostrophe setup test's last check looks only at the folder's own apostrophe (`tests/test_setup_cmd.py:148-149`). (Review of the fix for stage 1 PR#1 #45.)
 - The test helper `_argument` undoes PowerShell's doubled quotes with a pattern that would also join two real quotes side by side (`tests/test_setup_cmd.py:111-115`). (Review of the fix for stage 1 PR#1 #45.)
-- No test checks the start moment the dashboard and the keep-alive write with their heartbeats (`src/cats_eye/dashboard/process.py:151`, `:230`; `src/cats_eye/keeper.py:90`). The scheduler's is tested. (Review of the fix for stage 1 PR#1 #42.)
+- No test checks the start moment the dashboard writes with its heartbeats (`src/cats_eye/dashboard/process.py:151`, `:230`). The scheduler's and the keep-alive's are tested. (Review of the fix for stage 1 PR#1 #42.)
 - No test for a job turned off between its run's turn and the end of its try. The try is judged by the job it started with, while off, tries and the wait come from the job as it is now (`src/cats_eye/runner.py:411-415`). (Review of the fix for stage 1 PR#3 #2.)
 - No test for `CreateToolhelp32Snapshot` or `OpenThread` failing while a command is let run (`src/cats_eye/proc.py:245-247`, `:275-277`). The `Thread32First` and `ResumeThread` failures are tested. (Review of the fix for stage 1 PR#1 #30.)
 

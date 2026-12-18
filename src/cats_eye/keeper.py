@@ -46,6 +46,7 @@ def run(
     The database is opened here, before either part is started, so the two never make a new
     database together. The dashboard is looked at after the scheduler, and nothing in its part can
     stop or fail the pass."""
+    started = clock.now()  # the heartbeat names this process by its pid and this
     home.mkdir(parents=True, exist_ok=True)
     log = logs.setup(home, "keeper")
     conn = db.connect(home)
@@ -54,7 +55,7 @@ def run(
         stays = False
         while True:
             try:
-                problem, stays_now = _pass(home, clock, conn, spawn, sleep, log)
+                problem, stays_now = _pass(home, clock, conn, spawn, sleep, log, started)
                 if stays_now:  # first, so a failure in _note cannot end the keeper
                     stays = True
                     store.set_setting(conn, "keeper.mode", "stays")
@@ -83,11 +84,12 @@ def _pass(
     spawn: Spawn,
     sleep: Callable[[float], None],
     log: logging.Logger,
+    started: datetime,
 ) -> tuple[str | None, bool]:
-    """Do one pass. What it could not do (None when the scheduler is running), and whether it
-    started a scheduler that Windows would not let leave the group."""
-    began = clock.now()
-    store.beat(conn, "keeper", os.getpid(), began, started_at=began)
+    """Do one pass of the keeper that started at `started`. What it could not do (None when the
+    scheduler is running), and whether it started a scheduler that Windows would not let leave
+    the group."""
+    store.beat(conn, "keeper", os.getpid(), clock.now(), started_at=started)
     scheduler = store.heartbeat(conn, "scheduler")
     if scheduler is not None and heartbeat_is_fresh(scheduler.beat_at, clock.now()):
         log.info("the scheduler is running")
