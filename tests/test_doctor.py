@@ -913,6 +913,23 @@ def test_a_probe_that_is_still_in_place_keeps_the_scheduler_answer_with_its_age(
     assert line.level == "ok" and line.text.endswith("read by the scheduler: ok, checked 25m ago")
 
 
+def test_a_new_probe_that_reads_back_as_something_else_fails(
+    home: Path, fake_keyring: FakeKeyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_get = fake_keyring.get_password
+
+    def changed(service: str, username: str) -> str | None:
+        value = real_get(service, username)
+        return None if value is None else value + "-changed"
+
+    monkeypatch.setattr(fake_keyring, "get_password", changed)
+    (line,) = [
+        r for r in doctor.checks(home, FakeClock(NOW)) if r.text.startswith("Password store:")
+    ]
+    assert line.level == "fail"
+    assert line.text.endswith("FakeKeyring did not give back what was stored")
+
+
 def test_a_probe_and_its_hash_are_written_together(
     home: Path, fake_keyring: FakeKeyring, monkeypatch: pytest.MonkeyPatch
 ) -> None:

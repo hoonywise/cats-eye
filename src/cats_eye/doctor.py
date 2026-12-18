@@ -441,7 +441,8 @@ def _password_store(conn: sqlite3.Connection, clock: Clock) -> list[Result]:
         digest = _current_probe(conn)
         if digest is None:
             digest = _put_probe(conn, clock)
-        readable = secrets.get("probe") is not None
+        value = secrets.get("probe")
+        readable = value is not None and _sha256(value) == digest
     except secrets.Unavailable as error:
         return [_fail(f"Password store: it cannot be used here ({error})")]
     if not readable:
