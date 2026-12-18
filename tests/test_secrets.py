@@ -2,7 +2,13 @@ import keyring
 import pytest
 
 from cats_eye import secrets
-from tests.conftest import FailingKeyring, FakeKeyring, FakeKeyringWithPersist, RaisingKeyring
+from tests.conftest import (
+    FailingKeyring,
+    FakeKeyring,
+    FakeKeyringWithPersist,
+    RaisingKeyring,
+    StuckKeyring,
+)
 
 
 def test_put_get_forget(fake_keyring: FakeKeyring):
@@ -66,3 +72,25 @@ def test_a_store_that_cannot_be_opened_in_its_own_words_is_a_plain_error(
 
 def test_backend_names_the_store(fake_keyring: FakeKeyring):
     assert secrets.backend().endswith("FakeKeyring")
+
+
+def test_a_delete_that_failed_is_not_reported_as_forgotten(stuck_keyring: StuckKeyring):
+    secrets.put("mail", "app-password")
+    with pytest.raises(secrets.Unavailable) as raised:
+        secrets.forget("mail")
+    assert "did not remove" in str(raised.value)
+    assert "app-password" not in str(raised.value)
+    assert stuck_keyring.stored == {("cats-eye", "mail"): "app-password"}
+
+
+def test_a_delete_that_failed_and_cannot_be_read_back_is_unavailable(stuck_keyring: StuckKeyring):
+    secrets.put("mail", "app-password")
+    stuck_keyring.readable = False
+    with pytest.raises(secrets.Unavailable) as raised:
+        secrets.forget("mail")
+    assert str(raised.value) == "the password store failed: OSError"
+
+
+def test_a_missing_entry_still_counts_as_forgotten(fake_keyring: FakeKeyring):
+    secrets.forget("never-kept")
+    assert fake_keyring.stored == {}

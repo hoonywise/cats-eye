@@ -12,7 +12,7 @@ from cats_eye.clock import utc
 from cats_eye.model import Job, State
 from tests.builders import job
 from tests.cli_helpers import KEYRING_OFF, run_cli
-from tests.conftest import FakeKeyring, RaisingKeyring
+from tests.conftest import FakeKeyring, RaisingKeyring, StuckKeyring
 
 NOW = utc(2026, 12, 13, 16)
 VALUE = "tok-123-secret"
@@ -363,6 +363,35 @@ def test_forget_names_what_it_did(home: Path, fake_keyring: FakeKeyring, tmp_pat
         "The kept copy of report-token is forgotten.\n",
     )
     assert secrets.get("secret:report-token") is None
+
+
+def test_a_delete_that_failed_leaves_the_row_and_says_so(
+    home: Path,
+    stuck_keyring: StuckKeyring,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+):
+    env = tmp_path / ".env"
+    env.write_text(f"REPORT_TOKEN={VALUE}\n")
+    secrets.put("secret:report-token", VALUE)
+    conn = db.connect(home)
+    try:
+        from cats_eye.stored_secrets import Secret
+
+        store.put_stored_secret(conn, Secret("report-token", True, str(env), "REPORT_TOKEN"))
+    finally:
+        conn.close()
+    code, out = run_cli(home, "secrets", "forget", "report-token")
+    shown = out + capsys.readouterr().err
+    assert code != 0
+    assert "the kept copy was not forgotten" in shown
+    assert VALUE not in shown
+    conn = db.connect(home)
+    try:
+        assert store.stored_secrets(conn)["report-token"].keep is True
+    finally:
+        conn.close()
+    assert stuck_keyring.stored == {("cats-eye", "secret:report-token"): VALUE}
 
 
 def test_a_failing_store_is_refused_without_its_text(

@@ -134,7 +134,7 @@ These are the minor findings that each stage 1 pull request's CrossCheck review 
 
 The list was kept only in the plan's scratch folder, and branch clean-up cleared it. It was recovered on 2026-12-17 from the record of the session that built stage 1.
 
-### PR #1: base and keep-alive (23)
+### PR #1: base and keep-alive (22)
 
 - #8 `docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:1902`: The plan commits schedule state before recording or carrying out its effects, so effects can be lost permanently.
 - #9 `docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:1306`: A run is declared interrupted from the runner's stale heartbeat alone. Nothing ends the job's process tree, and the runner keeps no kill-on-close handle. When a runner dies or stalls while the job lives, the job keeps running after cats-eye has released its shared things or started it again.
@@ -146,7 +146,6 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #35 `tests/test_doctor.py:90`: Many tests call doctor.checks without platform= or run=, so on Windows they run the real powershell.exe and schtasks (default_run) and behave differently from macOS
 - #37 `.github/workflows/tests.yml:31`: The checks job installs `ruff` and `pyright` unpinned, and the dev extra lists only pytest. A new ruff or pyright release can turn CI red on a commit that changed no Python, and local and CI versions drift apart.
 - #40 `src/cats_eye/proc.py:218`: `kill_tree` on POSIX signals the process group by the shell's pid even after the shell was reaped, so a recycled pid could be hit. [same root cause also at: src/cats_eye/proc.py:226]
-- #41 `src/cats_eye/secrets.py:68`: forget() swallows every PasswordDeleteError, not just 'no such password'
 - #42 `src/cats_eye/store.py:32`: beat() treats an equal pid as the same process, so a reused pid keeps the old started_at
 - #43 `src/cats_eye/proc.py:309`: Lock.acquire leaks the open file when _lock raises anything other than the expected 'held' error
 - #44 `src/cats_eye/proc.py:249`: spawn_detached drops the Popen object without ever waiting on it

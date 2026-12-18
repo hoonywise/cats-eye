@@ -59,11 +59,14 @@ def put(name: str, value: str) -> None:
 
 
 def forget(name: str) -> None:
-    """Remove a password. No error when there is none."""
+    """Remove a password. No error when there is none. A store that refuses to delete is read
+    back: only a password that is really gone counts as forgotten."""
     _store()
     try:
         keyring.delete_password(SERVICE, name)
     except keyring.errors.PasswordDeleteError:
-        pass
+        # Windows says this for a missing entry; a locked Mac Keychain, for one still there.
+        if get(name) is not None:
+            raise Unavailable("the password store did not remove it") from None
     except Exception as error:
         raise Unavailable(f"the password store failed: {type(error).__name__}") from None
