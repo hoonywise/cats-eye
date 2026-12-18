@@ -522,7 +522,7 @@ def test_the_routes_know_whether_the_scheduler_runs(home):
         "mistakes": [rules.NOT_LIVE],
         "lines": [],
     }
-    store.beat(conn, "scheduler", 1, local(9, 29, 30))
+    store.beat(conn, "scheduler", 1, local(9, 29, 30), started_at=local(9, 29, 30))
     assert client.get("/api/jobs/build").get_json()["controls"]["run_now"]["off"] is None
     lines = post(client, "/api/preview", run_now).get_json()["lines"]
     assert lines[0] == "Build will be asked to run now, and then the jobs that start after it."

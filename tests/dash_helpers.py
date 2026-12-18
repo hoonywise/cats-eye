@@ -159,7 +159,13 @@ def served_from(home: Path, now: datetime = START) -> Iterator[tuple[str, FakeCl
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(process, "local_zone", lambda: LA)
         with closing(db.connect(home)) as conn:
-            store.beat(conn, "scheduler", 1, now - timedelta(seconds=30))
+            store.beat(
+                conn,
+                "scheduler",
+                1,
+                now - timedelta(seconds=30),
+                started_at=now - timedelta(seconds=30),
+            )
         before = set(threading.enumerate())
         clock = FakeClock(now)
         port = free_port()

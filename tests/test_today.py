@@ -179,23 +179,23 @@ def test_several_unsent_alerts_are_counted(home):
 
 def test_a_scheduler_that_beat_a_moment_ago_is_running(home):
     conn = morning_in_the_database(home)
-    store.beat(conn, "scheduler", 1, local(9, 29, 1))
+    store.beat(conn, "scheduler", 1, local(9, 29, 1), started_at=local(9, 29, 1))
     assert "The scheduler is not running." not in today.header(conn, local(9, 30), LA)
-    store.beat(conn, "scheduler", 1, local(9, 29))  # 60 seconds old
+    store.beat(conn, "scheduler", 1, local(9, 29), started_at=local(9, 29))  # 60 seconds old
     assert "The scheduler is not running." in today.header(conn, local(9, 30), LA)
 
 
 def test_a_scheduler_heartbeat_ahead_of_the_clock_is_running_only_when_a_moment_ahead(home):
     conn = morning_in_the_database(home)  # the clock was set back after these beats
-    store.beat(conn, "scheduler", 1, local(9, 30, 5))
+    store.beat(conn, "scheduler", 1, local(9, 30, 5), started_at=local(9, 30, 5))
     assert "The scheduler is not running." not in today.header(conn, local(9, 30), LA)
-    store.beat(conn, "scheduler", 1, local(10, 30))
+    store.beat(conn, "scheduler", 1, local(10, 30), started_at=local(10, 30))
     assert "The scheduler is not running." in today.header(conn, local(9, 30), LA)
 
 
 def test_the_header_names_the_problems_the_parts_reported(home):
     conn = morning_in_the_database(home)
-    store.beat(conn, "scheduler", 1, local(9, 30))
+    store.beat(conn, "scheduler", 1, local(9, 30), started_at=local(9, 30))
     store.set_setting(conn, "scheduler.problem", "the scheduler could not work out what to start")
     store.set_setting(conn, "keeper.problem", "the scheduler did not start")
     assert today.header(conn, local(9, 30), LA) == [
@@ -459,7 +459,7 @@ def test_the_header_names_a_run_due_yesterday_that_failed_today(home):
     w.to(local(0, 40))
     w.finish("nightly", exit_code=3)
     conn = saved(home, w)
-    store.beat(conn, "scheduler", 1, local(7, 59, 30))
+    store.beat(conn, "scheduler", 1, local(7, 59, 30), started_at=local(7, 59, 30))
     assert "Nightly build (due yesterday) failed at 12:40 AM" in today.header(conn, local(8), LA)
     earlier = today.header(conn, local(8, day=WED), LA)  # a day on, it is no longer today's
     assert not [line for line in earlier if "Nightly build" in line]

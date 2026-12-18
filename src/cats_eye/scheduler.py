@@ -329,6 +329,7 @@ class Scheduler:
         """`lock_taken_at` is when the process took the scheduler lock (its own clock); without
         it, now. A shutdown request made before it is for an earlier scheduler."""
         taken_at = clock.now() if lock_taken_at is None else lock_taken_at
+        self.started_at = taken_at  # the heartbeat names this process by its pid and this
         self.home = home
         self.clock = clock
         self.tz = tz or local_zone()
@@ -465,7 +466,7 @@ class Scheduler:
         with db.transaction(self.conn):
             if not self._gaps_saved:
                 store.set_setting(self.conn, DOWNTIME, _gaps_text(self._gaps))
-            store.beat(self.conn, "scheduler", os.getpid(), now)
+            store.beat(self.conn, "scheduler", os.getpid(), now, started_at=self.started_at)
         self._gaps_saved = True
         self._last_beat = now
 
@@ -543,7 +544,7 @@ class Scheduler:
                     store.set_setting(self.conn, DOWNTIME, _gaps_text(self._gaps))
             beats = looked or self._beat_due(now)
             if beats:
-                store.beat(self.conn, "scheduler", os.getpid(), now)
+                store.beat(self.conn, "scheduler", os.getpid(), now, started_at=self.started_at)
         self._gaps_saved = True
         if beats:
             self._last_beat = now

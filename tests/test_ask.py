@@ -80,7 +80,7 @@ def test_a_scheduler_log_handler_that_was_there_before_is_left_alone(home):
 def test_the_scheduler_is_live_while_its_heartbeat_is_fresh(home):
     conn = morning_in_the_database(home)
     assert not ask.scheduler_is_live(conn, local(9, 30))
-    store.beat(conn, "scheduler", 1, local(9, 29, 30))
+    store.beat(conn, "scheduler", 1, local(9, 29, 30), started_at=local(9, 29, 30))
     assert ask.scheduler_is_live(conn, local(9, 30))
 
 

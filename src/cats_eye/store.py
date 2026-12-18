@@ -62,16 +62,18 @@ class Heartbeat:
     beat_at: datetime
 
 
-def beat(conn: sqlite3.Connection, part: str, pid: int, now: datetime) -> None:
-    """Record that a part is alive. Its start moment is kept while the process is the same one."""
+def beat(
+    conn: sqlite3.Connection, part: str, pid: int, now: datetime, *, started_at: datetime
+) -> None:
+    """Record that a part is alive. `started_at` is the part's own start moment: a pid alone does
+    not name a process, because a new process can get an old one's pid, but a pid with its start
+    moment does."""
     with db.transaction(conn):
         conn.execute(
             "INSERT INTO heartbeats (part, pid, started_at, beat_at) VALUES (?, ?, ?, ?) "
             "ON CONFLICT(part) DO UPDATE SET "
-            "started_at = CASE WHEN heartbeats.pid = excluded.pid "
-            "THEN heartbeats.started_at ELSE excluded.started_at END, "
-            "pid = excluded.pid, beat_at = excluded.beat_at",
-            (part, pid, to_text(now), to_text(now)),
+            "pid = excluded.pid, started_at = excluded.started_at, beat_at = excluded.beat_at",
+            (part, pid, to_text(started_at), to_text(now)),
         )
 
 

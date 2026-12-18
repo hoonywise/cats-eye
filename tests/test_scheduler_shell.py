@@ -32,6 +32,20 @@ def test_it_beats_while_it_runs(home: Path):
     assert beat.pid == os.getpid() and beat.beat_at >= utc(2026, 12, 8, 16, 0, 10)
 
 
+def test_a_scheduler_with_an_old_heartbeat_under_its_pid_gets_its_own_start_time(home: Path):
+    conn = db.connect(home)
+    old = utc(2026, 12, 8, 14)
+    store.beat(conn, "scheduler", os.getpid(), old, started_at=old)  # a process before a restart
+    clk = FakeClock(utc(2026, 12, 8, 16))
+    sched = scheduler.Scheduler(home, clk, lock_taken_at=utc(2026, 12, 8, 15, 59, 58))
+    clk.advance(seconds=2)
+    sched.tick()
+    sched.close()
+    beat = store.heartbeat(conn, "scheduler")
+    assert beat is not None and beat.pid == os.getpid()
+    assert beat.started_at == utc(2026, 12, 8, 15, 59, 58)
+
+
 def test_a_second_scheduler_exits(home: Path, capsys: pytest.CaptureFixture[str]):
     held = proc.Lock.acquire(paths.lock_file(home))
     assert held is not None

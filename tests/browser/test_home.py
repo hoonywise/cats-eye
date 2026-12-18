@@ -402,7 +402,9 @@ def test_a_notice_is_shown(served, page):
     page.wait_for_selector(".ce-row[data-job=refresh] .ce-lab")
     expect(page.locator("#notices")).to_be_hidden()
     with closing(db.connect(home)) as conn:
-        store.beat(conn, "scheduler", 1, local(9, 28))  # two minutes before now: stale
+        store.beat(
+            conn, "scheduler", 1, local(9, 28), started_at=local(9, 28)
+        )  # two minutes before now: stale
     expect(page.locator("#notices")).to_have_text("The scheduler is not running.", timeout=4000)
     expect(page.locator(".ce-eye")).to_have_attribute("title", "needs attention")
 

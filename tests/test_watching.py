@@ -140,7 +140,9 @@ def awake_until(s: scheduler.Scheduler, clk: FakeClock, moment: datetime) -> Non
 def keeper_checked_in(home: Path, when: datetime | None = None) -> None:
     """A keep-alive heartbeat, just now unless `when` says otherwise."""
     conn = db.connect(home)
-    store.beat(conn, "keeper", 1, when or SystemClock().now())
+    store.beat(
+        conn, "keeper", 1, when or SystemClock().now(), started_at=when or SystemClock().now()
+    )
     conn.close()
 
 
@@ -148,7 +150,7 @@ def scheduler_ran_until(home: Path, moment: datetime) -> None:
     """The heartbeat a scheduler that ran until `moment` leaves: the next one to start has an
     earlier moment to check its clock against."""
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 1, moment)
+    store.beat(conn, "scheduler", 1, moment, started_at=moment)
     conn.close()
 
 
@@ -619,7 +621,7 @@ def test_a_quiet_keep_alive_is_told_once_and_clears_when_it_returns(home):
     clk = FakeClock(local(8))
     s = scheduler_with(home, clock=clk)
     conn = db.connect(home)
-    store.beat(conn, "keeper", 9, local(8))
+    store.beat(conn, "keeper", 9, local(8), started_at=local(8))
     s.tick()
     awake_until(s, clk, local(8, 19, 59))  # the scheduler awake all along (see the next test)
     assert alert_texts(home, "keepalive") == []
@@ -629,7 +631,7 @@ def test_a_quiet_keep_alive_is_told_once_and_clears_when_it_returns(home):
         "cats-eye: the keep-alive has stopped checking in"
     ]
     assert store.get_setting(conn, "keepalive.problem") is not None
-    store.beat(conn, "keeper", 9, local(9, 1))
+    store.beat(conn, "keeper", 9, local(9, 1), started_at=local(9, 1))
     awake_until(s, clk, local(9, 1))
     assert store.get_setting(conn, "keepalive.problem") is None
     conn.close()
@@ -715,7 +717,7 @@ def test_no_keep_alive_was_ever_set_up_so_nothing_is_said(home):
 
 def test_today_says_when_the_keep_alive_has_stopped_checking_in(home):
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 1, local(9))
+    store.beat(conn, "scheduler", 1, local(9), started_at=local(9))
     assert "The keep-alive has stopped checking in." not in today.header(conn, local(9), LA)
     store.set_setting(conn, "keeper.problem", "the scheduler did not start")
     store.set_setting(conn, "keepalive.problem", "the keep-alive has stopped checking in")
@@ -919,7 +921,7 @@ def test_a_healthy_keeper_pass_clears_both_settings(home):
     )
     assert store.get_setting(conn, "keeper.problem") == "the scheduler did not start"
     assert store.get_setting(conn, "keeper.alerted") is not None
-    store.beat(conn, "scheduler", 1, clk.now())
+    store.beat(conn, "scheduler", 1, clk.now(), started_at=clk.now())
     keeper.run(home, clk, spawn=started(home, clk), send=lambda *a: None)
     assert store.get_setting(conn, "keeper.problem") is None
     assert store.get_setting(conn, "keeper.alerted") is None
@@ -1766,7 +1768,7 @@ def standing_in(home: Path, after: Callable[[sqlite3.Connection, int], None]) ->
     held = proc.Lock.acquire(paths.lock_file(home))
     assert held is not None
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 4242, local(9))
+    store.beat(conn, "scheduler", 4242, local(9), started_at=local(9))
     conn.close()
     finished = threading.Event()
 
@@ -1799,7 +1801,13 @@ def standing_in(home: Path, after: Callable[[sqlite3.Connection, int], None]) ->
 
 def keeps_beating(conn: sqlite3.Connection, step: int) -> None:
     """An older version, which accepts a shutdown request but has no way to stop: it ticks on."""
-    store.beat(conn, "scheduler", 4242, local(9) + timedelta(seconds=step))
+    store.beat(
+        conn,
+        "scheduler",
+        4242,
+        local(9) + timedelta(seconds=step),
+        started_at=local(9),
+    )
 
 
 def neither_stops_nor_beats(conn: sqlite3.Connection, step: int) -> None:
@@ -1816,7 +1824,13 @@ def stops(conn: sqlite3.Connection, step: int) -> None:
 
 def stops_and_the_keep_alive_starts_another_at_once(conn: sqlite3.Connection, step: int) -> None:
     stops(conn, step)
-    store.beat(conn, "scheduler", 5555, local(9) + timedelta(seconds=step))
+    store.beat(
+        conn,
+        "scheduler",
+        5555,
+        local(9) + timedelta(seconds=step),
+        started_at=local(9),
+    )
 
 
 @pytest.mark.parametrize("after", [keeps_beating, neither_stops_nor_beats])
@@ -1857,7 +1871,7 @@ class PacedScheduler:
 
     def __init__(self, home: Path, then: str, then_s: float) -> None:
         self.conn = db.connect(home)
-        store.beat(self.conn, "scheduler", 4242, local(9))
+        store.beat(self.conn, "scheduler", 4242, local(9), started_at=local(9))
         self.lock = proc.Lock.acquire(paths.lock_file(home))
         assert self.lock is not None
         self.then, self.then_s = then, then_s
@@ -1880,7 +1894,7 @@ class PacedScheduler:
                     store.clear_heartbeat(self.conn, "scheduler")
                     store.set_setting(self.conn, "scheduler.stopped_at", to_text(local(9)))
             elif self.then == "beats":
-                store.beat(self.conn, "scheduler", 4242, local(9, 0, 5))
+                store.beat(self.conn, "scheduler", 4242, local(9, 0, 5), started_at=local(9))
             self.then = "nothing"
 
     def close(self) -> None:

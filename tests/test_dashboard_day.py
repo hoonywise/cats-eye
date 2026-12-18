@@ -21,7 +21,7 @@ MON = date(2026, 12, 7)
 def morning_document(home, *, scheduler_beats=True):
     conn = morning_in_the_database(home)
     if scheduler_beats:
-        store.beat(conn, "scheduler", 1, local(9, 29, 30))
+        store.beat(conn, "scheduler", 1, local(9, 29, 30), started_at=local(9, 29, 30))
     return day.document(conn, local(9, 30), LA, boot="test")
 
 
@@ -141,7 +141,7 @@ def test_the_eye_is_red_after_a_failure_and_green_when_all_passed(home):
     failed.to(local(9))
     failed.finish("refresh", exit_code=3)  # no tries left: failed
     conn = saved(home / "failed", failed)
-    store.beat(conn, "scheduler", 1, local(9, 29, 30))
+    store.beat(conn, "scheduler", 1, local(9, 29, 30), started_at=local(9, 29, 30))
     doc = day.document(conn, local(9, 30), LA)
     assert (doc["eye"], doc["eye_words"]) == ("bad", "needs attention")
 
@@ -152,7 +152,7 @@ def test_the_eye_is_red_after_a_failure_and_green_when_all_passed(home):
     passed.to(local(8, 10))
     passed.finish("build")
     conn = saved(home / "passed", passed)
-    store.beat(conn, "scheduler", 1, local(9, 29, 30))
+    store.beat(conn, "scheduler", 1, local(9, 29, 30), started_at=local(9, 29, 30))
     doc = day.document(conn, local(9, 30), LA)
     assert (doc["eye"], doc["eye_words"]) == ("good", "nothing needs attention")
     assert doc["summary"] == "nothing running, nothing more today"
@@ -165,7 +165,7 @@ def overnight_failure(home, *, exit_code=3):
     w.to(local(0, 40))
     w.finish("nightly", exit_code=exit_code)
     conn = saved(home, w)
-    store.beat(conn, "scheduler", 1, local(7, 59, 30))
+    store.beat(conn, "scheduler", 1, local(7, 59, 30), started_at=local(7, 59, 30))
     return conn
 
 
@@ -191,7 +191,7 @@ def test_a_failure_from_yesterday_gives_way_to_a_run_that_ended_today(home):
     w.to(local(7, 1))
     w.finish("nightly")
     conn = saved(home, w)
-    store.beat(conn, "scheduler", 1, local(7, 59, 30))
+    store.beat(conn, "scheduler", 1, local(7, 59, 30), started_at=local(7, 59, 30))
     doc = day.document(conn, local(8), LA)
     assert doc["eye"] == "good"
     assert not [n for n in doc["notices"] if "Nightly build" in n]
@@ -205,7 +205,7 @@ def test_the_eye_is_red_while_a_run_tries_again(home):
     (run,) = store.recent_runs(conn, "build", 1)
     (first,) = store.tries(conn, run.id)
     store.end_try(conn, first.id, local(8, 10), 3, "failed")  # as the runner ends it
-    store.beat(conn, "scheduler", 1, local(8, 11))
+    store.beat(conn, "scheduler", 1, local(8, 11), started_at=local(8, 11))
     doc = day.document(conn, local(8, 11), LA)
     assert doc["eye"] == "bad"
     (piece,) = pieces_of(doc, "build")
@@ -526,7 +526,9 @@ def test_an_earlier_day_carries_the_notices_of_now(home):
     doc = day.document(conn, local(9, day=WED), LA, TUE)
     assert doc["notices"] == ["The scheduler is not running."]
     assert doc["eye"] == "good"  # the eye of an earlier day looks only at that day's runs
-    store.beat(conn, "scheduler", 1, local(8, 59, 30, day=WED))
+    store.beat(
+        conn, "scheduler", 1, local(8, 59, 30, day=WED), started_at=local(8, 59, 30, day=WED)
+    )
     assert day.document(conn, local(9, day=WED), LA, TUE)["notices"] == []
 
 

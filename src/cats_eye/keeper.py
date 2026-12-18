@@ -86,7 +86,8 @@ def _pass(
 ) -> tuple[str | None, bool]:
     """Do one pass. What it could not do (None when the scheduler is running), and whether it
     started a scheduler that Windows would not let leave the group."""
-    store.beat(conn, "keeper", os.getpid(), clock.now())
+    began = clock.now()
+    store.beat(conn, "keeper", os.getpid(), began, started_at=began)
     scheduler = store.heartbeat(conn, "scheduler")
     if scheduler is not None and heartbeat_is_fresh(scheduler.beat_at, clock.now()):
         log.info("the scheduler is running")

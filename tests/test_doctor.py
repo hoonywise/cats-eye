@@ -171,9 +171,9 @@ def saw_probe(conn, state: str, at) -> None:  # type: ignore[no-untyped-def]
 def test_it_reports_what_the_scheduler_recorded(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
     doctor.checks(home, FakeClock(NOW))  # leaves a probe
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 16))
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 16), started_at=utc(2026, 12, 8, 16))
     saw_probe(conn, "ok", utc(2026, 12, 8, 15, 20))
-    store.beat(conn, "keeper", 8, utc(2026, 12, 8, 15, 58))
+    store.beat(conn, "keeper", 8, utc(2026, 12, 8, 15, 58), started_at=utc(2026, 12, 8, 15, 58))
     store.set_setting(conn, "keeper.mode", "stays")
     results = doctor.checks(
         home, FakeClock(utc(2026, 12, 8, 16)), tz=ZoneInfo("America/Los_Angeles")
@@ -186,7 +186,7 @@ def test_it_reports_what_the_scheduler_recorded(home: Path, fake_keyring) -> Non
 
 def test_a_scheduler_not_seen_for_a_while_is_not_running(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 15, 50))
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 15, 50), started_at=utc(2026, 12, 8, 15, 50))
     results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
     (scheduler,) = [r for r in results if r.text.startswith("Scheduler:")]
     assert scheduler.level == "fail"
@@ -232,12 +232,18 @@ def test_the_dashboard_check(home: Path, fake_keyring: FakeKeyring) -> None:
     )
     store.set_setting(conn, dashboard.ENDED_AT, None)  # as a start that opens the port does
     store.set_setting(conn, dashboard.PORT_SETTING, "8080")
-    store.beat(conn, "dashboard", 9, utc(2026, 12, 8, 15, 30))  # it started at 7:30 AM
-    store.beat(conn, "dashboard", 9, utc(2026, 12, 8, 15, 59, 58))
+    store.beat(
+        conn, "dashboard", 9, utc(2026, 12, 8, 15, 30), started_at=utc(2026, 12, 8, 15, 30)
+    )  # it started at 7:30 AM
+    store.beat(
+        conn, "dashboard", 9, utc(2026, 12, 8, 15, 59, 58), started_at=utc(2026, 12, 8, 15, 30)
+    )
     assert dashboard_line(home) == doctor.Result(
         "ok", "Dashboard: running since Tue Dec 8, 7:30 AM, at http://127.0.0.1:8080"
     )
-    store.beat(conn, "dashboard", 9, utc(2026, 12, 8, 15, 50))  # then it died
+    store.beat(
+        conn, "dashboard", 9, utc(2026, 12, 8, 15, 50), started_at=utc(2026, 12, 8, 15, 30)
+    )  # then it died
     conn.close()
     assert dashboard_line(home) == doctor.Result(
         "fail", "Dashboard: not running; it was last seen Tue Dec 8, 7:50 AM"
@@ -250,7 +256,9 @@ def test_the_dashboard_check_names_the_port_it_serves_on(
     conn = db.connect(home)  # `port 8080` was run, and the dashboard has not restarted since
     store.set_setting(conn, dashboard.PORT_SETTING, "8080")
     store.set_setting(conn, dashboard.SERVING_PORT, "2287")
-    store.beat(conn, "dashboard", 9, utc(2026, 12, 8, 15, 59, 58))
+    store.beat(
+        conn, "dashboard", 9, utc(2026, 12, 8, 15, 59, 58), started_at=utc(2026, 12, 8, 15, 59, 58)
+    )
     conn.close()
     assert dashboard_line(home) == doctor.Result(
         "ok", "Dashboard: running since Tue Dec 8, 7:59 AM, at http://127.0.0.1:2287"
@@ -276,7 +284,7 @@ def test_recorded_problems_include_the_dashboard(home: Path, fake_keyring: FakeK
 
 def test_a_heartbeat_an_hour_ahead_is_not_a_running_scheduler(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
     conn = db.connect(home)  # it beat while the clock ran an hour fast; the clock was set right
-    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 17))
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 17), started_at=utc(2026, 12, 8, 17))
     results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
     (scheduler,) = [r for r in results if r.text.startswith("Scheduler:")]
     assert scheduler.level == "fail" and "not running" in scheduler.text
@@ -284,7 +292,9 @@ def test_a_heartbeat_an_hour_ahead_is_not_a_running_scheduler(home: Path, fake_k
 
 def test_a_heartbeat_a_few_seconds_ahead_is_a_running_scheduler(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 16, 0, 5))
+    store.beat(
+        conn, "scheduler", 7, utc(2026, 12, 8, 16, 0, 5), started_at=utc(2026, 12, 8, 16, 0, 5)
+    )
     results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
     (scheduler,) = [r for r in results if r.text.startswith("Scheduler:")]
     assert scheduler.level == "ok" and "running since" in scheduler.text
@@ -292,7 +302,7 @@ def test_a_heartbeat_a_few_seconds_ahead_is_a_running_scheduler(home: Path, fake
 
 def test_a_keeper_silent_for_20_minutes_fails(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
     conn = db.connect(home)
-    store.beat(conn, "keeper", 8, utc(2026, 12, 8, 15, 40))
+    store.beat(conn, "keeper", 8, utc(2026, 12, 8, 15, 40), started_at=utc(2026, 12, 8, 15, 40))
     store.set_setting(conn, "keeper.mode", "exits")
     results = doctor.checks(home, FakeClock(NOW))
     (keeper,) = [r for r in results if r.text.startswith("Keep-alive:")]
@@ -302,7 +312,9 @@ def test_a_keeper_silent_for_20_minutes_fails(home: Path, fake_keyring) -> None:
 
 def test_a_keeper_beat_dated_ahead_fails_and_says_so(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
     conn = db.connect(home)
-    store.beat(conn, "keeper", 8, utc(2026, 12, 8, 19, 0))  # 3 hours ahead of NOW
+    store.beat(
+        conn, "keeper", 8, utc(2026, 12, 8, 19, 0), started_at=utc(2026, 12, 8, 19, 0)
+    )  # 3 hours ahead of NOW
     results = doctor.checks(home, FakeClock(NOW))
     (keeper,) = [r for r in results if r.text.startswith("Keep-alive:")]
     assert keeper.level == "fail"
@@ -322,7 +334,7 @@ def test_a_keeper_that_never_checked_in(home: Path, fake_keyring) -> None:  # ty
 
 def test_a_problem_the_keeper_found_is_shown(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
     conn = db.connect(home)
-    store.beat(conn, "keeper", 8, utc(2026, 12, 8, 15, 59))
+    store.beat(conn, "keeper", 8, utc(2026, 12, 8, 15, 59), started_at=utc(2026, 12, 8, 15, 59))
     store.set_setting(conn, "keeper.problem", "the scheduler did not start")
     results = doctor.checks(home, FakeClock(NOW))
     assert any(r.level == "fail" and "the scheduler did not start" in r.text for r in results)
@@ -573,7 +585,7 @@ def test_an_unreadable_time_zone_is_a_failure_and_the_rest_still_runs(  # type: 
 
     monkeypatch.setattr(doctor, "local_zone", broken)
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 16))
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 16), started_at=utc(2026, 12, 8, 16))
     results = doctor.checks(home, FakeClock(NOW))
     level = {r.text.split(":")[0]: r.level for r in results}
     assert level["Time zone"] == "fail" and level["Scheduler"] == "ok"
