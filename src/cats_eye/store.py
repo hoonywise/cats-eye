@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from cats_eye import db, jobsfile, paths
+from cats_eye import db, durations, jobsfile, paths
 from cats_eye.clock import from_text, to_text
 from cats_eye.model import (
     ACTIVE,
@@ -62,16 +62,18 @@ class Heartbeat:
     beat_at: datetime
 
 
-def beat(conn: sqlite3.Connection, part: str, pid: int, now: datetime) -> None:
-    """Record that a part is alive. Its start moment is kept while the process is the same one."""
+def beat(
+    conn: sqlite3.Connection, part: str, pid: int, now: datetime, *, started_at: datetime
+) -> None:
+    """Record that a part is alive. `started_at` is the part's own start moment: a pid alone does
+    not name a process, because a new process can get an old one's pid, but a pid with its start
+    moment does."""
     with db.transaction(conn):
         conn.execute(
             "INSERT INTO heartbeats (part, pid, started_at, beat_at) VALUES (?, ?, ?, ?) "
             "ON CONFLICT(part) DO UPDATE SET "
-            "started_at = CASE WHEN heartbeats.pid = excluded.pid "
-            "THEN heartbeats.started_at ELSE excluded.started_at END, "
-            "pid = excluded.pid, beat_at = excluded.beat_at",
-            (part, pid, to_text(now), to_text(now)),
+            "pid = excluded.pid, started_at = excluded.started_at, beat_at = excluded.beat_at",
+            (part, pid, to_text(started_at), to_text(now)),
         )
 
 
@@ -357,6 +359,51 @@ def get_run(conn: sqlite3.Connection, run_id: int) -> Run | None:
     return None if row is None else _run(row)
 
 
+class JobAtTurnUnreadable(Exception):
+    """The job a run kept at its turn cannot be read: its text is not what `keep_job_at_turn`
+    writes, or it no longer reads as a job. It is never taken for the job as it is now."""
+
+
+def keep_job_at_turn(conn: sqlite3.Connection, run_id: int, job: Job) -> None:
+    """Keep on the run the job as it is when the run takes its turn: the job its runner runs, and
+    the one the shares it holds came from. The scheduler keeps it in the transaction that saves
+    the run as running, so no runner reads a running run without it, and afresh at each turn.
+
+    As JSON: the job's entry as the jobs table keeps it (`jobsfile.job_to_dict`), with what that
+    table keeps in columns of its own and the entry leaves out."""
+    text = json.dumps(
+        {
+            "job": jobsfile.job_to_dict(job),
+            "on_since": None if job.on_since is None else to_text(job.on_since),
+            "changed_on_page": job.changed_on_page,
+        }
+    )
+    with db.transaction(conn):
+        conn.execute("UPDATE runs SET job_at_turn = ? WHERE id = ?", (text, run_id))
+
+
+def job_at_turn(conn: sqlite3.Connection, run: Run) -> Job | None:
+    """The job as it was when the run last took its turn (`keep_job_at_turn`). A run that kept
+    none, made before cats-eye kept it, gets its job as it is now (`get_job`): None when there is
+    no such job. JobAtTurnUnreadable when the job it kept cannot be read."""
+    row = conn.execute("SELECT job_at_turn FROM runs WHERE id = ?", (run.id,)).fetchone()
+    text = None if row is None else row["job_at_turn"]
+    if text is None:
+        return get_job(conn, run.job_key)
+    try:
+        kept = json.loads(text)
+        job = jobsfile.job_from_dict(run.job_key, kept["job"])
+        on_since = kept["on_since"]
+        return replace(
+            job,
+            on_since=None if on_since is None else from_text(on_since),
+            changed_on_page=bool(kept["changed_on_page"]),
+        )
+    except (ValueError, TypeError, KeyError, jobsfile.Problems) as error:
+        why = f"the job it was given its turn with cannot be read ({type(error).__name__})"
+        raise JobAtTurnUnreadable(why) from error
+
+
 def save_run(conn: sqlite3.Connection, run: Run, *, only_if_try: int | None = None) -> bool:
     """Write every field of a stored run; False when nothing was written.
 
@@ -404,6 +451,15 @@ def runs_between(conn: sqlite3.Connection, start: datetime, end: datetime) -> li
     """The runs with start <= due_at < end, by due time."""
     rows = conn.execute(
         "SELECT * FROM runs WHERE due_at >= ? AND due_at < ? ORDER BY due_at, id",
+        (to_text(start), to_text(end)),
+    )
+    return [_run(row) for row in rows]
+
+
+def runs_ended_between(conn: sqlite3.Connection, start: datetime, end: datetime) -> list[Run]:
+    """The runs with start <= ended_at < end, by end time."""
+    rows = conn.execute(
+        "SELECT * FROM runs WHERE ended_at >= ? AND ended_at < ? ORDER BY ended_at, id",
         (to_text(start), to_text(end)),
     )
     return [_run(row) for row in rows]
@@ -487,8 +543,7 @@ def success_lengths(conn: sqlite3.Connection, job_key: str, limit: int = 10) -> 
         (job_key, limit),
     )
     return [
-        int((from_text(row["ended_at"]) - from_text(row["started_at"])).total_seconds())
-        for row in rows
+        durations.between(from_text(row["started_at"]), from_text(row["ended_at"])) for row in rows
     ]
 
 
@@ -511,6 +566,18 @@ def pending_requests(conn: sqlite3.Connection) -> list[tuple[int, Request]]:
     return [
         (row["id"], Request(row["kind"], row["job_key"], json.loads(row["args"]))) for row in rows
     ]
+
+
+def cancel_shutdowns_before(conn: sqlite3.Connection, moment: datetime) -> list[int]:
+    """Cancel the shutdown requests still new that were made before `moment`; their ids. The
+    times are whole seconds, so one made in the same second as `moment` is kept."""
+    with db.transaction(conn):
+        rows = conn.execute(
+            "UPDATE requests SET state = 'cancelled' "
+            "WHERE kind = 'shutdown' AND state = 'new' AND created_at < ? RETURNING id",
+            (to_text(moment),),
+        ).fetchall()
+    return [row["id"] for row in rows]
 
 
 def finish_request(

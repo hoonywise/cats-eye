@@ -754,19 +754,13 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
     @app.post("/api/settings/mail")
     def save_mail() -> ResponseReturnValue:
         """Save the mail settings, as `mail set` does: a password given is put in the password
-        store first; with none given, the one stored is kept, and there must be one. A refusal
-        is a 400 with its sentence, and nothing is saved."""
+        store after the settings; with none given, the one stored is kept, and there must be
+        one. A refusal is a 400 with its sentence, and nothing is saved."""
         form = _mail_form(request.get_json(silent=True))
         if isinstance(form, str):
             return {"error": form}, 400
         settings, password = form
-        if password:
-            try:
-                secrets.put(mail.PASSWORD_NAME, password)
-            except secrets.Unavailable as error:
-                log.error("mail settings: the password was not saved (%s)", error)
-                return {"error": mail.password_not_saved(error)}, 400
-        else:
+        if not password:
             try:
                 stored = secrets.get(mail.PASSWORD_NAME)
             except secrets.Unavailable as error:
@@ -777,7 +771,10 @@ def create_app(home: Path, clock: Clock, tz: tzinfo, *, port: int, token: str, b
                 return {"error": mail.NO_PASSWORD}, 400
         conn = db.connect(home)
         try:
-            mail.save(conn, settings)
+            mail.save_with_password(conn, settings, password)
+        except secrets.Unavailable as error:
+            log.error("mail settings: the password was not saved (%s)", error)
+            return {"error": mail.password_not_saved(error)}, 400
         finally:
             conn.close()
         return {"ok": True, "lines": [mail.set_up_words(settings.sender)]}

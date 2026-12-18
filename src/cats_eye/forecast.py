@@ -9,16 +9,19 @@ when a run starts, so the plan is the one the scheduler follows when the day goe
   "until it succeeds" with "not yet" codes) ends with its lowest "not yet" code instead: it is
   assumed to keep saying "not yet". A run whose usual length is longer than its job's time limit
   is stopped at the limit and times out, as the runner would stop it. A run with no usual length
-  never ends. So that a job's later runs are not called skipped only because the job has no
-  length to go on, a run the rules drop while an earlier run of its job runs with no expected end
-  is planned at its due time, with no estimate (note 6.3); not a run the owner asked to skip, which
-  stays as the rules dropped it.
+  ends at its job's time limit, the latest it can end, as any run ends in the plan (not timed
+  out); with no time limit either, it never ends. So that a job's later runs are not called
+  skipped only because the job has no length to go on, a run the rules drop while an earlier run
+  of its job runs with no usual length is planned at its due time, with no estimate (note 6.3);
+  not a run the owner asked to skip, which stays as the rules dropped it. The time-limit end
+  still counts for the jobs after it and those it shares things with.
 - A run asked to stop while it runs ends the moment the plan is made, stopped, as its runner
   ends it at once; the rules then do to the jobs after it what they do after a stop. A run of a
   removed job is the exception: with no job to end it with, the plan leaves it as it was.
 - A check passes the moment it is asked.
-- No runner vanishes: in the copy, every running run's heartbeat is beyond the end of the plan,
-  so the rules never call it interrupted and `rules.next_time` does not step once a minute.
+- No runner vanishes: each tick sees every running run's heartbeat at that tick's moment, so
+  the rules never call it interrupted; `rules.next_time` is asked with the heartbeats a day
+  ahead, so it does not step once a minute.
 
 Runs that end at one moment all end before the tick at that moment, as a scheduler tick just
 after it would see them.
@@ -50,9 +53,11 @@ WAITS_ITS_TURN = "waits its turn"
 BEING_STOPPED = "being stopped"
 
 _HISTORY = 10  # a usual length is worked out from the newest lengths only
+# `next_moment` asks the rules about a state whose running runs beat this far past the moment:
+# the plan has no runner to go quiet, so the rules' own heartbeat checks name no moments in it.
+_ALIVE_PAST_THE_PLAN = timedelta(days=1)
 _MAX_STEPS = 20_000  # ticks; a plan that needs more raises instead of looping
 _PAST_ITS_END = timedelta(seconds=60)  # how soon a run past its expected end is expected to end
-_ALIVE_PAST_THE_PLAN = timedelta(days=1)
 # States a run keeps in the plan from when the plan was made (a run waiting its turn is planned).
 _KEPT = frozenset({RunState.RUNNING, RunState.WAITING_CHECK, RunState.RETRYING})
 
@@ -71,7 +76,9 @@ class PlanItem:
     # When the run started, in fact or in the plan, or its due time when it is planned with no
     # estimate (note 6.3); None if it never starts.
     start: datetime | None
-    end: datetime | None  # when it ends in the plan; None if it never starts or has no estimate
+    # When it ends in the plan; None if it never starts, or it has neither an estimate nor a time
+    # limit to end by.
+    end: datetime | None
     note: str
     due: datetime | None = None  # the run's due time; None for a job that gets no run
     run_id: int | None = None  # the run's id when it was in the state the plan was given
@@ -108,7 +115,7 @@ def plan(
     `usual` maps a job's key to its usual length in seconds. `running_since` maps a running run's
     id to the start of its current try; without an entry, the run's own start is used.
     """
-    day = _Day(state, now, tz, usual, alive_until=until + _ALIVE_PAST_THE_PLAN)
+    day = _Day(state, now, tz, usual)
     since = running_since or {}
     for run in state.runs:
         if run.state is not RunState.RUNNING:
@@ -133,22 +140,19 @@ class _Day:
         now: datetime,
         tz: tzinfo,
         usual: Mapping[str, int | None],
-        *,
-        alive_until: datetime,
     ) -> None:
         self.given = given
         self.now = now
         self.tz = tz
         self.usual = usual
-        self.alive_until = alive_until
-        self.state = self._kept_alive(replace(given, awake_since=now))
+        self.state = self._kept_alive(replace(given, awake_since=now), now)
         self.ends: dict[int, datetime] = {}  # run id -> the moment it ends in the plan
         self.longer: set[int] = set()  # runs already past their expected end at `now`
         self.waited: set[int] = set()  # runs seen waiting their turn once a tick had settled
         self.timing_out: set[int] = set()  # runs stopped at their job's time limit
         self.stopping: set[int] = set()  # runs asked to stop while they ran: they end at `now`
-        # Runs the rules dropped as still busy while an earlier run of their job ran with no
-        # expected end: they are planned, not skipped (note 6.3), unless the owner asked to skip.
+        # Runs the rules dropped as still busy while an earlier run of their job ran with no usual
+        # length: they are planned, not skipped (note 6.3), unless the owner asked to skip.
         self.planned_anyway: set[int] = set()
         # The owner's skips that a dropped run kept from being planned anyway: each is for one run.
         self.skip_kept: set[int] = set()
@@ -168,7 +172,8 @@ class _Day:
         end = since + length
         if end < self.now:
             end = self.now + _PAST_ITS_END
-            self.longer.add(run.id)
+            if self._length(run.job_key) is not None:  # no usual length to be longer than
+                self.longer.add(run.id)
         self.ends[run.id] = end
 
     def stop_now(self, run: Run) -> None:
@@ -195,7 +200,8 @@ class _Day:
             for r in self.state.runs
             if r.state is RunState.RUNNING and r.id in self.ends
         ]
-        if (named := rules.next_time(self.state, moment, self.tz)) is not None:
+        alive = self._kept_alive(self.state, moment + _ALIVE_PAST_THE_PLAN)
+        if (named := rules.next_time(alive, moment, self.tz)) is not None:
             found.append(named)
         return min(found, default=None)
 
@@ -218,18 +224,20 @@ class _Day:
         self.ticks += 1
         if self.ticks > _MAX_STEPS:
             raise PlanTooLong(f"the plan did not end within {_MAX_STEPS} steps, at {moment}")
-        # The jobs running with no expected end before the tick. `rules._turns` gives no turn while
-        # an ended run is still unhandled, and once a turn is given nothing new ends within that
-        # tick (the plan's runs end only in `play`). So a run that is running at the end of the
-        # tick but was waiting before it started after every drop of the tick, and is not counted.
+        # The jobs running with no length to go on before the tick: no expected end, or only the
+        # time limit to end by (note 6.3). `rules._turns` gives no turn while an ended run is
+        # still unhandled, and once a turn is given nothing new ends within that tick (the plan's
+        # runs end only in `play`). So a run that is running at the end of the tick but was
+        # waiting before it started after every drop of the tick, and is not counted.
         known = {r.id for r in self.state.runs}
         endless = {
             r.job_key
             for r in self.state.runs
-            if r.state is RunState.RUNNING and r.id not in self.ends
+            if r.state is RunState.RUNNING
+            and (r.id not in self.ends or self._length(r.job_key) is None)
         }
         skips = [c for c in self.state.changes if c.kind == "skip" and not c.used]
-        self.state, effects = rules.tick(self.state, moment, self.tz)
+        self.state, effects = rules.tick(self._kept_alive(self.state, moment), moment, self.tz)
         for run in self.state.runs:
             if (
                 run.id not in known
@@ -247,7 +255,6 @@ class _Day:
                 # A settled tick starts every run whose shared things are free, so a run still
                 # waiting its turn is waiting for something shared.
                 self.waited.add(run.id)
-        self.state = self._kept_alive(self.state)
         return effects
 
     def _takes_a_skip(self, run: Run, skips: Sequence[Change]) -> bool:
@@ -268,10 +275,11 @@ class _Day:
                 return True
         return False
 
-    def _kept_alive(self, state: State) -> State:
+    def _kept_alive(self, state: State, moment: datetime) -> State:
+        """The runs running at `moment` have a heartbeat of that moment: the plan has no runner
+        to go quiet (a beat dated ahead would be stale to the rules, as one dated behind is)."""
         runs = tuple(
-            replace(r, beat_at=self.alive_until) if r.state is RunState.RUNNING else r
-            for r in state.runs
+            replace(r, beat_at=moment) if r.state is RunState.RUNNING else r for r in state.runs
         )
         return replace(state, runs=runs)
 
@@ -313,7 +321,13 @@ class _Day:
                 found.append(PlanItem(key, PLANNED, None, None, note))
                 leads.add(key)
         return sorted(
-            found, key=lambda i: (i.start is None, i.start or self.now, self._name(i.job_key))
+            found,
+            key=lambda i: (
+                i.start is None,
+                i.start or self.now,
+                self._name(i.job_key).casefold(),
+                i.job_key,
+            ),
         )
 
     def _state(self, run: Run, before: Run | None) -> str:
@@ -355,11 +369,17 @@ class _Day:
     def _try_length(self, job_key: str) -> tuple[timedelta, bool] | None:
         """How long a try of the job lasts in the plan, and whether it times out: its usual
         length, or its time limit when the usual length is longer, since the runner stops it
-        there. None when it has no usual length."""
+        there. With no usual length, its time limit, the latest it can end: it ends there as a
+        run ends in the plan, not timed out, since nothing says it will run that long, and the
+        jobs after it show the latest time they can start (its own later runs are planned
+        anyway, `_tick`). None when it has neither (or the job is gone)."""
+        job = self.given.jobs.get(job_key)
+        if job is None:
+            return None
+        limit = job.too_long_s
         length = self._length(job_key)
         if length is None:
-            return None
-        limit = self.given.jobs[job_key].too_long_s
+            return None if limit is None else (timedelta(seconds=limit), False)
         if limit is not None and length > timedelta(seconds=limit):
             return timedelta(seconds=limit), True
         return length, False

@@ -12,7 +12,7 @@ import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfoNotFoundError
 
@@ -27,12 +27,17 @@ from tests.builders import LA, WED, after, at, job, local
 from tests.conftest import FakeKeyring
 from tests.helpers import (
     OWN_PASSWORD_VALUE,
+    FakeSMTP,
+    SlowSMTP,
+    WatchedClock,
     at_now,
     fake_spawn,
     is_alive,
     latest,
     load,
     pass_time,
+    save_mail_settings,
+    scheduler_again,
     scheduler_with,
     script,
     state_of,
@@ -118,6 +123,35 @@ def recording_spawn(started: list[int]):
         return proc.Spawned(1, True)
 
     return spawn
+
+
+class PretendCheck:
+    """A pretend clock's stand-in for a check's process (`proc.Child`), which the test ends:
+    `end` is its exit code and the moment it ended, None while it is going; `killed` counts the
+    calls to end it."""
+
+    def __init__(self) -> None:
+        self.end: tuple[int, datetime] | None = None
+        self.killed = 0
+
+    def ended(self) -> tuple[int, datetime] | None:
+        return self.end
+
+    def kill_tree(self) -> None:
+        """There is no process to end: it is only counted."""
+        self.killed += 1
+
+
+def pretend_checks(monkeypatch: pytest.MonkeyPatch) -> list[PretendCheck]:
+    """Asking a check starts no process: each one asked is a PretendCheck, added to the list."""
+    asked: list[PretendCheck] = []
+
+    def start(cls, command, **kwargs):
+        asked.append(PretendCheck())
+        return asked[-1]
+
+    monkeypatch.setattr(proc.Child, "start", classmethod(start))
+    return asked
 
 
 @contextmanager
@@ -504,7 +538,8 @@ def test_a_checks_own_time_counts_from_after_its_lookup(home, tmp_path, monkeypa
 
 def test_a_check_that_passed_since_the_last_tick_still_counts(home):
     """Ticks further apart than the check's interval: when it is time to ask again, the last
-    check has already passed, and that answer is read rather than lost to a new check."""
+    check has already passed, and that answer is read before the rules, rather than lost to a
+    new check, so the job starts at that tick."""
     always = Check(script("exit_with.py", 0), every_s=1)
     s = scheduler_with(
         home, job("a", command=script("exit_with.py", 0), start=at_now(), waits_for=always)
@@ -514,7 +549,7 @@ def test_a_check_that_passed_since_the_last_tick_still_counts(home):
         if state_of(home, "a") != "waiting_check":
             break
         time.sleep(1.2)
-    assert state_of(home, "a") == "waiting_turn"
+    assert state_of(home, "a") in ("running", "succeeded")
 
 
 def test_a_check_that_hangs_counts_as_not_yet(home, tmp_path, monkeypatch):
@@ -565,6 +600,24 @@ def test_closing_the_scheduler_ends_its_checks(home, tmp_path):
     wait_until(lambda: not is_alive(int(pidfile.read_text())), seconds=2)
 
 
+@pytest.mark.parametrize("ended", [False, True], ids=["going", "ended"])
+def test_closing_the_scheduler_ends_only_the_checks_still_going(home, monkeypatch, ended):
+    """A check that has ended was collected by the thread that watched it, so on a Mac its
+    process group's number may already be another process's: closing leaves it alone."""
+    clk = FakeClock(local(8))
+    checks = pretend_checks(monkeypatch)
+    ready = Check("ready", every_s=60, up_to_s=600)
+    s = scheduler_with(
+        home, job("a", command="x", start=at("08:00"), waits_for=ready), clock=clk, spawn=fake_spawn
+    )
+    s.tick()  # 8:00:00: asks the check
+    [check] = checks
+    if ended:
+        check.end = (1, local(8, 0, 1))  # ended, not yet read by a tick
+    s.close()
+    assert check.killed == (0 if ended else 1)
+
+
 def test_a_runner_that_cannot_be_started_fails_the_run(home):
     def broken(args, log):
         raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN))
@@ -611,6 +664,7 @@ def test_an_alert_is_recorded_once_and_a_mail_error_does_not_stop_the_tick(
     s.tick()
     s.tick()
     assert alert_subjects(home) == ["cats-eye: Dashboard refresh failed"]
+    assert s.wait_for_mail(10)
     conn = db.connect(home)
     assert alerts.waiting(conn) == (1, "mail is not set up")
     conn.close()
@@ -677,6 +731,36 @@ def test_waking_from_sleep_does_not_interrupt_a_running_job(home):  # Review Foc
     conn.close()
     pass_time(s, clk, 30)
     assert state_of(home, "a") == "running"
+
+
+def test_a_sleep_inside_a_tick_does_not_interrupt_a_running_job(home):
+    clk = FakeClock(local(8))
+    starts: list[str] = []
+
+    def spawn(args: Sequence[str], log: Path) -> proc.Spawned:
+        starts.append(args[-1])
+        if len(starts) == 2:  # the PC sleeps 3 hours as b's runner is started
+            clk.advance(hours=3)
+        return proc.Spawned(1, True)
+
+    s = scheduler_with(
+        home,
+        job("a", command="x", start=at("08:00")),
+        job("b", command="x", start=at("08:01")),
+        clock=clk,
+        spawn=spawn,
+    )
+    conn = db.connect(home)
+    s.tick()  # 8:00:00 starts a
+    a = latest(home, "a")
+    while clk.now() < local(8, 1):  # a's runner checks in every second
+        clk.advance(seconds=1)
+        store.beat_run(conn, a.id, clk.now())
+        s.tick()  # at 8:01:00 b starts, and the PC sleeps until 11:01:00
+    conn.close()
+    clk.advance(seconds=1)
+    s.tick()  # the first tick after the wake, before a's runner has checked in again
+    assert state_of(home, "a") == "running" and "interrupted" not in alert_kinds(home)
 
 
 def test_a_clock_set_back_gives_runners_time_again(home, fake_keyring: FakeKeyring):
@@ -982,21 +1066,30 @@ def test_the_effects_of_a_tick_point_at_the_real_runs(home):
     assert (a.id, b.id) == (4, 5) and started == [4, 5]
 
 
-def test_alerts_are_sent_outside_the_ticks_transaction(home, monkeypatch):
+def test_alerts_are_sent_by_a_thread_of_their_own_that_a_failure_does_not_end(home, monkeypatch):
     clk = FakeClock(local(8))
     s = scheduler_with(home, job("a", command="x", start=at("08:00")), clock=clk, spawn=fake_spawn)
     asked = ask(home, Request("on", "a"), clk.now())
-    in_transaction: list[bool] = []
+    test_thread = threading.current_thread()
+    passes: list[tuple[bool, bool, bool]] = []
 
-    def failing(conn, now, **kwargs):
-        in_transaction.append(conn.in_transaction)
-        raise RuntimeError("sending broke")
+    def failing(self, conn, now, **kwargs):
+        passes.append(
+            (threading.current_thread() is test_thread, conn is s.conn, conn.in_transaction)
+        )
+        if len(passes) == 1:
+            raise RuntimeError("smtp said: password=app-password-123")
+        return 0
 
-    monkeypatch.setattr(alerts, "send_pending", failing)
+    monkeypatch.setattr(alerts.Outbox, "send_pending", failing)
     s.tick()
-    assert in_transaction == [False]
     assert state_of(home, "a") == "running" and answer(home, asked) == ("done", None)
-    assert "sending broke" in log_of(home) and scheduler_beat(home) is not None
+    assert s.wait_for_mail(10)
+    log = log_of(home)
+    assert "could not send the alerts (RuntimeError)" in log
+    assert "app-password-123" not in log and "Traceback" not in log
+    assert s.wait_for_mail(10)  # it went on
+    assert len(passes) >= 2 and set(passes) == {(False, False, False)}
 
 
 def test_a_check_that_cannot_start_counts_as_not_yet(home):
@@ -1013,6 +1106,61 @@ def test_a_check_that_cannot_start_counts_as_not_yet(home):
     pass_time(s, clk, 60)  # asked again at 08:01
     assert state_of(home, "a") == "waiting_check"
     assert log_of(home).count("the folder does not exist") == 2
+
+
+def test_a_check_that_passed_before_its_deadline_runs_the_job(home, monkeypatch):
+    """The check ends with code 0 a moment before its time is up, and the first tick to read it
+    comes at that time: it counts by when it ended, so the job runs, and nobody is told it was
+    skipped."""
+    clk = FakeClock(local(8))
+    checks = pretend_checks(monkeypatch)
+    started: list[int] = []
+    ready = Check("ready", every_s=60, up_to_s=30, then="skip")  # its time is up at 8:00:30
+    a = job("a", command="x", start=at("08:00"), waits_for=ready)
+    s = scheduler_with(home, a, clock=clk, spawn=recording_spawn(started))
+    s.tick()  # 8:00:00: asks the check
+    clk.advance(seconds=15)
+    s.tick()  # it is still going
+    [check] = checks
+    check.end = (0, local(8, 0, 29))
+    clk.advance(seconds=15)
+    s.tick()  # 8:00:30
+    assert started == [latest(home, "a").id]
+    assert state_of(home, "a") == "running"
+    assert "check" not in alert_kinds(home)
+
+
+def test_a_check_that_passed_after_its_deadline_does_not_run_a_skip_job(home, monkeypatch):
+    """A tick decides before the check's time is up, then is held up (here b's runner takes a
+    minute to start) while the check ends with code 0, 30 seconds after its time was up. It
+    counts by when it ended: too late, so the job is skipped, as its check says."""
+    clk = FakeClock(local(8))
+    checks = pretend_checks(monkeypatch)
+    started: list[int] = []
+
+    def slow(args: Sequence[str], log: Path) -> proc.Spawned:
+        started.append(int(args[-1]))
+        clk.advance(seconds=61)
+        for check in checks:
+            check.end = (0, local(8, 1))
+        return proc.Spawned(1, True)
+
+    ready = Check("ready", every_s=60, up_to_s=30, then="skip")  # its time is up at 8:00:30
+    s = scheduler_with(
+        home,
+        job("a", command="x", start=at("08:00"), waits_for=ready),
+        job("b", command="x", start=at("08:00")),
+        clock=clk,
+        spawn=slow,
+    )
+    s.tick()  # 8:00:00: asks a's check, then starts b's runner, which takes until 8:01:01
+    [check] = checks
+    assert check.end == (0, local(8, 1)) and started == [latest(home, "b").id]
+    s.tick()  # 8:01:01
+    run = latest(home, "a")
+    assert (run.state, run.reason) == ("skipped", "its check did not pass in time")
+    assert started == [latest(home, "b").id]
+    assert "check" in alert_kinds(home)
 
 
 def test_a_runner_that_could_not_start_is_handled_by_the_rules(home, fake_keyring: FakeKeyring):
@@ -1357,19 +1505,93 @@ def test_mail_that_fails_slowly_costs_one_try_every_five_minutes(home, monkeypat
         clk.advance(seconds=30)  # a mail server whose packets are dropped: the 30 s timeout
         raise TimeoutError("timed out")
 
-    real = alerts.send_pending
+    real = alerts.Outbox.send_pending
     monkeypatch.setattr(
-        alerts, "send_pending", lambda c, now, **kw: real(c, now, send=dropped, **kw)
+        alerts.Outbox,
+        "send_pending",
+        lambda self, c, now, **kw: real(self, c, now, send=dropped, **kw),
     )
     s.tick()
+    assert s.wait_for_mail(10)
     assert tried == ["subject 0"]
     next_tries = {row[0] for row in conn.execute("SELECT next_try_at FROM alerts")}
     assert next_tries == {to_text(local(8, 5, 30))}  # five minutes after the failure
     pass_time(s, clk, 295)
+    assert s.wait_for_mail(10)
     assert tried == ["subject 0"]
     pass_time(s, clk, 5)
+    assert s.wait_for_mail(10)
     assert tried == ["subject 0", "subject 1"]  # the one that failed drops behind
     conn.close()
+
+
+def test_a_slow_mail_server_does_not_delay_a_start(home, fake_keyring, monkeypatch):
+    clk = WatchedClock(local(7, 59, 58))
+    server = SlowSMTP(clk, seconds=40)  # its STARTTLS answers at 8:00:38
+    monkeypatch.setattr("smtplib.SMTP", server.factory)
+    started: list[int] = []
+    s = scheduler_with(
+        home, job("a", command="x", start=at("08:00")), clock=clk, spawn=recording_spawn(started)
+    )
+    save_mail_settings(home)
+    conn = db.connect(home)
+    alerts.record(conn, "failed", None, "old", "cats-eye: Old failed", "body", clk.now())
+    s.tick()  # 7:59:58: the alert is to be sent
+    assert server.began.wait(10)
+    clk.advance(seconds=2)
+    s.tick()  # 8:00:00: the server has not answered yet
+    run = latest(home, "a")
+    assert (run.state, run.started_at) == (RunState.RUNNING, local(8)) and started == [run.id]
+    for _ in range(38):
+        beat = store.heartbeat(conn, "scheduler")
+        assert beat is not None and scheduler.heartbeat_is_fresh(beat.beat_at, clk.now())
+        clk.advance(seconds=1)
+        s.tick()
+    assert s.wait_for_mail(10)
+    assert server.calls == ["starttls", "login alerts@example.com", "send_message", "quit"]
+    assert alerts.waiting(conn) == (0, None)
+    conn.close()
+
+
+def test_an_alert_recorded_just_before_closing_is_sent_by_that_scheduler(
+    home, fake_keyring, monkeypatch
+):
+    """The last tick before a restart recorded an alert, and the mail thread had not looked yet
+    when the scheduler closed: closing lets it make one last pass, so the alert goes out now and
+    does not wait for the next scheduler."""
+    server = FakeSMTP()
+    monkeypatch.setattr("smtplib.SMTP", server.factory)
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, clock=clk, spawn=fake_spawn)
+    save_mail_settings(home)
+    s.tick()
+    assert s.wait_for_mail(10)  # the thread has looked, and waits to be woken
+    conn = db.connect(home)
+    alerts.record(conn, "failed", None, "a", "cats-eye: A failed", "body", clk.now())
+    s.close()
+    assert server.calls == ["starttls", "login alerts@example.com", "send_message", "quit"]
+    assert alerts.waiting(conn) == (0, None)
+    conn.close()
+
+
+def test_closing_waits_no_longer_for_a_mail_server_that_does_not_answer(
+    home, fake_keyring, monkeypatch
+):
+    clk = WatchedClock(local(8))
+    server = SlowSMTP(clk, seconds=40)  # nobody moves the clock: it does not answer
+    monkeypatch.setattr("smtplib.SMTP", server.factory)
+    monkeypatch.setattr(scheduler, "MAIL_STOP_WAIT_S", 1)
+    s = scheduler_with(home, clock=clk, spawn=fake_spawn)
+    save_mail_settings(home)
+    conn = db.connect(home)
+    alerts.record(conn, "failed", None, "a", "cats-eye: A failed", "body", clk.now())
+    conn.close()
+    began = time.monotonic()
+    s.close()
+    assert time.monotonic() - began < 2  # the one bound, not one wait after another
+    assert server.began.is_set()
+    clk.advance(seconds=40)  # the server answers, so the thread it holds ends
+    wait_until(lambda: "quit" in server.calls)
 
 
 def test_a_request_that_breaks_the_rules_is_refused_and_the_others_go_on(home, monkeypatch):
@@ -1397,6 +1619,27 @@ def test_a_shutdown_request_is_accepted(home):
     asked = ask(home, Request("shutdown"), clk.now())
     s.tick()
     assert answer(home, asked) == ("done", None)
+
+
+def test_a_restart_sent_while_a_scheduler_starts_is_carried_out(home):
+    clk = FakeClock(local(8))
+    lock_taken = clk.now()
+    clk.advance(seconds=5)
+    asked = ask(home, Request("shutdown"), clk.now())  # after the lock, before the first read
+    s = scheduler_again(home, clock=clk, lock_taken_at=lock_taken)
+    s.tick()
+    assert answer(home, asked) == ("done", None)
+    assert s.shutdown_asked
+
+
+def test_a_shutdown_made_before_a_scheduler_took_its_lock_is_cancelled(home):
+    clk = FakeClock(local(8))
+    old = ask(home, Request("shutdown"), clk.now())
+    clk.advance(seconds=5)
+    s = scheduler_again(home, clock=clk, lock_taken_at=clk.now())
+    s.tick()
+    assert answer(home, old) == ("cancelled", None)
+    assert not s.shutdown_asked
 
 
 # ---------------------------------------------------------------- with no scheduler running
@@ -1457,3 +1700,91 @@ def test_a_time_zone_that_cannot_be_read_stops_the_scheduler(
         "Run: python -m cats_eye doctor\n"
     )
     assert err == ""
+
+
+def job_at_turn(home: Path, run: Run):
+    conn = db.connect(home)
+    try:
+        return store.job_at_turn(conn, run)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("saved_first", [False, True])
+def test_a_run_keeps_the_job_its_holds_came_from_when_the_job_is_saved_at_its_turn(
+    home, saved_first
+):
+    """A Run now and a save of the job on the page, read at one tick. Asked first, the run takes
+    its turn with the job as it was, and keeps that job, whose shares it holds, though the save
+    changes it in the same tick; asked second, it takes its turn, and keeps, the saved job."""
+    clk = FakeClock(local(8))
+    first = job("nightly-export", command="python export.py", shares=("warehouse",))
+    s = scheduler_with(home, first, clock=clk, spawn=fake_spawn)
+    then = replace(first, command="python export.py --all", shares=("warehouse", "token"))
+    run_now = Request("run_now", first.key, {"with_followers": False})
+    save = Request("save_job", first.key, {"job": rules.entry_of(then), "new": False})
+    for req in (save, run_now) if saved_first else (run_now, save):
+        ask(home, req, clk.now())
+    s.tick()
+    run = latest(home, first.key)
+    kept = job_at_turn(home, run)
+    assert run.state is RunState.RUNNING and kept is not None
+    assert (kept.command, kept.shares) == (
+        (then.command, then.shares) if saved_first else (first.command, first.shares)
+    )
+    assert run.holds == kept.shares
+
+
+def test_a_job_saved_after_its_run_took_its_turn_leaves_the_kept_job_alone(home):
+    clk = FakeClock(local(8))
+    first = job("nightly-export", command="python export.py", shares=("warehouse",))
+    s = scheduler_with(home, first, clock=clk, spawn=fake_spawn)
+    ask(home, Request("run_now", first.key, {"with_followers": False}), clk.now())
+    s.tick()
+    then = replace(first, command="python export.py --all", shares=("warehouse", "token"))
+    ask(
+        home, Request("save_job", first.key, {"job": rules.entry_of(then), "new": False}), clk.now()
+    )
+    clk.advance(seconds=1)
+    s.tick()
+    run = latest(home, first.key)
+    kept = job_at_turn(home, run)
+    assert kept is not None and (kept.command, kept.shares) == (first.command, first.shares)
+    assert run.state is RunState.RUNNING and run.holds == kept.shares
+
+
+def test_each_turn_keeps_the_job_as_it_is_then(home):
+    """A try fails with a try left; the job is saved while the run waits to try again. The retry
+    takes its turn with the saved job, and keeps it."""
+    clk = FakeClock(local(8))
+    first = job("nightly-export", command="python export.py", tries=1, retry_wait_s=60)
+    s = scheduler_with(home, first, clock=clk, spawn=fake_spawn)
+    ask(home, Request("run_now", first.key, {"with_followers": False}), clk.now())
+    s.tick()
+    runner_ends(home, first.key, clk.now(), exit_code=1)
+    then = replace(first, command="python export.py --again", shares=("warehouse",))
+    ask(
+        home, Request("save_job", first.key, {"job": rules.entry_of(then), "new": False}), clk.now()
+    )
+    pass_time(s, clk, 60)
+    run = latest(home, first.key)
+    kept = job_at_turn(home, run)
+    assert (run.state, run.tries_used, run.holds) == (RunState.RUNNING, 2, ("warehouse",))
+    assert kept is not None and kept.command == then.command
+
+
+def test_a_turn_whose_job_cannot_be_kept_is_not_given(home, monkeypatch):
+    """The job is kept in the transaction that saves the run as running: if it cannot be kept,
+    the tick is rolled back, so no runner is started for a run with no job kept."""
+    started: list[int] = []
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, job("nightly-export"), clock=clk, spawn=recording_spawn(started))
+    asked = ask(home, Request("run_now", "nightly-export", {"with_followers": False}), clk.now())
+
+    def busy(conn, run_id, a_job):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "keep_job_at_turn", busy)
+    s.tick()
+    assert started == [] and state_of(home, "nightly-export") is None
+    assert answer(home, asked) == ("new", None)

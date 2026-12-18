@@ -5,8 +5,8 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from cats_eye import forecast, rules
-from cats_eye.model import ACTIVE, Check, Every, Job, Run, RunState
+from cats_eye import db, forecast, rules, store
+from cats_eye.model import ACTIVE, Check, Every, Job, Run, RunState, State
 from tests.builders import LA, World, after, at, every, job, local
 
 # ---------------------------------------------------------------- usual length
@@ -265,6 +265,63 @@ def test_a_run_past_its_time_limit_times_out_in_the_plan():
     assert [(i.job_key, i.state, i.start, i.end, i.note) for i in items] == expected
     planned = [(i.job_key, i.start, i.end) for i in items if i.start]
     assert planned == live_the_day(w, usual, until=local(23, 59))
+
+
+def test_a_job_with_no_usual_length_is_planned_to_end_by_its_time_limit():
+    w = World(
+        job("a", start=at("08:00"), shares=("warehouse",), too_long_s=3600),
+        job("b", start=every("30m", start="08:30"), shares=("warehouse",)),
+        start=local(7),
+    )
+    usual = {"a": None, "b": 60}
+    items = forecast.plan(w.state, local(7), local(11), LA, usual)
+    a = [i for i in items if i.job_key == "a"]
+    assert [(i.start, i.end, i.note) for i in a] == [(local(8), local(9), "no estimate yet")]
+    b = [i for i in items if i.job_key == "b"]
+    # B's 8:30 run waits for A and starts when A ends at 9:00, so the rules skip B's 9:00 slot,
+    # which finds it still busy (as with a known length). Nothing later is skipped: A is not
+    # planned to run all day.
+    assert [(i.state, i.slot) for i in b if i.state == "skipped"] == [("skipped", local(9))]
+    assert {i.start for i in b if i.state == "planned"} >= {local(9), local(9, 30), local(10)}
+
+
+def test_the_jobs_after_a_job_with_only_a_time_limit_are_not_planned_as_skipped():
+    """With no usual length, A is planned to end at its limit as a run ends in the plan, with its
+    expected exit code: the scheduler does not know A will time out, so neither does the plan.
+    The jobs after it show the latest time they can start."""
+    w = World(
+        job("a", start=at("08:00"), too_long_s=3600),
+        job("b", start=after("a")),
+        job("c", start=after("b")),
+        start=local(7),
+    )
+    usual = {"a": None, "b": 10 * MIN, "c": 10 * MIN}
+    items = forecast.plan(w.state, local(7), local(23, 59), LA, usual)
+    assert [(i.job_key, i.state, i.start, i.end, i.note) for i in items] == [
+        ("a", "planned", local(8), local(9), "no estimate yet"),
+        ("b", "planned", local(9), local(9, 10), ""),
+        ("c", "planned", local(9, 10), local(9, 20), ""),
+    ]
+
+
+@pytest.mark.parametrize("now", [local(7), local(8, 1)], ids=["before it starts", "while it runs"])
+def test_a_job_with_only_a_time_limit_has_its_own_later_runs_planned(now):
+    """Note 6.3: the plan does not skip a later run of a job only because an earlier run of the
+    same job has no length to go on, even when that run is planned to end at its time limit."""
+    w = World(job("vendor", start=every("15m", start="08:00"), too_long_s=3600), start=local(7))
+    w.to(now)
+    items = forecast.plan(w.state, now, local(10), LA, {"vendor": None})
+    assert [i for i in items if i.state == "skipped"] == []
+    planned = {i.due: (i.state, i.start, i.note) for i in items if i.due and i.due > local(8)}
+    for due in (local(8, 15), local(8, 30), local(8, 45), local(9, 15)):
+        assert planned[due] == ("planned", due, "no estimate yet")
+
+
+def test_a_real_try_with_no_usual_length_past_its_limit_is_not_longer_than_usual():
+    w = World(job("a", start=at("08:00"), too_long_s=3600), start=local(7))
+    w.to(local(9, 30))
+    (item,) = forecast.plan(w.state, local(9, 30), local(23, 59), LA, {"a": None})
+    assert (item.state, item.note) == ("running", "no estimate yet")
 
 
 def test_a_real_run_past_its_time_limit_times_out_in_the_plan():
@@ -688,3 +745,55 @@ def _exit_code(j: Job) -> int:
     if isinstance(j.start, Every) and j.start.until_success and j.not_yet:
         return min(j.not_yet)
     return 0
+
+
+def test_the_plan_orders_ties_by_name_as_the_scheduler_does():
+    """At one moment the rules give turns by job name, case ignored, and the plan lists ties
+    the same way. Each key sorts apart from its job's name, so an order by key would show."""
+    w = World(
+        replace(
+            job("refresh", start=at("06:00"), shares=("warehouse",)), name="Refresh dashboards"
+        ),
+        replace(job("x_build", start=at("06:00"), shares=("warehouse",)), name="build extract"),
+        replace(job("a_zeta", start=at("06:00")), name="Zeta load"),
+        replace(job("alpha", start=at("06:00")), name="alpha load"),
+        start=local(5),
+    )
+    usual = {"refresh": 600, "x_build": 600, "a_zeta": 60, "alpha": 60}
+    items = forecast.plan(w.state, local(5), local(23, 59), LA, usual)
+    starts = {i.job_key: i.start for i in items}
+    assert starts["x_build"] == local(6) and starts["refresh"] == local(6, 10)
+    assert [i.job_key for i in items if i.start == local(6)] == ["alpha", "x_build", "a_zeta"]
+    planned = [(i.job_key, i.start, i.end) for i in items if i.start]
+    assert sorted(planned) == sorted(live_the_day(w, usual, until=local(23, 59)))
+
+
+def test_a_try_that_ended_before_it_began_counts_as_zero(home):
+    # A time sync set the clock back 90 s during a successful try of a new job.
+    conn = db.connect(home)
+    with db.transaction(conn):
+        ids = store.save_state(
+            conn,
+            State({}, (), (), local(9), local(9)),
+            State(
+                {},
+                (
+                    Run(-1, "build", "schedule", local(7), RunState.SUCCEEDED, local(7)),
+                    Run(-2, "build", "schedule", local(8), RunState.SUCCEEDED, local(8)),
+                ),
+                (),
+                local(9),
+                local(9),
+            ),
+            local(9),
+        )
+    first, second = ids[-1], ids[-2]
+    for run_id, start, end in (
+        (first, local(7), local(7) - timedelta(seconds=90)),
+        (second, local(8), local(8, 1)),
+    ):
+        store.end_try(conn, store.add_try(conn, run_id, 1, start, ""), end, 0, "succeeded")
+    lengths = store.success_lengths(conn, "build")
+    assert min(lengths) == 0
+    usual = forecast.usual_length(lengths, None)
+    assert usual is not None and usual >= 0

@@ -148,7 +148,7 @@ def _serve(
         store.set_setting(conn, ENDED_AT, None)
         # This process starts now, even when an earlier one that had its process id left a beat.
         store.clear_heartbeat(conn, "dashboard")
-        store.beat(conn, "dashboard", pid, started)
+        store.beat(conn, "dashboard", pid, started, started_at=started)
         store.set_setting(conn, SERVING_PORT, str(port))
         if store.get_setting(conn, END_ASKED) not in (None, me):
             store.set_setting(conn, END_ASKED, None)  # meant for a dashboard that has gone
@@ -189,7 +189,7 @@ def _serve(
             now = clock.now()
             # Also when the clock stepped back, so a beat is never held up by it.
             if now < last_beat or now - last_beat >= timedelta(seconds=BEAT_EVERY_S):
-                _beat(conn, pid, now)
+                _beat(conn, pid, now, started)
                 last_beat = now
             loops += 1
             if not stopping and (max_loops is None or loops < max_loops):
@@ -222,12 +222,12 @@ def _serve(
     return 6 if stopped else 0
 
 
-def _beat(conn: sqlite3.Connection, pid: int, now: datetime) -> None:
+def _beat(conn: sqlite3.Connection, pid: int, now: datetime, started: datetime) -> None:
     """Beat, and unset PROBLEM in the same write: it says why no dashboard serves, and this one
     does. (A second start that found this one's heartbeat stale for a moment, as after the PC
     slept, saves one and ends.)"""
     with db.transaction(conn):
-        store.beat(conn, "dashboard", pid, now)
+        store.beat(conn, "dashboard", pid, now, started_at=started)
         store.set_setting(conn, PROBLEM, None)
 
 

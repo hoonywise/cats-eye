@@ -150,6 +150,21 @@ def test_a_vanished_runner_means_interrupted():
     assert r.state == "interrupted" and Alert("interrupted", r.id, "a") in w.effects
 
 
+def test_a_run_beat_dated_ahead_is_interrupted():
+    """The clock was set back 30 minutes after the last beat and the runner is gone: a beat dated
+    ahead of now is as stale as an old one, once the heartbeat limit has passed."""
+    w = World(job("a", start=at("08:45")), start=local(8))
+    w.to(local(8, 45))
+    w.runner_dies("a")
+    w.state = replace(
+        w.state,
+        runs=tuple(replace(r, beat_at=local(9, 15)) for r in w.state.runs),
+    )
+    w.to(local(8, 46))
+    r = w.run("a")
+    assert r.state == "interrupted" and Alert("interrupted", r.id, "a") in w.effects
+
+
 def test_run_again_if_interrupted_happens_once():
     w = World(job("a", start=at("08:45"), if_interrupted="run_again"), start=local(8))
     w.to(local(8, 45))
@@ -223,6 +238,34 @@ def test_a_run_whose_job_no_longer_has_a_check_waits_its_turn():
     w.state = replace(w.state, jobs={"refresh": replace(w.state.jobs["refresh"], waits_for=None)})
     w.to(local(8, 46))
     assert w.run("refresh").state == "running"
+
+
+def test_a_check_that_passed_before_its_time_was_up_counts_when_read_after():
+    """A check counts by when it ended: one that passed at 9:29:59, read at the 9:30 tick before
+    the time is looked at, lets the job run though its time was up at 9:30."""
+    w = World(
+        job("refresh", start=at("08:45"), waits_for=Check("ready", then="skip")), start=local(8)
+    )
+    w.to(local(9, 29))
+    waiting = w.run("refresh")
+    w.state = rules.check_result(w.state, waiting.id, True, local(9, 29, 59))
+    w.to(local(9, 30))
+    assert w.run("refresh").state == "running" and alerts(w) == []
+
+
+@pytest.mark.parametrize("ended_at", [local(9, 30), local(9, 30, 30)])
+def test_a_check_that_passed_once_its_time_was_up_does_not_count(ended_at):
+    """Its time was up at 9:30: a check that passed then or later is too late, even when it is
+    read before the 9:30 tick, so the job is skipped as its check says."""
+    w = World(
+        job("refresh", start=at("08:45"), waits_for=Check("ready", then="skip")), start=local(8)
+    )
+    w.to(local(9, 29))
+    waiting = w.run("refresh")
+    assert rules.check_result(w.state, waiting.id, True, ended_at) == w.state
+    w.to(local(9, 31))
+    r = w.run("refresh")
+    assert (r.state, r.reason) == ("skipped", "its check did not pass in time")
 
 
 # ---------------------------------------------------------------- turns, beyond the brief
@@ -687,3 +730,15 @@ def test_next_time_is_the_heartbeat_and_the_first_minute_after_waking():
     w.runner_dies("a")
     w.down_until(local(10, 45))
     assert rules.next_time(w.state, w.now, LA) == local(10, 46)
+
+
+def test_turns_at_the_same_moment_go_alphabetically_ignoring_case():
+    w = World(
+        replace(
+            job("refresh", start=at("06:00"), shares=("warehouse",)), name="Refresh dashboards"
+        ),
+        replace(job("build", start=at("06:00"), shares=("warehouse",)), name="build extract"),
+        start=local(5),
+    )
+    w.to(local(6))
+    assert w.states() == {"build": "running", "refresh": "waiting_turn"}

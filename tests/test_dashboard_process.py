@@ -316,7 +316,13 @@ def test_a_port_in_use_is_found_even_where_the_server_would_share_it(
 def test_a_second_dashboard_says_one_is_running(home, capsys: pytest.CaptureFixture[str]):
     clk = FakeClock(START)
     with closing(db.connect(home)) as conn:
-        store.beat(conn, "dashboard", os.getpid() + 1, clk.now() - timedelta(seconds=4))
+        store.beat(
+            conn,
+            "dashboard",
+            os.getpid() + 1,
+            clk.now() - timedelta(seconds=4),
+            started_at=clk.now() - timedelta(seconds=4),
+        )
     port = free_port()
     with socket.create_server(("127.0.0.1", port)):
         assert run_once(home, clk, port=port, max_loops=1) == 3
@@ -332,7 +338,13 @@ def test_a_second_dashboard_on_another_port_is_refused(
     clk = FakeClock(START)
     other = os.getpid() + 1
     with closing(db.connect(home)) as conn:
-        store.beat(conn, "dashboard", other, clk.now() - timedelta(seconds=4))
+        store.beat(
+            conn,
+            "dashboard",
+            other,
+            clk.now() - timedelta(seconds=4),
+            started_at=clk.now() - timedelta(seconds=4),
+        )
         before = store.heartbeat(conn, "dashboard")
     assert before is not None
     save_setting(home, END_ASKED, asked_to_end(before))
@@ -355,7 +367,7 @@ def test_a_dashboard_that_started_since_the_check_is_not_a_problem(
 
     def another_starts_first(port: int) -> None:
         with closing(db.connect(home)) as conn:
-            store.beat(conn, "dashboard", os.getpid() + 1, clk.now())
+            store.beat(conn, "dashboard", os.getpid() + 1, clk.now(), started_at=clk.now())
         real(port)
 
     monkeypatch.setattr(process, "_refuse_if_taken", another_starts_first)
@@ -408,7 +420,13 @@ def test_waitress_s_own_log_lines_reach_the_dashboard_log(home):
 def test_a_port_in_use_with_a_silent_dashboard_is_a_problem(home):
     clk = FakeClock(START)
     with closing(db.connect(home)) as conn:
-        store.beat(conn, "dashboard", os.getpid() + 1, clk.now() - timedelta(minutes=2))
+        store.beat(
+            conn,
+            "dashboard",
+            os.getpid() + 1,
+            clk.now() - timedelta(minutes=2),
+            started_at=clk.now() - timedelta(minutes=2),
+        )
     port = free_port()
     with socket.create_server(("127.0.0.1", port)):
         assert run_once(home, clk, port=port, max_loops=1) == 5

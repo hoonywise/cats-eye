@@ -9,6 +9,7 @@ from typing import IO, Any
 import pytest
 
 from cats_eye import proc
+from cats_eye.clock import FakeClock, utc
 from tests.helpers import SCRIPTS, is_alive, script, wait_until
 
 PY = f'"{sys.executable}"'
@@ -38,6 +39,15 @@ def lock_soon(path: Path) -> proc.Lock:
 
     wait_until(taken)
     return got[0]
+
+
+def end_if_alive(pid: int) -> None:
+    """End the process pid if it is still running: what a failed test left behind."""
+    if is_alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass  # it ended meanwhile
 
 
 def test_output_goes_to_the_file(tmp_path: Path):
@@ -270,12 +280,323 @@ def test_on_windows_the_job_object_alone_ends_the_whole_tree(
         child.kill_tree()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="job objects exist on Windows only")
+def test_a_command_ends_when_its_runner_dies(tmp_path: Path):
+    pidfile = tmp_path / "program.pid"
+    command = script("write_pid_then_sleep.py", pidfile, 3600)
+    with subprocess.Popen(
+        [sys.executable, str(SCRIPTS / "start_and_wait.py"), command, str(tmp_path / "out.log")],
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as runner:
+        assert runner.stdout is not None
+        # Everything is inside the try: a failure anywhere must end the runner, or leaving the
+        # block waits for it, and it sleeps an hour.
+        program: int | None = None
+        try:
+            holder = int(runner.stdout.readline())  # printed once the command is started
+            wait_until(pidfile.exists)
+            program = started = int(pidfile.read_text())
+            os.kill(holder, signal.SIGTERM)  # on Windows it is ended at once, as Task Manager does
+            wait_until(lambda: not is_alive(started), seconds=5)
+        finally:
+            runner.kill()
+            if program is None and pidfile.exists():  # written whole (write_pid_then_sleep.py)
+                program = int(pidfile.read_text())
+            if program is not None:
+                end_if_alive(program)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="job objects exist on Windows only")
+def test_a_program_a_batch_file_starts_at_once_is_inside_the_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    assert sys.platform == "win32"  # tells type checkers the Windows-only names below exist
+    assign = proc._kernel32.AssignProcessToJobObject
+
+    def assign_late(job: int, process: int) -> int:
+        time.sleep(0.2)  # a busy PC can take this long between the start and the job
+        return assign(job, process)
+
+    monkeypatch.setattr(proc._kernel32, "AssignProcessToJobObject", assign_late)
+
+    def stop_one(n: int) -> None:
+        pidfile = tmp_path / f"program-{n}.pid"
+        batch = tmp_path / f"job-{n}.bat"
+        batch.write_text(f"{script('write_pid_then_sleep.py', pidfile, 60)}\r\n")
+        child = proc.Child.start(
+            f'"{batch}"', cwd=str(tmp_path), env=os.environ, output=tmp_path / "out.log"
+        )
+        program = None
+        try:
+            wait_until(pidfile.exists)
+            program = running = int(pidfile.read_text())
+            child.kill_tree()  # as Stop and the time limit do
+            try:  # the job is empty at once; tasklist can list the program a moment longer
+                wait_until(lambda: not is_alive(running), seconds=5)
+            except AssertionError:
+                raise AssertionError(
+                    f"try {n}: the batch file's program is still running"
+                ) from None
+        finally:
+            child.kill_tree()
+            if program is not None:
+                end_if_alive(program)
+
+    for n in range(20):
+        stop_one(n)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="job objects exist on Windows only")
+def test_on_windows_what_a_command_left_running_ends_once_its_child_is_let_go(tmp_path: Path):
+    pidfile = tmp_path / "left.pid"
+    leave = (
+        "import subprocess, sys; subprocess.Popen("
+        f"[sys.executable, {str(SCRIPTS / 'write_pid_then_sleep.py')!r}, {str(pidfile)!r}, '60'])"
+    )
+    held = [
+        proc.Child.start(
+            [sys.executable, "-c", leave],
+            cwd=str(tmp_path),
+            env=os.environ,
+            output=tmp_path / "o.log",
+        )
+    ]
+    left: int | None = None
+    try:  # everything is inside: a failure anywhere must not leave the program running
+        wait_until(pidfile.exists)
+        left = program = int(pidfile.read_text())
+        wait_until(lambda: held[0].poll() == 0)
+        assert is_alive(program)  # the command ended by itself and left this program running
+        held.clear()  # let go, as a runner does when it ends
+        wait_until(lambda: not is_alive(program), seconds=5)
+    finally:
+        held.clear()
+        if left is None and pidfile.exists():  # written whole (write_pid_then_sleep.py)
+            left = int(pidfile.read_text())
+        if left is not None:
+            end_if_alive(left)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="job objects exist on Windows only")
+def test_on_windows_no_other_process_is_handed_the_job(tmp_path: Path):
+    """A process handed the job would keep it open, and the command running, after its own
+    holder had ended."""
+    assert sys.platform == "win32"  # tells type checkers the Windows-only names below exist
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetHandleInformation.argtypes = (wintypes.HANDLE, wintypes.LPDWORD)
+    kernel32.GetHandleInformation.restype = wintypes.BOOL
+    handle_flag_inherit = 0x1
+    child = proc.Child.start(
+        script("sleep_then_exit.py", 60, 0),
+        cwd=str(tmp_path),
+        env=os.environ,
+        output=tmp_path / "out.log",
+    )
+    try:
+        assert child._job is not None
+        flags = wintypes.DWORD()
+        assert kernel32.GetHandleInformation(child._job, ctypes.byref(flags))
+        assert not flags.value & handle_flag_inherit
+    finally:
+        child.kill_tree()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="job objects exist on Windows only")
+@pytest.mark.parametrize("refused", ["CreateJobObjectW", "AssignProcessToJobObject"])
+def test_on_windows_a_command_windows_will_not_put_in_a_job_still_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refused: str
+):
+    assert sys.platform == "win32"  # tells type checkers the Windows-only names below exist
+    monkeypatch.setattr(proc._kernel32, refused, lambda *args: 0)
+    out = tmp_path / "out.log"
+    child = proc.Child.start(
+        [sys.executable, "-c", "print('ran')"], cwd=str(tmp_path), env=os.environ, output=out
+    )
+    assert child._job is None  # kill_tree falls back to taskkill
+    wait_until(lambda: child.poll() is not None)
+    assert child.poll() == 0 and b"ran" in out.read_bytes()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="job objects exist on Windows only")
+@pytest.mark.parametrize(
+    ("refused", "failed"), [("Thread32First", 0), ("ResumeThread", 0xFFFFFFFF)]
+)
+def test_on_windows_a_command_that_cannot_be_let_run_is_ended_with_a_plain_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refused: str, failed: int
+):
+    assert sys.platform == "win32"  # tells type checkers the Windows-only names below exist
+    import ctypes
+
+    access_denied = 5
+
+    def refuse(*args: object) -> int:
+        ctypes.set_last_error(access_denied)
+        return failed
+
+    if refused == "Thread32First":
+        why = "its first thread was not found"
+    else:
+        why = ctypes.FormatError(access_denied).rstrip(".")  # "Access is denied", in any language
+    real_popen = subprocess.Popen
+    started: list[subprocess.Popen[Any]] = []
+
+    def popen_and_remember(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+        started.append(real_popen(*args, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(proc._kernel32, refused, refuse)
+    monkeypatch.setattr(subprocess, "Popen", popen_and_remember)
+    with pytest.raises(proc.CannotStart) as caught:
+        proc.Child.start(
+            script("sleep_then_exit.py", 60, 0),
+            cwd=str(tmp_path),
+            env=os.environ,
+            output=tmp_path / "out.log",
+        )
+    assert str(caught.value) == (
+        f"it could not be started: it was created, but Windows would not let it run ({why})"
+    )
+    assert len(started) == 1 and started[0].poll() is not None  # not left waiting
+
+
+class _FakeThreadWalk:
+    """The thread snapshot as Windows might give it for a command started suspended: a thread
+    that is not suspended (one security software put into the new process, say) listed first,
+    under the command's process id, before the real ones. Opening it gives a pretend handle,
+    which resuming leaves as it was (0: it was not suspended) and closing lets go of."""
+
+    THREAD = 0xFFFFFFF0
+    HANDLE = 0x7FFF0001
+    NAMES = ("Thread32First", "Thread32Next", "OpenThread", "ResumeThread", "CloseHandle")
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, started: list[subprocess.Popen[Any]]):
+        self.started = started
+        self.pretended = False
+        self.real: dict[str, Any] = {}
+        assert sys.platform == "win32"  # tells type checkers the Windows-only names below exist
+        for name in self.NAMES:
+            self.real[name] = getattr(proc._kernel32, name)
+            monkeypatch.setattr(proc._kernel32, name, getattr(self, name))
+
+    def Thread32First(self, snapshot: int, entry: Any) -> int:
+        self.pretended = True
+        entry._obj.th32OwnerProcessID = self.started[-1].pid
+        entry._obj.th32ThreadID = self.THREAD
+        return 1
+
+    def Thread32Next(self, snapshot: int, entry: Any) -> int:
+        if self.pretended:  # the real walk starts after the pretend thread
+            self.pretended = False
+            return self.real["Thread32First"](snapshot, entry)
+        return self.real["Thread32Next"](snapshot, entry)
+
+    def OpenThread(self, access: int, inherit: bool, thread: int) -> int:
+        if thread == self.THREAD:
+            return self.HANDLE
+        return self.real["OpenThread"](access, inherit, thread)
+
+    def ResumeThread(self, thread: int) -> int:
+        return 0 if thread == self.HANDLE else self.real["ResumeThread"](thread)
+
+    def CloseHandle(self, handle: int) -> int:
+        return 1 if handle == self.HANDLE else self.real["CloseHandle"](handle)
+
+
+def _remembering_popen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[subprocess.Popen[Any]]:
+    """Each Popen started from now on, in order."""
+    real_popen = subprocess.Popen
+    started: list[subprocess.Popen[Any]] = []
+
+    def popen_and_remember(*args: Any, **kwargs: Any) -> subprocess.Popen[Any]:
+        started.append(real_popen(*args, **kwargs))
+        return started[-1]
+
+    monkeypatch.setattr(subprocess, "Popen", popen_and_remember)
+    return started
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="job objects exist on Windows only")
+def test_on_windows_a_command_runs_when_another_thread_is_listed_before_its_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    started = _remembering_popen(monkeypatch)
+    _FakeThreadWalk(monkeypatch, started)
+    out = tmp_path / "out.log"
+    child = proc.Child.start(
+        [sys.executable, "-c", "print('ran')"], cwd=str(tmp_path), env=os.environ, output=out
+    )
+    try:
+        wait_until(lambda: child.poll() is not None)  # never, were it left suspended
+        assert child.poll() == 0 and b"ran" in out.read_bytes()
+    finally:
+        child.kill_tree()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="job objects exist on Windows only")
+def test_on_windows_a_command_none_of_whose_threads_was_suspended_is_ended(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    assert sys.platform == "win32"  # tells type checkers the Windows-only names below exist
+    started = _remembering_popen(monkeypatch)
+    monkeypatch.setattr(proc._kernel32, "ResumeThread", lambda thread: 0)  # none was suspended
+    with pytest.raises(proc.CannotStart) as caught:
+        proc.Child.start(
+            script("sleep_then_exit.py", 60, 0),
+            cwd=str(tmp_path),
+            env=os.environ,
+            output=tmp_path / "out.log",
+        )
+    assert str(caught.value) == (
+        "it could not be started: it was created, but Windows would not let it run "
+        "(none of its threads was waiting to run)"
+    )
+    assert len(started) == 1 and started[0].poll() is not None  # not left waiting
+
+
 def test_poll_gives_the_exit_code(tmp_path: Path):
     child = proc.Child.start(
         script("exit_with.py", 3), cwd=str(tmp_path), env=os.environ, output=tmp_path / "out.log"
     )
     wait_until(lambda: child.poll() is not None)
     assert child.poll() == 3
+
+
+def test_a_child_given_a_clock_notes_when_it_ended(tmp_path: Path):
+    """By that clock, as it ends: the moment stays the same however late it is asked for."""
+    clk = FakeClock(utc(2026, 12, 9, 8))
+    child = proc.Child.start(
+        script("exit_with.py", 3),
+        cwd=str(tmp_path),
+        env=os.environ,
+        output=tmp_path / "out.log",
+        clock=clk.now,
+    )
+    wait_until(lambda: child.ended() is not None)
+    clk.advance(minutes=5)
+    assert child.ended() == (3, utc(2026, 12, 9, 8))
+
+
+def test_a_child_is_not_ended_while_it_is_going(tmp_path: Path):
+    pidfile = tmp_path / "check.pid"
+    child = proc.Child.start(
+        script("write_pid_then_sleep.py", pidfile, 3600),
+        cwd=str(tmp_path),
+        env=os.environ,
+        output=tmp_path / "out.log",
+        clock=FakeClock(utc(2026, 12, 9, 8)).now,
+    )
+    try:
+        wait_until(pidfile.exists)
+        assert child.ended() is None
+    finally:
+        child.kill_tree()
+    wait_until(lambda: child.ended() is not None)
 
 
 def test_the_command_runs_in_its_folder_with_its_environment(tmp_path: Path):

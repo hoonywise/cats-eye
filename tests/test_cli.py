@@ -94,7 +94,7 @@ def test_port_names_the_port_the_running_dashboard_is_on(home: Path):
     with closing(db.connect(home)) as conn:  # a dashboard on 2287, and `port 8080` since
         store.set_setting(conn, dashboard.PORT_SETTING, "8080")
         store.set_setting(conn, dashboard.SERVING_PORT, "2287")
-        store.beat(conn, "dashboard", 4343, nine)
+        store.beat(conn, "dashboard", 4343, nine, started_at=nine)
     assert run_cli(home, "port", clk=clock.FakeClock(nine)) == (
         0,
         "The dashboard is at http://127.0.0.1:2287. It will be at http://127.0.0.1:8080 once it "
@@ -166,9 +166,11 @@ DASHBOARD_REFUSED = (
 )
 
 
-def beat(home: Path, part: str, when: datetime, pid: int = 1) -> None:
+def beat(
+    home: Path, part: str, when: datetime, pid: int = 1, started: datetime | None = None
+) -> None:
     with closing(db.connect(home)) as conn:
-        store.beat(conn, part, pid, when)
+        store.beat(conn, part, pid, when, started_at=started or when)
 
 
 def end_asked(home: Path) -> str | None:
@@ -186,8 +188,7 @@ def a_dashboard_that_ends_when_asked(home: Path) -> Iterator[list[str]]:
     """A running dashboard, stood in for by a thread: it started at 8:30 and beat at 9:00 as
     process DASHBOARD_PID. As soon as END_ASKED is set it does what a dashboard asked to end
     does: it removes its heartbeat and END_ASKED. Yields the END_ASKED values it saw."""
-    beat(home, "dashboard", local(8, 30), DASHBOARD_PID)
-    beat(home, "dashboard", NINE, DASHBOARD_PID)
+    beat(home, "dashboard", NINE, DASHBOARD_PID, started=local(8, 30))
     seen: list[str] = []
     finished = threading.Event()
 
@@ -245,7 +246,7 @@ def test_restart_dashboard_sees_it_stop_when_another_starts_at_once(home: Path):
                     with db.transaction(conn):
                         store.clear_heartbeat(conn, "dashboard")
                         store.set_setting(conn, dashboard.END_ASKED, None)
-                        store.beat(conn, "dashboard", 5555, NINE)
+                        store.beat(conn, "dashboard", 5555, NINE, started_at=NINE)
                     return
 
     thread = threading.Thread(target=replaced)
@@ -356,3 +357,35 @@ def test_restart_names_only_what_it_can_restart(home: Path, capsys: pytest.Captu
         restart(home, "runner")
     assert stop.value.code == 2
     assert "invalid choice" in capsys.readouterr().err
+
+
+def test_a_keepalive_beat_dated_ahead_counts_as_silent(home: Path):
+    """The PC clock was 3 hours fast when the keep-alive last checked in, then set right: the
+    beat is dated ahead of now, so it says nothing about the keep-alive working now."""
+    beat(home, "keeper", NINE + timedelta(hours=3))
+    beat(home, "dashboard", NINE, DASHBOARD_PID)
+    assert restart(home, "dashboard") == (1, DASHBOARD_REFUSED)
+    assert end_asked(home) is None
+
+
+@pytest.mark.parametrize(
+    ("minutes", "allowed", "level"), [(5, True, "ok"), (12, False, "warn"), (25, False, "fail")]
+)
+def test_restart_and_doctor_agree_on_a_quiet_keep_alive(
+    home: Path,
+    fake_keyring,  # type: ignore[no-untyped-def]
+    minutes: int,
+    allowed: bool,
+    level: str,
+):
+    from cats_eye import doctor
+
+    beat(home, "keeper", NINE - timedelta(minutes=minutes))
+    with a_dashboard_that_ends_when_asked(home):  # when allowed, it ends at once
+        said = restart(home, "dashboard")
+    assert said == ((0, DASHBOARD_STOPPING) if allowed else (1, DASHBOARD_REFUSED))
+    results = doctor.checks(home, clock.FakeClock(NINE))
+    (keeper,) = [r for r in results if r.text.startswith("Keep-alive:")]
+    assert keeper.level == level
+    if level == "warn":
+        assert "restart will be refused" in keeper.text

@@ -6,8 +6,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 
-from cats_eye import alerts, durations, forecast, rules, sql_launch, store, times
-from cats_eye.clock import show, show_time
+from cats_eye import alerts, durations, forecast, mail, rules, sql_launch, store, times
+from cats_eye.clock import from_text, show, show_day, show_time
 from cats_eye.jobsfile import DAY_NAMES
 from cats_eye.keeper import PROBLEM as KEEPER_PROBLEM
 from cats_eye.model import (
@@ -29,6 +29,9 @@ from cats_eye.stored_secrets import FILE, NONE, UNKNOWN
 
 NO_ESTIMATE = "no estimate yet"
 NO_JOBS = "No jobs are loaded."
+CARRIED_STATES = frozenset(
+    {RunState.FAILED, RunState.TIMED_OUT, RunState.INTERRUPTED, RunState.MISSED}
+)
 PLAN_FAILED = "The plan for the rest of the day could not be worked out."
 
 _WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
@@ -108,8 +111,17 @@ def scheduler_is_running(conn: sqlite3.Connection, now: datetime) -> bool:
     return beat is not None and heartbeat_is_fresh(beat.beat_at, now)
 
 
-def header(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> list[str]:
-    """The date and the counts; then, only when true, what needs attention."""
+def header(
+    conn: sqlite3.Connection,
+    now: datetime,
+    tz: tzinfo,
+    *,
+    carried: Sequence[tuple[Run, str]] | None = None,
+) -> list[str]:
+    """The date and the counts; then, only when true, what needs attention. A run due on an
+    earlier day that ended today in a state that needs attention is named: those in `carried`,
+    worked out here (`carried_over`) when it is None; the dashboard gives them, none for its
+    page of an earlier day."""
     local = now.astimezone(tz)
     running, waiting = counts(store.load_state(conn, now).runs)
     day = f"{_WEEKDAYS[local.weekday()]}, {_MONTHS[local.month - 1]} {local.day}"
@@ -123,11 +135,56 @@ def header(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> list[str]:
         lines.append(_sentence(f"The keep-alive reported a problem: {problem}"))
     if store.get_setting(conn, KEEPALIVE_PROBLEM) is not None:
         lines.append("The keep-alive has stopped checking in.")
+    refused = store.get_setting(conn, mail.REFUSED)
+    if refused is not None:
+        at = store.get_setting(conn, mail.REFUSED_AT)
+        when = f" at {_moment(from_text(at), now, tz)}" if at else ""  # it may be days old
+        lines.append(
+            f"The mail server refused alerts to {refused}{when}. "
+            "Check the address: python -m cats_eye mail set"
+        )
     unsent, error = alerts.waiting(conn)
     if unsent:
         lines.append(_sentence(alerts.unsent_sentence(unsent, error)))
+    if carried is None:
+        carried = carried_over(conn, now, tz)
+    lines.extend(carried_notice(run, name, tz) for run, name in carried)
     lines.extend(sentence for _, sentence in secret_notices(conn, tz))
     return lines
+
+
+def carried_over(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> list[tuple[Run, str]]:
+    """(run, job name) for each job whose run that ended last today was due on an earlier day
+    and needs attention: failed, timed out, interrupted or missed (the rules end a missed run
+    as they make it). A run belongs to the day it is due, so today's timeline does not list it;
+    today's eye and notices still weigh it. Any run of the job that ended after it today, due
+    on whichever day, settles it, and none that ended before it does. By job name."""
+    day_start, day_end = times.day_bounds(times.local_day(now, tz), tz)
+    last: dict[str, Run] = {}
+    for run in store.runs_ended_between(conn, day_start, day_end):  # by end: the last stays
+        last[run.job_key] = run
+    name = _Names(conn)
+    return sorted(
+        (
+            (run, name(run.job_key))
+            for run in last.values()
+            if run.due_at < day_start and run.state in CARRIED_STATES
+        ),
+        key=lambda p: p[1],
+    )
+
+
+def carried_notice(run: Run, job: str, tz: tzinfo) -> str:
+    """The notice for a carried run, a sentence: `Nightly build (due yesterday) failed at 12:40
+    AM.` A missed run gives no time, since it ended only when cats-eye saw it was missed:
+    `Nightly export (due yesterday) was missed.`"""
+    assert run.ended_at is not None
+    ended = run.ended_at.astimezone(tz).date()
+    due = run.due_at.astimezone(tz).date()
+    when = "yesterday" if due == ended - timedelta(days=1) else show_day(due)
+    if run.state is RunState.MISSED:
+        return f"{job} (due {when}) was missed."
+    return _sentence(f"{job} (due {when}) {WORDS[run.state]} at {show_time(run.ended_at, tz)}")
 
 
 def secret_notices(conn: sqlite3.Connection, tz: tzinfo) -> list[tuple[str, str]]:
@@ -211,7 +268,7 @@ def _shown(
     runs = {run.id: run for run in state.runs}
     for item in plan:
         job = name(item.job_key)
-        moment, row = _plan_row(item, job, tz)
+        moment, row = _plan_row(item, job, tz, day)
         run = None if item.run_id is None else runs.get(item.run_id)
         found.append(Entry(item.job_key, job, moment, row, run, item))
     return Shown(_in_order(found, now), plan_failed=False)
@@ -283,7 +340,7 @@ def run_words(run: Run) -> str:
         return f"{words}: {run.reason}" if run.reason else words
     if run.ended_at is None:
         return words
-    length = durations.show(max(0, int((run.ended_at - run.started_at).total_seconds())))
+    length = durations.show(durations.between(run.started_at, run.ended_at))
     return f"{words} ({length})"
 
 
@@ -296,7 +353,9 @@ def _ended_row(run: Run, job: str, tz: tzinfo) -> tuple[datetime | None, Row]:
     return run.started_at, Row(span, job, run_words(run))
 
 
-def _plan_row(item: forecast.PlanItem, job: str, tz: tzinfo) -> tuple[datetime | None, Row]:
+def _plan_row(
+    item: forecast.PlanItem, job: str, tz: tzinfo, day: date
+) -> tuple[datetime | None, Row]:
     ends = f"ends about {show_time(item.end, tz)}" if item.end else ""
     match item.state:
         case RunState.RUNNING.value:
@@ -322,7 +381,18 @@ def _plan_row(item: forecast.PlanItem, job: str, tz: tzinfo) -> tuple[datetime |
         case _:  # it ends in the plan without starting
             words = WORDS[RunState(item.state)]
             what, moment = (f"{words}: {item.note}" if item.note else words), item.due
-    return moment, Row("" if moment is None else show_time(moment, tz), job, what)
+    return moment, Row("" if moment is None else _time_on(moment, day, tz), job, what)
+
+
+def _time_on(moment: datetime, day: date, tz: tzinfo) -> str:
+    """The time of day when `moment` falls on `day`; else with its day: "yesterday, 11:00 PM",
+    or the date as `show` writes it when it is older (or later)."""
+    local = times.local_day(moment, tz)
+    if local == day:
+        return show_time(moment, tz)
+    if local == day - timedelta(days=1):
+        return f"yesterday, {show_time(moment, tz)}"
+    return show(moment, tz)
 
 
 # ---------------------------------------------------------------- jobs list
@@ -439,7 +509,10 @@ def exit_note(run: Run, tries: Sequence[Try]) -> str:
 
 def try_exit_words(found: Try) -> str:
     """One try's own exit code, whatever its result; `no exit code` for a failed try that has
-    none; nothing for any other try that has none, such as one still running."""
+    none; nothing for any other try that has none, such as one still running, and nothing for a
+    try cats-eye ended (timed out, stopped): a code on its row is the kill's, not the job's."""
+    if found.result in (RunState.TIMED_OUT.value, RunState.STOPPED.value):
+        return ""
     if found.exit_code is None and found.result != "failed":
         return ""
     return _code_words(found.exit_code)
@@ -468,9 +541,7 @@ def _run_line(
             words += f" ({note})"
         started = f"started {_moment(run.started_at, now, tz)}"
         ended = run.ended_at
-        length = (
-            "-" if ended is None else durations.show(int((ended - run.started_at).total_seconds()))
-        )
+        length = "-" if ended is None else durations.show(durations.between(run.started_at, ended))
         output = tries[-1].output if tries else "-"
     parts = [words, f"due {_moment(run.due_at, now, tz)}", started, length, output]
     return "   ".join(parts if job is None else [job, *parts])

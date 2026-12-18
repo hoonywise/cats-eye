@@ -1,5 +1,6 @@
 import base64
 import io
+import logging
 import smtplib
 import sqlite3
 import ssl
@@ -488,3 +489,184 @@ def test_mail_set_accepts_the_edges_of_the_port_range(
 def test_the_two_sentences_the_command_line_and_the_page_share():
     assert mail.password_not_saved(ValueError("locked")) == "The password was not saved: locked."
     assert mail.set_up_words("me@example.org") == "Mail is set up to send from me@example.org."
+
+
+TWO = mail.Settings("s", 25, "u", "me@example.com", ("a@example.com", "b@example.com"))
+
+
+def test_a_partly_refused_send_returns_the_refused_addresses():
+    server = FakeSMTP()
+    server.refused = {"b@example.com": (550, b"relay denied for secret-text")}
+    assert mail.send(TWO, "pw", "s", "b", smtp=server.factory) == {"b@example.com": 550}
+    assert server.calls[-1] == "quit"
+    assert mail.send(TWO, "pw", "s", "b", smtp=FakeSMTP().factory) == {}
+
+
+def test_every_recipient_refused_is_named_too():
+    server = FakeSMTP()
+    server.send_error = smtplib.SMTPRecipientsRefused(
+        {"a@example.com": (550, b"x"), "b@example.com": (553, b"y")}
+    )
+    with pytest.raises(mail.SendFailed) as failure:
+        mail.send(TWO, "pw", "s", "b", smtp=server.factory)
+    assert "a@example.com" in str(failure.value) and "b@example.com" in str(failure.value)
+
+
+def _two_set_up(home: Path, server: FakeSMTP, monkeypatch: pytest.MonkeyPatch):
+    conn = db.connect(home)
+    mail.save(conn, TWO)
+    secrets.put("mail", "pw")
+    monkeypatch.setattr("smtplib.SMTP", server.factory)
+    return conn
+
+
+def test_mail_test_says_which_recipient_was_refused(
+    home: Path,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    server = FakeSMTP()
+    server.refused = {"b@example.com": (550, b"relay denied")}
+    _two_set_up(home, server, monkeypatch)
+    assert cli.main(["--home", str(home), "mail", "test"]) == 1
+    out = capsys.readouterr().out.strip()
+    assert out == "Sent to a@example.com. The mail server refused b@example.com (code 550)."
+
+
+def test_a_partly_refused_alert_is_sent_and_the_refusal_is_a_standing_problem(
+    home: Path, fake_keyring: FakeKeyring
+):
+    conn = db.connect(home)
+    mail.save(conn, TWO)
+    secrets.put("mail", "pw")
+    server = FakeSMTP()
+    server.refused = {"b@example.com": (550, b"relay denied")}
+    alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 2))
+    send = lambda c, s, b: mail.send_now(c, s, b, smtp=server.factory)  # noqa: E731
+    assert alerts.send_pending(conn, local(10, 2), send=send) == 1
+    assert alerts.waiting(conn) == (0, None)
+    assert store.get_setting(conn, mail.REFUSED) == "b@example.com (code 550)"
+    assert store.get_setting(conn, mail.REFUSED_AT) is not None
+    # a send every address accepts clears it
+    server.refused = {}
+    alerts.record(conn, "failed", 8, "refresh", "s2", "b2", local(10, 3))
+    assert alerts.send_pending(conn, local(10, 3), send=send) == 1
+    assert store.get_setting(conn, mail.REFUSED) is None
+    assert store.get_setting(conn, mail.REFUSED_AT) is None
+
+
+def test_changing_the_mail_settings_clears_the_refused_problem(home: Path):
+    conn = db.connect(home)
+    store.set_setting(conn, mail.REFUSED, "b@example.com (code 550)")
+    store.set_setting(conn, mail.REFUSED_AT, "2026-12-17T16:40:00Z")
+    mail.save(conn, TWO)
+    assert store.get_setting(conn, mail.REFUSED) is None
+    assert store.get_setting(conn, mail.REFUSED_AT) is None
+
+
+def test_an_alert_with_every_recipient_refused_stays_unsent(home: Path, fake_keyring: FakeKeyring):
+    conn = db.connect(home)
+    mail.save(conn, TWO)
+    secrets.put("mail", "pw")
+    server = FakeSMTP()
+    server.send_error = smtplib.SMTPRecipientsRefused(
+        {"a@example.com": (550, b"x"), "b@example.com": (553, b"y")}
+    )
+    alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 2))
+    alerts.send_pending(
+        conn, local(10, 2), send=lambda c, s, b: mail.send_now(c, s, b, smtp=server.factory)
+    )
+    count, error = alerts.waiting(conn)
+    assert count == 1 and error is not None and "b@example.com" in error
+
+
+def test_a_non_ascii_sign_in_name_is_not_blamed_on_the_password():
+    server = _failing_server("plain-pw", "unicode")
+    accented = mail.Settings("s", 25, "r\u00e9ports", "me@example.com", ("a@example.com",))
+    with pytest.raises(mail.SendFailed) as failure:
+        mail.send(accented, "plain-pw", "s", "b", smtp=server.factory)
+    text = str(failure.value)
+    assert "sign-in name" in text and "password" not in text
+
+
+def test_mail_set_refuses_a_non_ascii_sign_in_name():
+    with pytest.raises(ValueError) as failure:
+        mail.read("s", 25, "r\u00e9ports", "me@example.com", "a@example.com")
+    assert "sign-in name" in str(failure.value) and "nothing was changed" in str(failure.value)
+    with pytest.raises(ValueError):
+        mail.read("s", 25, "me@example.com\u200b", "me@example.com", "a@example.com")
+
+
+def test_a_failed_note_of_a_refusal_does_not_undo_a_sent_alert(
+    home: Path,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    conn = db.connect(home)
+    mail.save(conn, TWO)
+    secrets.put("mail", "pw")
+    server = FakeSMTP()
+    server.refused = {"b@example.com": (550, b"relay denied secret-text")}
+
+    def locked(*args: object, **kwargs: object) -> None:
+        raise sqlite3.OperationalError("database is locked: secret-text")
+
+    monkeypatch.setattr(store, "set_setting", locked)
+    mail.send_now(conn, "s", "b", smtp=server.factory)  # does not raise
+    assert server.sent is not None
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (
+            logging.ERROR,
+            "could not record which addresses the mail server refused (OperationalError)",
+        )
+    ]
+    assert "secret-text" not in caplog.text
+
+
+def _failing_settings_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The database refuses the settings write (locked past its wait, a full disk)."""
+    real = store.set_setting
+
+    def refuse(conn: sqlite3.Connection, key: str, value: str | None) -> None:
+        if key == "mail.to":
+            raise sqlite3.OperationalError("database is locked")
+        real(conn, key, value)
+
+    monkeypatch.setattr(store, "set_setting", refuse)
+
+
+def test_mail_set_that_fails_to_save_keeps_the_old_password(
+    home: Path, fake_keyring: FakeKeyring, monkeypatch: pytest.MonkeyPatch
+):
+    conn = set_up_mail(home, monkeypatch)
+    _failing_settings_write(monkeypatch)
+    monkeypatch.setattr("sys.stdin", io.StringIO("new-password\n"))
+    other = ["mail", "set", "--server", "other.example.com", "--from", "x@example.com"]
+    with pytest.raises(sqlite3.OperationalError):
+        cli.main(["--home", str(home), *other, "--to", "y@example.com", "--password-stdin"])
+    monkeypatch.undo()
+    assert mail.load(conn) == GMAIL and secrets.get("mail") == "app-password"
+
+
+def test_a_password_that_cannot_be_saved_puts_the_old_settings_back(
+    home: Path,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    conn = set_up_mail(home, monkeypatch)
+    store.set_setting(conn, mail.REFUSED, "gone@example.com")
+    conn.commit()
+
+    def refuse(name: str, value: str) -> None:
+        raise secrets.Unavailable("the password store failed: KeyringError")
+
+    monkeypatch.setattr(secrets, "put", refuse)
+    monkeypatch.setattr("sys.stdin", io.StringIO("new-password\n"))
+    other = ["mail", "set", "--server", "other.example.com", "--from", "x@example.com"]
+    code = cli.main(["--home", str(home), *other, "--to", "y@example.com", "--password-stdin"])
+    assert code == 1 and "password" in capsys.readouterr().err
+    assert mail.load(conn) == GMAIL
+    assert store.get_setting(conn, mail.REFUSED) == "gone@example.com"

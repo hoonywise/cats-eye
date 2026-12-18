@@ -21,7 +21,7 @@ MON = date(2026, 12, 7)
 def morning_document(home, *, scheduler_beats=True):
     conn = morning_in_the_database(home)
     if scheduler_beats:
-        store.beat(conn, "scheduler", 1, local(9, 29, 30))
+        store.beat(conn, "scheduler", 1, local(9, 29, 30), started_at=local(9, 29, 30))
     return day.document(conn, local(9, 30), LA, boot="test")
 
 
@@ -141,7 +141,7 @@ def test_the_eye_is_red_after_a_failure_and_green_when_all_passed(home):
     failed.to(local(9))
     failed.finish("refresh", exit_code=3)  # no tries left: failed
     conn = saved(home / "failed", failed)
-    store.beat(conn, "scheduler", 1, local(9, 29, 30))
+    store.beat(conn, "scheduler", 1, local(9, 29, 30), started_at=local(9, 29, 30))
     doc = day.document(conn, local(9, 30), LA)
     assert (doc["eye"], doc["eye_words"]) == ("bad", "needs attention")
 
@@ -152,10 +152,72 @@ def test_the_eye_is_red_after_a_failure_and_green_when_all_passed(home):
     passed.to(local(8, 10))
     passed.finish("build")
     conn = saved(home / "passed", passed)
-    store.beat(conn, "scheduler", 1, local(9, 29, 30))
+    store.beat(conn, "scheduler", 1, local(9, 29, 30), started_at=local(9, 29, 30))
     doc = day.document(conn, local(9, 30), LA)
     assert (doc["eye"], doc["eye_words"]) == ("good", "nothing needs attention")
     assert doc["summary"] == "nothing running, nothing more today"
+
+
+def overnight_failure(home, *, exit_code=3):
+    """ "Nightly build" is due 11:30 PM on Monday and ends at 12:40 AM on Tuesday."""
+    w = World(job("nightly", name="Nightly build", start=at("23:30")), start=local(23, day=MON))
+    w.to(local(23, 31, day=MON))
+    w.to(local(0, 40))
+    w.finish("nightly", exit_code=exit_code)
+    conn = saved(home, w)
+    store.beat(conn, "scheduler", 1, local(7, 59, 30), started_at=local(7, 59, 30))
+    return conn
+
+
+def test_a_run_due_yesterday_that_failed_today_turns_todays_eye_red(home):
+    conn = overnight_failure(home)
+    doc = day.document(conn, local(8), LA)
+    assert (doc["eye"], doc["eye_words"]) == ("bad", "needs attention")
+    assert "Nightly build (due yesterday) failed at 12:40 AM." in doc["notices"]
+    # The run stays on the day it was due.
+    yesterday = day.document(conn, local(8), LA, MON)
+    assert [p["words"] for p in pieces_of(yesterday, "nightly")] == ["failed (1h 10m)"]
+    assert "Nightly build (due yesterday) failed at 12:40 AM." not in yesterday["notices"]
+    assert [p["state"] for p in pieces_of(doc, "nightly")] == ["planned"]  # only tonight's run
+
+
+def test_a_failure_from_yesterday_gives_way_to_a_run_that_ended_today(home):
+    w = World(
+        job("nightly", name="Nightly build", start=at("23:30", "07:00")), start=local(23, day=MON)
+    )
+    w.to(local(23, 31, day=MON))
+    w.to(local(0, 40))
+    w.finish("nightly", exit_code=3)
+    w.to(local(7, 1))
+    w.finish("nightly")
+    conn = saved(home, w)
+    store.beat(conn, "scheduler", 1, local(7, 59, 30), started_at=local(7, 59, 30))
+    doc = day.document(conn, local(8), LA)
+    assert doc["eye"] == "good"
+    assert not [n for n in doc["notices"] if "Nightly build" in n]
+
+
+def test_a_failure_from_yesterday_is_red_after_a_skip_due_today_that_ended_before_it(home):
+    w = World(job("sync", name="Hourly sync", start=every("1h")), start=local(22, 59, day=MON))
+    w.to(local(23, 1, day=MON))
+    w.to(local(0, 20))  # the midnight run is skipped: the 11:00 PM run is still busy
+    w.finish("sync", exit_code=3)
+    conn = saved(home, w)
+    store.beat(conn, "scheduler", 1, local(0, 29, 30), started_at=local(0, 29, 30))
+    doc = day.document(conn, local(0, 30), LA)
+    assert (doc["eye"], doc["eye_words"]) == ("bad", "needs attention")
+    assert "Hourly sync (due yesterday) failed at 12:20 AM." in doc["notices"]
+
+
+def test_a_run_due_yesterday_and_missed_today_turns_todays_eye_red(home):
+    export = job("export", name="Nightly export", start=at("23:00"), if_missed_s=600)
+    w = World(export, start=local(21, day=MON))
+    w.down_until(local(7))  # the PC was off: the 11:00 PM run is made missed at 7:00 AM
+    conn = saved(home, w)
+    store.beat(conn, "scheduler", 1, local(7, 59, 30), started_at=local(7, 59, 30))
+    doc = day.document(conn, local(8), LA)
+    assert (doc["eye"], doc["eye_words"]) == ("bad", "needs attention")
+    assert "Nightly export (due yesterday) was missed." in doc["notices"]
 
 
 def test_the_eye_is_red_while_a_run_tries_again(home):
@@ -166,7 +228,7 @@ def test_the_eye_is_red_while_a_run_tries_again(home):
     (run,) = store.recent_runs(conn, "build", 1)
     (first,) = store.tries(conn, run.id)
     store.end_try(conn, first.id, local(8, 10), 3, "failed")  # as the runner ends it
-    store.beat(conn, "scheduler", 1, local(8, 11))
+    store.beat(conn, "scheduler", 1, local(8, 11), started_at=local(8, 11))
     doc = day.document(conn, local(8, 11), LA)
     assert doc["eye"] == "bad"
     (piece,) = pieces_of(doc, "build")
@@ -487,7 +549,9 @@ def test_an_earlier_day_carries_the_notices_of_now(home):
     doc = day.document(conn, local(9, day=WED), LA, TUE)
     assert doc["notices"] == ["The scheduler is not running."]
     assert doc["eye"] == "good"  # the eye of an earlier day looks only at that day's runs
-    store.beat(conn, "scheduler", 1, local(8, 59, 30, day=WED))
+    store.beat(
+        conn, "scheduler", 1, local(8, 59, 30, day=WED), started_at=local(8, 59, 30, day=WED)
+    )
     assert day.document(conn, local(9, day=WED), LA, TUE)["notices"] == []
 
 
@@ -685,7 +749,7 @@ def test_the_oldest_kept_day_has_no_day_before(home):
 
 def test_rules_that_do_not_settle_are_a_plan_that_could_not_be_made(home, monkeypatch):
     conn = morning_in_the_database(home)
-    monkeypatch.setattr(rules, "_MAX_PASSES", 0)  # the rules' own guard trips on the first tick
+    monkeypatch.setattr(rules, "_MAX_PASSES", -100)  # no pass is allowed, so the guard trips
     shown = today.shown(conn, local(9, 30), LA)
     assert shown.plan_failed
     assert [entry.job for entry in shown.entries] == ["Build", "Download"]
@@ -962,3 +1026,12 @@ def test_the_secret_notice_is_on_the_home_page(home):
         "Report refresh did not get the kept copy of report-token when it last started "
         "(Tue Dec 8, 8:45 AM); it used the file."
     ) in doc["notices"]
+
+
+def test_a_run_missed_yesterday_says_yesterday_on_the_dashboard(home):
+    world = World(job("export", start=at("23:00")), start=local(22))
+    conn = saved(home, world)
+    doc = day.document(conn, local(7, day=WED), LA, boot="test")
+    (row,) = [r for r in doc["rows"] if r["key"] == "export"]
+    tips = [piece["tip"] for piece in row["pieces"]]
+    assert "Export, yesterday, 11:00 PM: missed: cats-eye was not running" in tips, tips

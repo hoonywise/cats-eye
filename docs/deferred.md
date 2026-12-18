@@ -6,12 +6,107 @@ Known bugs, review findings and rough edges that were put off instead of fixed. 
 - **Removing:** the pull request that fixes or drops an item takes it out in the same change.
 - **GitHub issues:** an item becomes an issue only when the owner asks for one.
 
-The newest work comes first. The stage 1 list at the end was not checked against today's code.
+The newest work comes first.
 
 ## Flaky tests
 
 - `tests/browser/test_sql_page.py::test_a_sql_export_cannot_wait_for_a_command` failed once in a full macOS run on 2026-12-17. It waits up to 5 s for the form's error message. It passed 5 times out of 5 alone and in the full rerun, and why it was slow is not known.
 - During stage 1, one GitHub Windows job failed once in a runner test that checks a killed process is gone at once. It could not be repeated in 40 tries on a Windows PC. Four such tests now wait up to 5 s, and the cause was never pinned down.
+
+## PR #20: the stage 1 re-check (2026-12-18)
+
+Found while fixing the stage 1 findings: by the review of each fix, by the final review of the whole pull request, and by CrossCheck's review of it. Each line ends with the fix or the review it came from.
+
+### The scheduler and the keep-alive
+
+- A sleep that begins in the middle of a tick is told as downtime only when a run was missed in it (`src/cats_eye/scheduler.py:555-563`). With only runs that start late, or nothing due, no email says cats-eye was not running, since the gap is measured from the end of the last tick, read after the sleep (`:421-431`). Runners still get their time to check in again, since that is measured from the tick's start. (Review of the fix for stage 1 PR#4 #7; narrowed by CrossCheck on PR #20, #2.)
+- If every tick took more than 10 s, `awake_since` would be reset at each one, and a runner that vanished would never be judged gone (`src/cats_eye/scheduler.py:421-423`). Unlikely now that mail is sent outside the tick, but a tick of about 9 s is enough: with a check every minute whose stored-secret lookup hangs (`CHECK_LOOKUP_S`, 10 s), interrupted runners and a silent keep-alive are never judged. (Review of the fix for stage 1 PR#4 #7; from CrossCheck on PR #20, #6.)
+- The runs made missed or late by ticks whose rules failed are kept in memory only (`src/cats_eye/scheduler.py:596-599`). If the scheduler restarts before the rules work again, the downtime email leaves them out. The dashboard still shows them missed. Keeping their ids in `scheduler.downtime` would fix it. (Review of the fix for stage 1 PR#4 #1.)
+- A run that came due while cats-eye ran but its rules failed is listed in the downtime email under the period before it (`src/cats_eye/alerts.py:98-108`). It is told, but under a period when cats-eye was in fact running. (Review of the fix for stage 1 PR#4 #1.)
+- A check that passes after its run's time for it was up is logged as "its check ended with code 0", next to the line that skips the run (`src/cats_eye/scheduler.py:872`). Wording only. (Review of the fix for stage 1 PR#3 #8.)
+- The main design's section 6.4 does not say that a check counts by when it ended, not when the scheduler read it (`docs/superpowers/specs/2026-12-08-cats-eye-design.md:177-190`). (Review of the fix for stage 1 PR#3 #8.)
+- The keep-alive emails each change of its problem. A problem that goes A, then B, then back to A sends three emails, since only the last problem emailed is remembered (`src/cats_eye/keeper.py:224`); two problems that take turns pass after pass are each emailed every time. Left as built: a different problem is worth an email. (Review of the fix for stage 1 PR#1 #18; CrossCheck on PR #20, #14.)
+- After the clock is set back, a keep-alive heartbeat dated ahead now raises the "keep-alive has stopped checking in" alert, and the email ("last checked in at <that time>") and the scheduler's log give that check-in as a time still ahead, with no word that it is dated ahead (`src/cats_eye/alerts.py:166`, `src/cats_eye/scheduler.py:952-954`). Rare: the clock must have run fast while the keep-alive checked in. (Review of the fix for stage 1 PR#4 #4; CrossCheck on PR #20, #12.)
+- Each run keeps its copy of its job (`runs.job_at_turn`) after it ends, until the clean-up deletes the run after 90 days (`src/cats_eye/store.py:367-382`, `:813`). For a job that runs every minute that is about 0.4 MB a day, and the history reads that select every column load it too. (Review of the fix for stage 1 PR#3 #2.)
+- A check's result is read once `proc.Child`'s wait thread has stored its end (`src/cats_eye/scheduler.py:863-865`, `src/cats_eye/proc.py:471-473`). A check that has exited but not yet been stored still reads as going, so `_settle_check` can end a check that passed and count it as not yet (`src/cats_eye/scheduler.py:887-893`). (From CrossCheck on PR #20, #8.)
+- A starting scheduler cancels only the shutdown requests made before it took its lock (`src/cats_eye/scheduler.py:401`, `src/cats_eye/store.py:571-580`). A stale request made in the same second, or one dated ahead because the clock was set back since, is kept and stops the new scheduler at its first tick. (From CrossCheck on PR #20, #10.)
+- `keeper.alerted` now holds the problem that was emailed, where the older version kept a time (`src/cats_eye/keeper.py:224`, `:238`). A value the older version wrote matches no problem, so a problem standing across the upgrade is emailed once more. (From CrossCheck on PR #20, #13.)
+- `keeper.alerted` is set only once the email is sent (`src/cats_eye/keeper.py:230-238`), so an email that keeps failing is tried again at every 5-minute pass, and each try can wait on a mail server that does not answer. (From CrossCheck on PR #20, #15.)
+- When a tick's rules mark a run missed and no downtime is waiting to be told, the time since the last tick began is told as "cats-eye was not running" (`src/cats_eye/scheduler.py:554-565`). When nothing slept, that makes up a short period: a tick slower than a job's catch-up window, the first tick after the rules recover from failing, or the first tick after rolled-back ticks. The missed run is still told. Also, if the tick right after a sleep inside a tick rolls back before that point (for example the state cannot be read from a locked database), the long period is lost and the next tick tells about a one-second one. (From the review of the fix for CrossCheck #2 on PR #20.)
+- The tick that slept still writes its closing heartbeat at the wake moment, before the gap inside it is known (`src/cats_eye/scheduler.py:476-480`). If the scheduler dies in the second before the next tick, the restart tells the miss under the wrong period (it is still told). Fix idea: skip that beat when the tick itself took longer than `AWAKE_GAP`. (From the same review.)
+
+### The plan, the timeline and `today`
+
+- The plan for a job that repeats every minute still takes about 2.75 s on the Mac, down from 22 s. A day of such a job makes some 1,440 runs, and the rules scan every run at each tick (`src/cats_eye/rules.py:129`, `:612`, `:1350`, `:1383`), as do the plan's own steps (`src/cats_eye/forecast.py:198-202`, `:278-284`). With such a job the timeline refreshes about every 3 s at best, and its pane opens as slowly. Making those scans cheaper is a change to the rules' core, beyond the finding. (The fix for stage 1 PR#2 #16.)
+- A running run with no usual length that is already past its time limit is planned to end 60 s from now, not as timed out (`src/cats_eye/forecast.py:163-177` with `:382`). Until its runner records the time-out, within about 20 s, the jobs after it show as planned instead of skipped. Fix idea: treat such a run as timing out when its limit is already behind now. (Final review of this pull request, on the fix for stage 1 PR#3 #27.)
+- `today`'s "ends about 1:10 AM" gives no day for an end after midnight, so it can read as earlier today (`src/cats_eye/today.py:359`). (Review of the fix for stage 1 PR#3 #10.)
+- On the dashboard, a run missed yesterday is drawn at the left edge of today's timeline, and its label says only "missed: cats-eye was not running". Its day is in its tooltip alone (`src/cats_eye/dashboard/day.py:229-244`). (Review of the fix for stage 1 PR#3 #10.)
+- `store.runs_ended_between` filters on `runs.ended_at`, which has no index (`src/cats_eye/store.py:459-465`). The dashboard's today page and `today` run it at each refresh, over every run kept (90 days). (From CrossCheck on PR #20, #37.)
+- Carried runs are ordered by `ended_at` (whole seconds), then id (`src/cats_eye/today.py:164-165`, `src/cats_eye/store.py:462`), so a "still busy" skip and the busy run's failure ending in the same second can hide the failure from today's eye and notices. Rare. (From the review of the fix for CrossCheck #4 on PR #20.)
+
+### Mail and alerts
+
+- With a mail server slower than 3 s, the scheduler's last mail pass as it closes can be cut off mid-send. The alert then stays unsent, or sent but not marked, and the next scheduler sends it again (`src/cats_eye/scheduler.py:273-284`, called at `:1112`; the 3 s is `MAIL_STOP_WAIT_S`, `:96`). The bound keeps a restart from waiting on a slow server. (Final review of this pull request, on the fix for stage 1 PR#1 #15; CrossCheck on PR #20, #16.)
+- An alert that was sent but could not be marked sent (the database stayed locked) still counts as waiting. `today` and the page then say "1 alert has not been sent" with no reason, since only a failed send keeps one (`src/cats_eye/alerts.py:224-242`, `:307-320`). Rare. (Review of the fix for stage 1 PR#3 #13.)
+- `mail.py` and `alerts.py` log to the `cats_eye.scheduler` logger (`src/cats_eye/mail.py:18`, `src/cats_eye/alerts.py:13`). When the keep-alive, a command or the dashboard sends mail (`_send_saved`), their lines do not reach that part's own log: warnings go to the console, the rest nowhere. (Review of the fix for stage 1 PR#3 #13; CrossCheck on PR #20, #25.)
+- The time of a standing mail refusal is read from the PC's clock, not from the clock cats-eye is given (`src/cats_eye/mail.py:273`). Display only. (Review of the fix for stage 1 PR#3 #11.)
+- When `mail set` has saved the new settings but the password store then fails, the old settings are put back, in a new transaction while the password store's error is handled. If that write fails too, its error replaces the password store's, and the new settings stay with the old password (`src/cats_eye/mail.py:127-133`). It needs two failures in a row. (Review of the fix for stage 1 PR#3 #12; CrossCheck on PR #20, #9.)
+- `mail set` and the settings page save the new settings before the password (`src/cats_eye/mail.py:124-128`, through `src/cats_eye/dashboard/app.py:774`), so for a moment a reader, such as the mail thread or the keep-alive, can pair the new settings with the old password. (From CrossCheck on PR #20, #19.)
+- The scheduler's mail thread opens its database connection once and keeps it for its life (`src/cats_eye/scheduler.py:286-311`). After a pass fails, the next one uses the same connection, not a new one. (From CrossCheck on PR #20, #20.)
+- Disputed: with no separate sign-in name, `mail.read` takes the sender's address as the sign-in name, so a sender's address that is not plain ASCII is refused with the sign-in name's sentence, though no sign-in name was typed (`src/cats_eye/mail.py:77-79`). (From CrossCheck on PR #20, #21, disputed in its review.)
+
+### doctor and setup
+
+- A `probe.replacing` mark whose text is not a time makes each hourly password-store check fail, with the error in the log (`src/cats_eye/scheduler.py:328-333`). (Review of the fix for stage 1 PR#1 #26.)
+- A self-check skipped because doctor was replacing the probe is not tried again for a full hour (`src/cats_eye/scheduler.py:470-473`, `:1072`). doctor then says the scheduler has not read the new probe for up to an hour. (Review of the fix for stage 1 PR#1 #26.)
+- Two doctors run at the same moment can leave one's probe in the password store under the other's hash (`src/cats_eye/doctor.py:417-432`). The scheduler then says "cannot read the probe" until the next doctor sees the mismatch and writes a new probe, so it heals itself. (Review of the fix for stage 1 PR#1 #26.)
+- doctor's line for a scheduler answer about an earlier probe reads awkwardly: "read by the scheduler: not yet for the probe left now; its last answer, ok, was 5m ago, for an earlier one" (`src/cats_eye/doctor.py:458-465`). (Review of the fix for stage 1 PR#1 #27.)
+- doctor's Windows command-line splitter drops both quotes of a doubled quote inside quotes, where Windows keeps one (`src/cats_eye/doctor.py:186-223`). A Windows path cannot hold `"`, so no data folder is misread. (Review of the fix for stage 1 PR#1 #19.)
+- doctor counts `E:` and `E:\` as the same data folder (`src/cats_eye/doctor.py:245-246`). Harmless: the folder setup writes into the task is always a full path. (Review of the fix for stage 1 PR#1 #19.)
+- doctor's `_home_argument` takes the first `--home` in the keep-alive task's arguments, where argparse, which reads the task's command, takes the last (`src/cats_eye/doctor.py:226-237`). Only a task edited by hand to name two would be misread. (From CrossCheck on PR #20, #23.)
+- When the password store refuses a delete and then cannot be read back either, `secrets forget` says only "the password store failed: <kind>", and loses that the delete was refused (`src/cats_eye/secrets.py:67-70`, through `get` at `:45-50`). Wording. (Review of the fix for stage 1 PR#1 #41.)
+
+### Processes, the runner and SQL
+
+- If the thread that watches a check cannot be started (`src/cats_eye/proc.py:454-455`), the error goes up after the check has started, and nothing holds the check: on a Mac it runs on with no time limit. On Windows, letting it go ends it through its job. It needs a process that cannot start one more thread. (Review of the fix for stage 1 PR#3 #8.)
+- If Windows refuses the kill-on-close limit (`SetInformationJobObject`, `src/cats_eye/proc.py:227-233`), the job object is kept without it and nothing is logged. Stop and the time limit still end the whole tree, but programs left at a normal end, and a command whose runner dies, are not ended. (Review of the fix for stage 1 PR#1 #9.)
+- A thread that something else had also suspended counts as resumed after one `ResumeThread` (its count was 2 or more), though it is still suspended (`src/cats_eye/proc.py:263-266`, `:272-282`). Unlikely. (From the same review.)
+- On a Mac, `Child.poll()` asks the process again while the thread `_note_end` waits in `popen.wait()` (`src/cats_eye/proc.py:462-464`, `:471-473`), so it can say None for a command that has ended until that thread has collected it. (From CrossCheck on PR #20, #24.)
+- A SQL export or check whose kept job copy cannot be read says "run N is not a SQL export" or "run N has no query to ask", not that its job cannot be read as the runner's log does (`src/cats_eye/sql.py:228-230`, `:275-278`, `:320`). `tests/test_sql.py:323` pins the export's sentence. Nearly unreachable: the scheduler writes the copy itself. (Review of the fix for stage 1 PR#3 #2; CrossCheck on PR #20, #22.)
+
+### Code tidiness
+
+- Jobs at the same moment are ordered by name, ignoring case, in three places that must agree (`src/cats_eye/rules.py:586`, `src/cats_eye/forecast.py:324-330`, `src/cats_eye/alerts.py:134`). The downtime email's order has no test. (Review of the fix for stage 1 PR#2 #15.)
+- The runner's "is a beat due" test is written twice, in `_Waiting.go_on` (`src/cats_eye/runner.py:219-220`) and in `_watch` (`:369-370`), and only `_watch`'s copy is tested with a clock set back (`tests/test_runner.py:1158-1173`). (Review of the fix for stage 1 PR#2 #6; the duplication was stage 1 PR#3 #48.)
+- `today._time_on` (`src/cats_eye/today.py:387-395`) repeats `today._moment` (`:525-528`), which could take its "yesterday" branch. (Review of the fix for stage 1 PR#3 #10.)
+- "Timed out or stopped", the tries whose exit code would be cats-eye's kill, is spelled in two places (`src/cats_eye/alerts.py:43`, `src/cats_eye/today.py:514`). (Review of the fix for stage 1 PR#3 #22; CrossCheck on PR #20, #43.)
+- `src/cats_eye/doctor.py:469-470` looks for "not checked yet" and "no probe yet", but neither reaches it: the scheduler never saves the first, and saves the second with no probe, which line 458 has already answered. (Review of the fix for stage 1 PR#1 #27; CrossCheck on PR #20, #40.)
+- `setup_cmd._windows_quoted`'s docstring could say that a Windows path never holds `"`, which is why only trailing backslashes are doubled (`src/cats_eye/setup_cmd.py:20-24`). (Review of the fix for stage 1 PR#1 #10.)
+- `mail.send_test` loads the settings, then `_send_saved` loads them again (`src/cats_eye/mail.py:299-300`). (From CrossCheck on PR #20, #26.)
+- doctor reads the probe from the password store twice in a row, in `_current_probe` and again just after (`src/cats_eye/doctor.py:407`, `:444`). (From CrossCheck on PR #20, #38.)
+- The downtime email clamps the seconds between two moments itself instead of using `durations.between` (`src/cats_eye/alerts.py:156-158`). (From CrossCheck on PR #20, #39.)
+
+### Tests not written, or brittle
+
+- The test helper `_lived_end` (`tests/test_forecast.py:728-736`) treats a run with no usual length as never ending, while the plan now ends it at its time limit. So the tests that compare the plan with a lived day do not cover a job with only a time limit. (Review of the fix for stage 1 PR#3 #27.)
+- `today._time_on` has no test on a day the clocks change, nor for a moment on the next day (`src/cats_eye/today.py:387-395`). (Review of the fix for stage 1 PR#3 #10.)
+- No test for a carried-over run due two or more days before it ended (the date branch of `carried_notice`, `src/cats_eye/today.py:184`). (Review of the fix for stage 1 PR#3 #19.)
+- `_ask_check` reads a check that has ended before it asks the next one (`src/cats_eye/scheduler.py:771-772`). That branch lost its test when checks began to be read at the start of each tick. (Review of the fix for stage 1 PR#3 #8.)
+- The `SetBack` test clock sets itself back at its fourth reading, so its test depends on how often the runner reads the clock before its first beat (`tests/test_runner.py:1144-1155`). (Review of the fix for stage 1 PR#2 #6; CrossCheck on PR #20, #44.)
+- No test that an alert from before the upgrade, with no `error_at`, loses to a newer failure (`src/cats_eye/alerts.py:307-314`). (Review of the fix for stage 1 PR#3 #21.)
+- No test of a first `mail set`, with no settings before, whose password cannot be saved (`src/cats_eye/mail.py:119-133`). (Review of the fix for stage 1 PR#3 #12.)
+- The settings page's branch for a password store that fails on save has no test, and the page test does not check the reply's status (`src/cats_eye/dashboard/app.py:772-779`). (Review of the fix for stage 1 PR#3 #12.)
+- `test_the_keeper_does_not_call_a_busy_scheduler_not_responding` relies on the scheduler's close waiting for the mail thread, not on a signal (`tests/test_watching.py:1025-1055`). Slow, not wrong. (Review of the fix for stage 1 PR#4 #14.)
+- No test that a kept downtime's "stopped on purpose" flag is read back (`src/cats_eye/scheduler.py:162-166`). (Review of the fix for stage 1 PR#4 #1.)
+- No test for a restart request made in the same second the starting scheduler took its lock (it is kept: `src/cats_eye/store.py:571-580`), and none through `python -m cats_eye restart` itself. (Review of the fix for stage 1 PR#4 #12.)
+- No tests for the probe mark's edges: a mark older than 5 minutes is ignored, the hash changes with no mark, and a real "cannot read the probe" while the hash stays the same (`src/cats_eye/scheduler.py:324-333`, `:1088-1102`). (Review of the fix for stage 1 PR#1 #26.)
+- A doctor test picks its data folder by looking for "My Data" in its parameter (`tests/test_doctor.py:98-110`). (Review of the fix for stage 1 PR#1 #19.)
+- The curly-apostrophe setup test's last check looks only at the folder's own apostrophe (`tests/test_setup_cmd.py:148-149`). (Review of the fix for stage 1 PR#1 #45.)
+- The test helper `_argument` undoes PowerShell's doubled quotes with a pattern that would also join two real quotes side by side (`tests/test_setup_cmd.py:111-115`). (Review of the fix for stage 1 PR#1 #45.)
+- No test checks the start moment the dashboard writes with its heartbeats (`src/cats_eye/dashboard/process.py:151`, `:230`). The scheduler's and the keep-alive's are tested. (Review of the fix for stage 1 PR#1 #42.)
+- No test for a job turned off between its run's turn and the end of its try. The try is judged by the job it started with, while off, tries and the wait come from the job as it is now (`src/cats_eye/runner.py:411-415`). (Review of the fix for stage 1 PR#3 #2.)
+- No test for `CreateToolhelp32Snapshot` or `OpenThread` failing while a command is let run (`src/cats_eye/proc.py:245-247`, `:275-277`). The `Thread32First` and `ResumeThread` failures are tested. (Review of the fix for stage 1 PR#1 #30.)
+- `test_kill_tree_ends_the_grandchild_too` (every platform) waits for its pidfile outside `try`/`finally`, so a failure there can leave a grandchild running (`tests/test_proc.py:75-87`). (From the same review.)
 
 ## PR #18: the Off switch (2026-12-17)
 
@@ -101,7 +196,6 @@ The newest work comes first. The stage 1 list at the end was not checked against
 ### Left for later
 
 - `jobs load` replaces the shared things with the file's `[shared]` table. A name or an unused thing set on the settings page is replaced without a word. Only names and unused things can be lost, and `jobs save` writes the names.
-- The mail password is stored a moment before the settings, as `mail set` does (also stage 1, PR #3 #12).
 - A failed refresh after a successful mail save.
 - `jobs list`'s "last" looks at the newest ten runs.
 - After "Do it" on an unchanged shared table, the outcome says "The shared things are saved." "Nothing was changed." is judged before the send.
@@ -129,113 +223,15 @@ The newest work comes first. The stage 1 list at the end was not checked against
 - The warning does not carry PowerShell's own error text.
 - The stage 1 plan still describes the old signature rule and "two start times".
 
-## Stage 1: the engine (PRs #1 to #4, 2026-12-09), not re-checked
+## Stage 1: the engine (PRs #1 to #4, 2026-12-09)
 
-These are the minor findings that each stage 1 pull request's CrossCheck review left for later. Each line gives the finding's number in that review and the place it named then. The code has changed a great deal since, and many of these may no longer apply. PR #4's #11 ("Started late" lists runs still waiting) was fixed in PR #18 and is left out.
+These are the minor findings that each stage 1 pull request's CrossCheck review left for later. Each line gives the finding's number in that review and the places it names in today's code.
+
+The list was re-checked on 2026-12-18 against the code of stage 5's first pull request (#20). Of its 93 findings, 7 had been fixed before. The 42 a user could meet were fixed in that pull request, all but the Mac half of PR #1's #9, below. The 44 only inside the code (wording, tidiness, a test gap) were dropped, all but PR #1's #40, below, which can still reach a user. PR #4's #11 ("Started late" lists runs still waiting) was fixed earlier, in PR #18, and is not counted.
 
 The list was kept only in the plan's scratch folder, and branch clean-up cleared it. It was recovered on 2026-12-17 from the record of the session that built stage 1.
 
-### PR #1: base and keep-alive (31)
+### PR #1: base and keep-alive (2)
 
-- #8 `docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:1902`: The plan commits schedule state before recording or carrying out its effects, so effects can be lost permanently.
-- #9 `docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:1306`: A run is declared interrupted from the runner's stale heartbeat alone. Nothing ends the job's process tree, and the runner keeps no kill-on-close handle. When a runner dies or stalls while the job lives, the job keeps running after cats-eye has released its shared things or started it again.
-- #10 `src/cats_eye/setup_cmd.py:20`: Data folder is wrapped in plain double quotes inside the task's -Argument string. A folder ending in a backslash, such as a drive root, breaks the command line.
-- #15 `docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:1907`: The scheduler sends pending mail synchronously in its scheduling loop.
-- #18 `docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:2263`: A failed keeper alert is discarded instead of being retained for retry.
-- #19 `src/cats_eye/doctor.py:143`: The data-folder check is a substring test, so a task that points at a different folder whose name starts with this one is reported as using this data folder
-- #20 `src/cats_eye/setup_cmd.py:43`: On non-Windows, `setup` drops the chosen data folder (and does not quote the Python path), so the command it tells you to run uses a different folder
-- #25 `src/cats_eye/keeper.py:62`: Keeper reports 'running but not responding' when it meets a scheduler that has just started [same root cause also at: docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:2269]
-- #26 `src/cats_eye/doctor.py:293`: doctor writes a new probe to the keyring and then stores its hash, with no ordering protection against the scheduler's self-check. [same root cause also at: src/cats_eye/doctor.py:252, src/cats_eye/doctor.py:235]
-- #27 `src/cats_eye/doctor.py:249`: Doctor reports an old scheduler password-store result as confirmation of a newly written probe.
-- #28 `src/cats_eye/doctor.py:241`: The Windows keep-alive check decodes schtasks /XML output using the OEM codepage, but the XML declares its own encoding. [same root cause also at: docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:786]
-- #30 `src/cats_eye/proc.py:110`: The Windows command can start descendants before it is assigned to its job object.
-- #32 `src/cats_eye/logs.py:21`: setup() compares the new handler's file with `handler.baseFilename` using Path(...) == target, and the logger name is global per part, not per home. [same root cause also at: src/cats_eye/logs.py:24]
-- #33 `src/cats_eye/keeper.py:87`: Start-wait loop never checks whether the spawned scheduler already exited, so a crash at startup costs a full 30 s wait.
-- #35 `tests/test_doctor.py:90`: Many tests call doctor.checks without platform= or run=, so on Windows they run the real powershell.exe and schtasks (default_run) and behave differently from macOS
-- #37 `.github/workflows/tests.yml:31`: The checks job installs `ruff` and `pyright` unpinned, and the dev extra lists only pytest. A new ruff or pyright release can turn CI red on a commit that changed no Python, and local and CI versions drift apart.
-- #40 `src/cats_eye/proc.py:218`: `kill_tree` on POSIX signals the process group by the shell's pid even after the shell was reaped, so a recycled pid could be hit. [same root cause also at: src/cats_eye/proc.py:226]
-- #41 `src/cats_eye/secrets.py:68`: forget() swallows every PasswordDeleteError, not just 'no such password'
-- #42 `src/cats_eye/store.py:32`: beat() treats an equal pid as the same process, so a reused pid keeps the old started_at
-- #43 `src/cats_eye/proc.py:309`: Lock.acquire leaks the open file when _lock raises anything other than the expected 'held' error
-- #44 `src/cats_eye/proc.py:249`: spawn_detached drops the Popen object without ever waiting on it
-- #45 `src/cats_eye/setup_cmd.py:11`: `_q` only doubles the ASCII apostrophe, but PowerShell also treats curly single quotes as quote characters.
-- #46 `src/cats_eye/doctor.py:176`: The data-folder check overwrites and deletes an existing file named .write-check.
-- #47 `tests/test_secrets.py:36`: The broken-store test never exercises the keyring.get_keyring() failure path in secrets._store, so that branch has no coverage.
-- #48 `tests/helpers.py:22`: script() builds a shell string with only double quotes, so $, backtick or embedded quote characters in a path or argument are not escaped
-- #49 `src/cats_eye/durations.py:19`: `text(0)` returns '0d', which `parse` rejects, so the documented round trip fails for zero. [same root cause also at: src/cats_eye/durations.py:22, tests/test_durations.py:22]
-- #50 `src/cats_eye/paths.py:13`: The Linux and other-platform branch ignores XDG_DATA_HOME.
-- #51 `src/cats_eye/doctor.py:156`: The Python minimum-version check can never fail
-- #55 `src/cats_eye/secrets.py:25`: get/put/forget call _store() only for its side effect, then call the keyring module functions again, which look up the backend a second time
-- #56 `tests/test_cli.py:22`: The version string "cats-eye 0.1.0" is hardcoded in two tests
-- #57 `tests/test_proc.py:187`: Fixed time.sleep(1) stands in for waiting until the command has ended
-
-### PR #2: the rules (9)
-
-- #6 `src/cats_eye/rules.py:182`: The heartbeat check `now - _last_beat(run) < _HEARTBEAT_LIMIT` is also true when the last beat is in the future. A clock set back never reads as stale.
-- #7 `src/cats_eye/rules.py:82`: A valid long dependency chain can exhaust the fixed-point limit and crash the tick.
-- #8 `src/cats_eye/rules.py:1490`: _move accepts a move to the exact moment the job was turned on, but `_counts` needs the time to be later than on_since, so the moved run is never made [same root cause also at: src/cats_eye/rules.py:672]
-- #9 `src/cats_eye/rules.py:229`: A failure alert's not_run_after count includes the followers of a job that was still busy, but those followers are never skipped
-- #10 `src/cats_eye/jobsfile.py:470`: job_to_dict omits if_fails.wait when tries > 0 and retry_wait_s == 0, which from_dict rejects
-- #14 `src/cats_eye/rules.py:593`: A passing check result is accepted after the check deadline.
-- #15 `src/cats_eye/rules.py:484`: Turn ties are broken by a case-sensitive sort of job names, so 'Refresh' goes before 'build'
-- #16 `src/cats_eye/times.py:47`: slots() rebuilds every wall time for every padded day with a costly local_to_utc on each call
-- #17 `src/cats_eye/rules.py:954`: HH:MM parsing re-implemented: _HHMM regex and _clock_time duplicate jobsfile's _TIME regex and clock_time
-
-### PR #3: running jobs (40)
-
-- #2 `src/cats_eye/runner.py:55`: A runner can execute a reloaded job specification while holding the shared resources from the previous specification.
-- #8 `src/cats_eye/scheduler.py:143`: A check that passes before its deadline can be discarded because the scheduler applies the deadline before polling completed checks.
-- #10 `src/cats_eye/today.py:109`: `today` adds every plan item without keeping to the local day. When the scheduler has been down since an earlier day, the catch-up 'missed' runs from those days are listed as today's rows, showing only a time of day.
-- #11 `src/cats_eye/mail.py:112`: Partially refused SMTP deliveries are treated as fully successful.
-- #12 `src/cats_eye/cli.py:105`: `mail set` writes the password to the password store before the settings are saved, so a later database failure leaves the new password with the old settings. [same root cause also at: src/cats_eye/cli.py:95]
-- #13 `src/cats_eye/alerts.py:156`: A DB failure while marking an alert sent is not caught, so send_pending can raise after the mail was already sent
-- #14 `src/cats_eye/today.py:105`: forecast.plan can raise RuntimeError (the _MAX_STEPS guard) or a rules error, and today.rows does not catch it, so `today` crashes with a traceback and shows no plan.
-- #15 `src/cats_eye/runner.py:217`: _finish counts only its own 3 s sleeps toward GIVE_UP_AFTER_S, not sqlite's 30 s busy wait inside each attempt, so a database that is really locked is retried for about 55 minutes rather than 5
-- #16 `src/cats_eye/runner.py:213`: The `_finish` retry loop catches every sqlite3.OperationalError, not just 'database is locked', and uses a `now` taken once before the loop.
-- #19 `src/cats_eye/today.py:93`: Ended runs are picked by due_at within the local day, so a run due late yesterday that ended today appears nowhere on today's timeline
-- #20 `src/cats_eye/today.py:96`: `rows` reads the ended runs and the active state in separate statements with no read transaction. A run that ends between the two reads appears in neither list. [same root cause also at: src/cats_eye/today.py:93]
-- #21 `src/cats_eye/alerts.py:163`: `alerts.waiting` returns the error of the newest alert by id, not the newest error. The `today` header can name a stale failure reason.
-- #22 `src/cats_eye/runner.py:161`: On a stop request or timeout, Outcome(child.poll(), ...) may record exit_code None or a signal code. The stop-request and time-limit checks also run only when the child has not just exited.
-- #23 `src/cats_eye/scheduler.py:254`: _fail_unstarted does not record the failure in a way the rules see if the process dies after spawn failure
-- #24 `src/cats_eye/mail.py:85`: A UnicodeError at login is always blamed on the password, but the user name is encoded in the same step
-- #25 `src/cats_eye/store.py:286`: `success_lengths` does not clamp negative durations caused by a backward clock jump during a try.
-- #26 `src/cats_eye/today.py:237`: `runs` prints a negative length when a run's end was recorded before its start (the clock was set back). `_ended_row` clamps this case to zero; `_run_line` does not. [same root cause also at: src/cats_eye/today.py:243, src/cats_eye/today.py:99]
-- #27 `src/cats_eye/forecast.py:274`: A job with a time limit but no usual length is planned to run forever, though the runner stops it at the limit.
-- #28 `src/cats_eye/runner.py:65`: The environment is built as {**os.environ, **job.env}, a plain dict merge. On Windows os.environ keys are upper-cased and the job's env keys keep their own case, so one variable can end up in the dict twice.
-- #31 `tests/test_runner.py:152`: Test relies on a fixed 0.8 s real sleep outracing a 0.3 s command that must also start Python [same root cause also at: tests/test_runner.py:176]
-- #33 `tests/test_runner.py:209`: `test_a_run_already_called_interrupted_keeps_that_but_the_try_is_recorded` races `interrupt_after=0.3` against runner startup and initial heartbeat.
-- #34 `tests/test_cli_jobs.py:1049`: wait_until accepts only the states 'failed' and 'succeeded' as the end of the run, so any other end state makes the test time out.
-- #35 `tests/test_scheduler.py:240`: Wall-clock assertion `longest < 1` on real ticks while a check hangs is timing-sensitive
-- #36 `tests/test_scheduler.py:211`: test_a_check_that_passed_since_the_last_tick uses real 1.2 s sleeps and depends on the check's exit timing
-- #37 `src/cats_eye/today.py:116`: Rows that share the same moment are not sorted by job name. Timed rows get an empty tie-break key, so their order depends on the order of insertion (ended runs first, then the plan). The docstring promises order by moment, with job name only for rows that have no time.
-- #38 `src/cats_eye/today.py:142`: The `rows` docstring says a row's moment is its start, or its due time when it has no start. A planned run that never starts in the plan has a known due time, yet it is shown with no time and sorted last.
-- #39 `tests/test_runner.py:205`: test_it_keeps_checking_in_while_the_job_runs compares beat_at with the module-import time NOW, so one heartbeat at start passes it; it does not check that the runner keeps checking in
-- #40 `tests/test_store_state.py:247`: test_jobs_come_in_order_of_name_without_the_removed_ones sets up no removed job, so it checks nothing about leaving removed jobs out
-- #41 `src/cats_eye/cli.py:297`: _skip and _move work out what the request did by diffing the changes table before and after, instead of the answer carrying it [same root cause also at: src/cats_eye/cli.py:300]
-- #42 `src/cats_eye/cli.py:140`: _mail_test loads the mail settings twice and keeps `settings` only to print recipients
-- #43 `src/cats_eye/store.py:3`: The module docstring says to call each writing function outside a transaction. This PR's own code calls them inside one and relies on the new joined transactions.
-- #44 `src/cats_eye/alerts.py:133`: send_pending calls mail.send_now once per alert, so each alert re-reads the settings and the keyring password and opens a new SMTP connection with STARTTLS and login
-- #45 `src/cats_eye/today.py:50`: today.header loads the full state just to count runs, and rows() loads it again in the same `today` command [same root cause also at: src/cats_eye/today.py:89]
-- #46 `src/cats_eye/cli.py:75`: New code repeats `paths.home(str(args.home) if args.home else None)` and opens/closes db by hand even though `_home` and `_database` helpers are added in the same diff [same root cause also at: src/cats_eye/cli.py:34, src/cats_eye/cli.py:98]
-- #47 `src/cats_eye/store.py:467`: save_state writes the scheduled_through setting with a hand-written upsert that duplicates store.set_setting
-- #48 `src/cats_eye/runner.py:94`: The `if outcome is None: ... _finish(None) else: _finish(outcome)` branch repeats an identical call; _watch also repeats the beat logic before and inside its loop
-- #49 `tests/cli_helpers.py:326`: a_scheduler sends the child's stdout and stderr to DEVNULL. If the scheduler crashes at startup, the only symptom is a 20-second wait_until timeout with no cause shown. terminate() on Windows also hard-kills the scheduler, so the runner it started is not stopped.
-- #50 `tests/helpers.py:178`: state_of repeats latest()'s connect/recent_runs/close block
-- #51 `tests/test_runner.py:89`: Opening a connection, get_run and closing is repeated inline; the `stored` helper is defined later and not used here
-- #52 `tests/test_scheduler.py:336`: The keyring-null env dict is built twice; test_two_schedulers_at_once repeats scheduler_process's env
-
-### PR #4: watching itself (13)
-
-- #1 `src/cats_eye/scheduler.py:316`: A start whose first tick cannot decide saves its own heartbeat before the downtime is told, so a restart or crash before the rules recover loses the earlier outage for good [same root cause also at: src/cats_eye/scheduler.py:471]
-- #3 `src/cats_eye/scheduler.py:355`: `_lived_through_gap` leaves `self._back_at` stale when a gap occurs while an earlier downtime has not yet been reported.
-- #4 `src/cats_eye/cli.py:412`: Restart treats a keeper heartbeat arbitrarily far in the future as recent. [same root cause also at: src/cats_eye/scheduler.py:594]
-- #7 `src/cats_eye/scheduler.py:356`: A tick that runs longer than AWAKE_GAP (10 s) is treated as a lived-through downtime gap. [same root cause also at: src/cats_eye/scheduler.py:108, src/cats_eye/scheduler.py:908]
-- #12 `src/cats_eye/scheduler.py:893`: Scheduler.__init__ cancels every pending shutdown request, including one made for the scheduler that is just starting. [same root cause also at: src/cats_eye/scheduler.py:256]
-- #14 `src/cats_eye/keeper.py:86`: The keeper judges the scheduler 'not responding' from a heartbeat that the scheduler's slow mail step can leave stale, and then emails it.
-- #15 `src/cats_eye/runner.py:195`: Time limit moved from wall clock to time.monotonic, which on macOS/Linux stops while the PC sleeps
-- #16 `src/cats_eye/keeper.py:574`: The keeper emails only once per episode, so a problem that changes kind is never emailed and the first email may be the only one. [same root cause also at: src/cats_eye/keeper.py:144]
-- #17 `src/cats_eye/proc.py:120`: A Windows command can spawn descendants before it is assigned to its job object.
-- #21 `src/cats_eye/cli.py:226`: _keep_alive_works re-implements a freshness test of the keeper heartbeat with its own KEEPER_SEEN_WITHIN, separate from doctor's KEEPER_SILENT_S and scheduler's KEEPALIVE_QUIET_S
-- #22 `src/cats_eye/keeper.py:584`: keeper._note re-implements alerts._reason's safe-error test (isinstance NotSetUp|SendFailed|Unavailable) instead of sharing it
-- #23 `src/cats_eye/store.py:103`: clean_up re-selects and re-checks the output folder of every run older than 30 days on every daily pass
-- #24 `src/cats_eye/store.py:140`: _remove_output resolves the output root again for every run and repeats the same containment check twice
+- #9 (the Mac half) `src/cats_eye/proc.py:350-366`, `src/cats_eye/rules.py:183-229`: On a Mac, a runner that is killed leaves its command running, since a process group has no kill-on-close. A minute later the run is marked interrupted and its shared things are freed while the command goes on. Programs a command leaves running also outlive a normal end on a Mac, while Windows now ends them. Fixed on Windows by kill-on-close (stage 5).
+- #40 `src/cats_eye/scheduler.py:863` and `:893`, `src/cats_eye/runner.py:176-177`, `src/cats_eye/proc.py:383-389`: On a Mac, `kill_tree` sends SIGTERM, then SIGKILL if the group is still there, to the command's process group by the command's process id, even after that process was collected. `scheduler._settle_check` reads `child.ended()` (:863), then calls `kill_tree()` (:893); a check that ends in between is collected by its exit-watch thread. The runner does the same when recording a try that ended long before fails (runner.py:176-177). An unrelated program is ended only if a new process has taken that number as its own group's in the meantime, so it is rare. Windows uses the job object instead. The re-check sorted it as inside the code; it stays because the final review showed the scheduler's window remains.

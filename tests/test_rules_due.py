@@ -294,6 +294,22 @@ def test_a_move_to_a_time_when_the_job_was_off_does_not_count():
     assert [(r.slot, r.state) for r in w.runs("build")] == [(local(8, 45, day=WED), "running")]
 
 
+def test_a_move_to_the_moment_a_job_was_turned_on_is_refused():
+    w = World(job("report", start=at("10:00"), on=False), start=local(8))
+    w.to(local(9))
+    assert w.request("on", "report") is None  # on_since is exactly 9:00
+    refused = w.request("move", "report", to="09:00")
+    w.to(local(9, 1))
+    # The rules count only a time later than the moment it was turned on, so it is refused, in
+    # words true of that moment too.
+    assert refused == "the job was not on yet then"
+    assert w.state.changes == ()
+    w.to(local(10))
+    assert [(r.slot, r.due_at, r.state) for r in w.runs("report")] == [
+        (local(10), local(10), "running")
+    ]
+
+
 def _moved_while_off() -> World:
     """8:45 was moved to 8:15, and the job was off from 8:10 to 8:20. It is now 8:21."""
     w = World(job("build", start=at("08:45")), start=local(8))

@@ -1,4 +1,5 @@
 import sqlite3
+import sys
 import threading
 import time
 from dataclasses import replace
@@ -7,14 +8,14 @@ from pathlib import Path
 
 import pytest
 
-from cats_eye import db, proc, runner, sql_files, store, today
+from cats_eye import db, proc, rules, runner, sql_files, store, today
 from cats_eye.clock import SystemClock, local_zone, show
 from cats_eye.connections import Connection
-from cats_eye.model import Job, Run, RunState, SqlExport, State
+from cats_eye.model import Job, Request, Run, RunState, SqlExport, State
 from cats_eye.stored_secrets import Act, Secret, change
 from tests.builders import job
 from tests.conftest import FakeKeyring, RaisingKeyring
-from tests.helpers import OWN_PASSWORD_VALUE, is_alive, script, wait_until
+from tests.helpers import OWN_PASSWORD_VALUE, is_alive, scheduler_with, script, wait_until
 
 NOW = SystemClock().now()
 EMPTY = State({}, (), (), NOW, NOW)
@@ -490,6 +491,48 @@ def test_a_time_limit_is_measured_on_the_monotonic_clock_it_is_given(home):
     assert one.result == "timed_out"
 
 
+@pytest.mark.parametrize(
+    ("platform", "clock"),
+    [
+        ("darwin", "CLOCK_MONOTONIC"),  # time.monotonic stops while asleep there; this does not
+        ("linux", "CLOCK_BOOTTIME"),
+        ("win32", None),  # time.monotonic (QueryPerformanceCounter) counts sleep
+        ("freebsd14", None),
+    ],
+)
+def test_the_runner_measures_its_limit_with_a_clock_that_counts_sleep(
+    monkeypatch: pytest.MonkeyPatch, platform: str, clock: str | None
+):
+    """Sleep cannot be simulated, so check the clock it chooses on each system: a named clock is
+    read with `time.clock_gettime`, else it is `time.monotonic`. The clocks are pretend ones, so
+    every system is checked on every system."""
+    numbers = {"CLOCK_MONOTONIC": 6, "CLOCK_BOOTTIME": 7}
+    read: list[int] = []
+
+    def clock_gettime(clock_id: int) -> float:
+        read.append(clock_id)
+        return 42.0
+
+    monkeypatch.setattr(sys, "platform", platform)
+    for name, number in numbers.items():
+        monkeypatch.setattr(time, name, number, raising=False)
+    monkeypatch.setattr(time, "clock_gettime", clock_gettime, raising=False)
+    chosen = runner._awake_clock()
+    if clock is None:
+        assert chosen is time.monotonic
+        assert read == []
+    else:
+        assert chosen() == 42.0
+        assert read == [numbers[clock]]
+
+
+def test_a_timed_out_try_records_no_exit_code(home):
+    run = ran(home, job("a", command=script("sleep_then_exit.py", 60, 0), too_long_s=2))
+    (one,) = tries_of(home, run.id)
+    assert run.state == "timed_out"
+    assert (one.exit_code, one.result) == (None, "timed_out")
+
+
 def test_too_long_stops_the_whole_tree(home, tmp_path):
     pidfile = tmp_path / "grandchild.pid"
     run = ran(home, job("a", command=script("grandchild.py", pidfile), too_long_s=3))
@@ -503,6 +546,7 @@ def test_a_stop_request_stops_it(home):
     run = ran(home, job("a", command=script("sleep_then_exit.py", 60, 0)), stop_after=0.3)
     (one,) = tries_of(home, run.id)
     assert run.state == "stopped" and run.stop_requested and one.result == "stopped"
+    assert one.exit_code is None
 
 
 def test_a_stop_request_made_as_the_command_ends_is_kept_and_does_not_change_the_result(home):
@@ -1095,3 +1139,117 @@ def test_an_export_moved_to_another_connection_and_back_brings_back_no_old_notic
     assert ran(home, on_reporting).state == "succeeded"
     save(home, on_warehouse)  # back on warehouse, and not started since
     assert notices_now(home) == []
+
+
+class SetBack:
+    """A clock that reads a second later each time, until the fourth reading, when it is set back
+    30 minutes."""
+
+    def __init__(self, start: datetime) -> None:
+        self._start = start
+        self._reads = 0
+
+    def now(self) -> datetime:
+        self._reads += 1
+        back = timedelta(minutes=30) if self._reads >= 4 else timedelta(0)
+        return self._start + timedelta(seconds=self._reads) - back
+
+
+def test_a_runner_beats_after_the_clock_is_set_back(home, monkeypatch):
+    """A live runner whose clock now reads earlier than its last beat still writes a beat, so
+    the run is not taken for dead."""
+    written: list[datetime] = []
+    real = store.beat_run
+
+    def noted(conn, run_id, now, **kwargs):
+        written.append(now)
+        return real(conn, run_id, now, **kwargs)
+
+    monkeypatch.setattr(store, "beat_run", noted)
+    run_id = save(home, job("a", command=script("sleep_then_exit.py", 1, 0)))
+    assert runner.run(home, run_id, SetBack(NOW), poll_every=0.05, beat_every=0.1) == 0
+    assert written and max(written) > NOW  # beats before the set-back
+    assert any(at < NOW for at in written), "no beat after the clock was set back"
+
+
+def test_a_job_changed_as_its_runner_starts_runs_as_it_was_given_its_turn(home):
+    """The run takes its turn with command A, sharing warehouse; the job is then saved on the page
+    with command B, sharing warehouse and token, in the second its runner's Python takes to start.
+    The runner runs A, the job whose shares the scheduler counts as held: B would fail."""
+    started: list[int] = []
+
+    def spawn(args, log) -> proc.Spawned:
+        started.append(int(args[-1]))  # the runner is run below, by hand
+        return proc.Spawned(1, True)
+
+    first = job("nightly-export", command=script("exit_with.py", 0), shares=("warehouse",))
+    s = scheduler_with(home, first, spawn=spawn)
+    conn = db.connect(home)
+    try:
+        store.add_request(conn, Request("run_now", first.key, {"with_followers": False}), NOW)
+        s.tick()
+        (run_id,) = started
+        then = replace(first, command=script("exit_with.py", 3), shares=("warehouse", "token"))
+        entry = rules.entry_of(then)
+        saved = store.add_request(
+            conn, Request("save_job", first.key, {"job": entry, "new": False}), NOW
+        )
+        s.tick()
+        assert store.request_result(conn, saved) == ("done", None)
+        current = store.get_job(conn, first.key)
+        assert current is not None and current.command == then.command
+    finally:
+        conn.close()
+    assert stored(home, run_id).holds == ("warehouse",)
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 0
+    (one,) = tries_of(home, run_id)
+    assert (one.exit_code, stored(home, run_id).state) == (0, "succeeded")
+
+
+def given_its_turn_then_saved(home: Path, at_turn: Job, now_is: Job) -> int:
+    """A run of the job, running as it was given its turn with `at_turn`, kept as the scheduler
+    keeps it; the job then saved as `now_is`. The run's id."""
+    run_id = save(home, at_turn, holds=at_turn.shares)
+    conn = db.connect(home)
+    try:
+        with db.transaction(conn):
+            store.keep_job_at_turn(conn, run_id, at_turn)
+            jobs = replace(EMPTY, jobs={at_turn.key: at_turn})
+            store.save_state(conn, jobs, replace(EMPTY, jobs={at_turn.key: now_is}), NOW)
+    finally:
+        conn.close()
+    return run_id
+
+
+def test_its_exit_code_is_judged_by_the_job_that_ran_and_what_follows_by_the_job_now(home):
+    """75 was a "not yet" code of the job that ran: its try ended not yet, though the job saved
+    since has none. A failure gets the tries and the wait of the job as it is now: they decide
+    what happens next."""
+    waits = job("vendor-download", command=script("exit_with.py", 75), not_yet=frozenset({75}))
+    run_id = given_its_turn_then_saved(home, waits, replace(waits, not_yet=frozenset()))
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 0
+    assert stored(home, run_id).state == "not_yet"
+
+    fails = job("nightly-export", command=script("exit_with.py", 3))
+    run_id = given_its_turn_then_saved(home, fails, replace(fails, tries=1, retry_wait_s=300))
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 0
+    run = stored(home, run_id)
+    assert run.state == "retrying" and run.retry_at is not None
+
+
+def test_a_job_kept_at_its_turn_that_cannot_be_read_is_not_run(home, tmp_path):
+    """Never the job as it is now instead: the runner says so and runs nothing, and the scheduler
+    then finds the run interrupted, which it tells."""
+    mark = tmp_path / "ran.txt"
+    a_job = job("nightly-export", command=script("write_later.py", mark, 0))
+    run_id = given_its_turn_then_saved(home, a_job, a_job)
+    conn = db.connect(home)
+    try:
+        with db.transaction(conn):
+            conn.execute("UPDATE runs SET job_at_turn = '{not json' WHERE id = ?", (run_id,))
+    finally:
+        conn.close()
+    assert runner.run(home, run_id, SystemClock(), poll_every=0.05) == 1
+    assert tries_of(home, run_id) == [] and not mark.exists()
+    assert stored(home, run_id).state == "running"
+    assert f"run {run_id}: the job it was given its turn with cannot be read" in runner_log(home)

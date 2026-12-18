@@ -3,6 +3,7 @@ email, the shared things, the stored secrets (their states read within a time li
 sent one way only, the keys of a file), and doctor's checks."""
 
 import smtplib
+import sqlite3
 import threading
 import time
 from contextlib import closing
@@ -170,6 +171,18 @@ def test_send_a_test(home, fake_keyring, monkeypatch):
     }
     assert server.address == ("mail.example", 587)
     assert server.sent is not None and server.sent["Subject"] == "cats-eye: test"
+
+
+def test_a_test_send_says_which_recipient_was_refused(home, fake_keyring, monkeypatch):
+    server = FakeSMTP()
+    server.refused = {"c@example.com": (550, b"relay denied")}
+    monkeypatch.setattr("smtplib.SMTP", server.factory)
+    client = client_for(home)
+    post(client, "/api/settings/mail", MAIL)
+    assert post(client, "/api/settings/mail/test", {}).get_json() == {
+        "ok": False,
+        "lines": ["Sent to b@example.com. The mail server refused c@example.com (code 550)."],
+    }
 
 
 def test_the_checks_are_doctors_own_words(home, fake_keyring):
@@ -782,3 +795,24 @@ def test_the_states_of_many_secrets_share_one_time_limit(home, fake_keyring, mon
         assert found == ["the file did not answer within 1 second"] * 3
     finally:
         release.set()
+
+
+def test_the_mail_form_that_fails_to_save_keeps_the_old_password(
+    home, fake_keyring, monkeypatch: pytest.MonkeyPatch
+):
+    client = client_for(home)
+    assert post(client, "/api/settings/mail", MAIL).status_code == 200
+    real = store.set_setting
+
+    def refuse(conn, key, value):
+        if key == "mail.to":
+            raise sqlite3.OperationalError("database is locked")
+        real(conn, key, value)
+
+    monkeypatch.setattr(store, "set_setting", refuse)
+    client.application.testing = False  # the failure is answered, not raised into the test
+    post(client, "/api/settings/mail", {**MAIL, "server": "other.example", "password": "new-pw"})
+    monkeypatch.undo()
+    assert fake_keyring.stored[("cats-eye", "mail")] == "s3cret-xyz"
+    kept = saved_mail(home)
+    assert kept is not None and kept.server == "mail.example"

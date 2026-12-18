@@ -1,14 +1,16 @@
 """What an alert says, and the store of alerts waiting to be sent. An alert carries the job's
 name, what happened, when and the exit code, and never a job's output or data."""
 
+import logging
 import sqlite3
 from collections.abc import Callable, Sequence
-from datetime import datetime, timedelta, tzinfo
+from datetime import date, datetime, timedelta, tzinfo
 
 from cats_eye import db, durations, mail, secrets
 from cats_eye.clock import Clock, from_text, show, show_time, to_text
 from cats_eye.model import WORDS, Job, Run, RunState, Try
 
+_log = logging.getLogger("cats_eye.scheduler")  # alerts are sent by the scheduler
 RETRY_S = 300
 KINDS = frozenset({"failed", "interrupted", "rerun", "late", "check"})
 _WITH_JOBS_AFTER = frozenset({"failed", "interrupted", "check"})
@@ -37,6 +39,10 @@ def _first_line(kind: str, name: str, run: Run, tz: tzinfo) -> tuple[str, str]:
     return "was skipped", f"{name} was skipped because its check did not pass in time."
 
 
+# A try cats-eye ended itself: its row may hold the kill's code (older rows do), not the job's.
+_ENDED_BY_US = (RunState.TIMED_OUT.value, RunState.STOPPED.value)
+
+
 def compose(
     kind: str,
     job: Job,
@@ -56,7 +62,7 @@ def compose(
     moment = when or run.ended_at
     if moment is not None:
         lines.append(f"When: {show(moment, tz)}")
-    if tries and tries[-1].exit_code is not None:
+    if tries and tries[-1].exit_code is not None and tries[-1].result not in _ENDED_BY_US:
         lines.append(f"Exit code: {tries[-1].exit_code}")
     if len(tries) > 1:
         lines.append(f"Tries: {len(tries)}")
@@ -89,29 +95,44 @@ def scheduler_error(when: datetime, tz: tzinfo) -> tuple[str, str]:
     )
 
 
+def period_of(periods: Sequence[tuple[datetime, datetime]], due: datetime) -> int:
+    """Which of the periods cats-eye was not running, each (from, to) in order, a run missed or
+    starting late is told under: the last one that began at or before its due time, else the
+    first. A run that came due while cats-eye ran but could not work out what to start is told
+    under the period before it."""
+    found = 0
+    for index, (down_from, _) in enumerate(periods):
+        if down_from <= due:
+            found = index
+    return found
+
+
 def compose_downtime(
-    down_from: datetime,
-    back_at: datetime,
+    periods: Sequence[tuple[datetime, datetime]],
     missed: Sequence[tuple[Job, Run]],
     late: Sequence[tuple[Job, Run]],
     tz: tzinfo,
 ) -> tuple[str, str]:
-    """The subject and body of the one alert after the scheduler was not running: how long, then
-    what was missed and what is starting late, which may still wait for its check or its turn. A
-    list that is empty has no line. Each job is named once, in order of its earliest due time:
-    `<name> (due <time>)` for one run, `<name> (<N> runs, last due <time>)` for several. A time on
-    another day than the one the scheduler came back on shows its day."""
-    back_day = back_at.astimezone(tz).date()
+    """The subject and body of the one alert after the scheduler was not running, for each period
+    it was not, (from, to) in order: how long in all, then each period with what was missed and
+    what is starting late, which may still wait for its check or its turn; a run is told under
+    the period it came due in (`period_of`). A blank line comes between periods, and a list that
+    is empty has no line. Each job is named once in a list, in order of its earliest due time:
+    `<name> (due <time>)` for one run, `<name> (<N> runs, last due <time>)` for several. A time
+    on another day than the one its period ended on shows its day."""
 
-    def due(moment: datetime) -> str:
-        same_day = moment.astimezone(tz).date() == back_day
-        return show_time(moment, tz) if same_day else show(moment, tz)
+    def listed(pairs: Sequence[tuple[Job, Run]], back_day: date) -> str:
+        def due(moment: datetime) -> str:
+            same_day = moment.astimezone(tz).date() == back_day
+            return show_time(moment, tz) if same_day else show(moment, tz)
 
-    def listed(pairs: Sequence[tuple[Job, Run]]) -> str:
         by_job: dict[str, tuple[Job, list[datetime]]] = {}
         for job, run in pairs:
             by_job.setdefault(job.key, (job, []))[1].append(run.due_at)
-        ordered = sorted(by_job.values(), key=lambda entry: (min(entry[1]), entry[0].name))
+        ordered = sorted(
+            by_job.values(),
+            key=lambda entry: (min(entry[1]), entry[0].name.casefold(), entry[0].key),
+        )
         parts = []
         for job, dues in ordered:
             name = " ".join(job.name.split())  # one line, so a name cannot add mail headers
@@ -121,13 +142,21 @@ def compose_downtime(
                 parts.append(f"{name} ({len(dues)} runs, last due {due(max(dues))})")
         return ", ".join(parts)
 
-    lines = [f"cats-eye was not running from {show(down_from, tz)} to {show(back_at, tz)}."]
-    if missed:
-        lines.append(f"Missed: {listed(missed)}")
-    if late:
-        lines.append(f"Starting late: {listed(late)}")
-    gap = durations.show(max(0, int((back_at - down_from).total_seconds())))
-    return f"cats-eye was not running for {gap}", "\n".join(lines) + "\n"
+    paragraphs = []
+    for index, (down_from, back_at) in enumerate(periods):
+        back_day = back_at.astimezone(tz).date()
+        missed_here = [p for p in missed if period_of(periods, p[1].due_at) == index]
+        late_here = [p for p in late if period_of(periods, p[1].due_at) == index]
+        lines = [f"cats-eye was not running from {show(down_from, tz)} to {show(back_at, tz)}."]
+        if missed_here:
+            lines.append(f"Missed: {listed(missed_here, back_day)}")
+        if late_here:
+            lines.append(f"Starting late: {listed(late_here, back_day)}")
+        paragraphs.append("\n".join(lines) + "\n")
+    seconds = sum(
+        max(0, int((back_at - down_from).total_seconds())) for down_from, back_at in periods
+    )
+    return f"cats-eye was not running for {durations.show(seconds)}", "\n".join(paragraphs)
 
 
 def keepalive_quiet(last: datetime, tz: tzinfo) -> tuple[str, str]:
@@ -184,6 +213,86 @@ def _reason(error: Exception) -> str:
     return f"the email could not be sent ({type(error).__name__})"
 
 
+class Outbox:
+    """Sends the waiting alerts, and remembers an alert it sent but could not mark sent (the
+    database was locked or the disk failed), so the next pass retries only the mark and the email
+    does not go out again. The memory is this object's, so whoever sends owns one. A process that
+    dies in between may send that alert once more: a duplicate is better than a lost alert."""
+
+    def __init__(self) -> None:
+        self._unmarked: dict[int, datetime] = {}  # alert id -> when it was sent
+
+    def _mark(self, conn: sqlite3.Connection, alert_id: int, sent_at: datetime) -> bool:
+        """Mark one alert sent; False (kept to retry) when the database cannot take it."""
+        try:
+            with db.transaction(conn):
+                conn.execute(
+                    "UPDATE alerts SET sent_at = ?, last_error = NULL, error_at = NULL, "
+                    "next_try_at = NULL WHERE id = ? AND sent_at IS NULL",
+                    (to_text(sent_at), alert_id),
+                )
+        except Exception as error:  # only its kind is logged: its text could quote a password
+            self._unmarked[alert_id] = sent_at
+            _log.error(
+                "alert %d was sent but could not be marked sent (%s); the mark is tried again",
+                alert_id,
+                type(error).__name__,
+            )
+            return False
+        self._unmarked.pop(alert_id, None)
+        return True
+
+    def send_pending(
+        self,
+        conn: sqlite3.Connection,
+        now: datetime,
+        *,
+        send: Callable[[sqlite3.Connection, str, str], None] = mail.send_now,
+        clock: Clock | None = None,
+    ) -> int:
+        """Send each alert that is waiting, fewest tries first, then oldest. Returns how many were
+        sent.
+
+        The first failure ends the pass and is kept on that alert, with when it happened. Every
+        alert still waiting gets its next try RETRY_S after the moment of the failure (the clock's
+        time when one is given, else `now`). Until then no alert is tried, one recorded since
+        included, so a mail server that does not answer costs at most one slow failure per
+        RETRY_S. A wait whose failure is later than `now` is over: the clock was set back. An
+        alert the server keeps refusing drops behind newer ones instead of holding them back. An
+        alert that was sent but could not be marked sent is not sent again: only its mark is
+        retried. A failure to send never raises."""
+        for alert_id, sent_at in list(self._unmarked.items()):
+            if not self._mark(conn, alert_id, sent_at):
+                return 0
+        due = conn.execute(
+            "SELECT * FROM alerts WHERE sent_at IS NULL ORDER BY attempts, id"
+        ).fetchall()
+        waits = {from_text(row["next_try_at"]) for row in due if row["next_try_at"] is not None}
+        if any(wait - timedelta(seconds=RETRY_S) <= now < wait for wait in waits):
+            return 0
+        sent = 0
+        for row in due:
+            try:
+                send(conn, row["subject"], row["body"])
+            except Exception as error:
+                failed_at = clock.now() if clock is not None else now
+                next_try = to_text(failed_at + timedelta(seconds=RETRY_S))
+                with db.transaction(conn):
+                    conn.execute(
+                        "UPDATE alerts SET attempts = attempts + 1, last_error = ?, error_at = ? "
+                        "WHERE id = ?",
+                        (_reason(error), to_text(failed_at), row["id"]),
+                    )
+                    conn.execute(
+                        "UPDATE alerts SET next_try_at = ? WHERE sent_at IS NULL", (next_try,)
+                    )
+                return sent
+            sent += 1
+            if not self._mark(conn, row["id"], now):
+                break  # the database is not taking writes: the rest waits for the next pass
+        return sent
+
+
 def send_pending(
     conn: sqlite3.Connection,
     now: datetime,
@@ -191,44 +300,8 @@ def send_pending(
     send: Callable[[sqlite3.Connection, str, str], None] = mail.send_now,
     clock: Clock | None = None,
 ) -> int:
-    """Send each alert that is waiting, fewest tries first, then oldest. Returns how many were
-    sent.
-
-    The first failure ends the pass and is kept on that alert. Every alert still waiting gets
-    its next try RETRY_S after the moment of the failure (the clock's time when one is given,
-    else `now`). Until then no alert is tried, one recorded since included, so a mail server
-    that does not answer costs at most one slow failure per RETRY_S. A wait whose failure is
-    later than `now` is over: the clock was set back. An alert the server keeps refusing drops
-    behind newer ones instead of holding them back. A failure to send never raises."""
-    due = conn.execute(
-        "SELECT * FROM alerts WHERE sent_at IS NULL ORDER BY attempts, id"
-    ).fetchall()
-    waits = {from_text(row["next_try_at"]) for row in due if row["next_try_at"] is not None}
-    if any(wait - timedelta(seconds=RETRY_S) <= now < wait for wait in waits):
-        return 0
-    sent = 0
-    for row in due:
-        try:
-            send(conn, row["subject"], row["body"])
-        except Exception as error:
-            failed_at = clock.now() if clock is not None else now
-            next_try = to_text(failed_at + timedelta(seconds=RETRY_S))
-            with db.transaction(conn):
-                conn.execute(
-                    "UPDATE alerts SET attempts = attempts + 1, last_error = ? WHERE id = ?",
-                    (_reason(error), row["id"]),
-                )
-                conn.execute("UPDATE alerts SET next_try_at = ? WHERE sent_at IS NULL", (next_try,))
-            return sent
-        else:
-            with db.transaction(conn):
-                conn.execute(
-                    "UPDATE alerts SET sent_at = ?, last_error = NULL, next_try_at = NULL "
-                    "WHERE id = ? AND sent_at IS NULL",
-                    (to_text(now), row["id"]),
-                )
-            sent += 1
-    return sent
+    """`Outbox.send_pending` with an outbox that forgets: for a caller that sends once."""
+    return Outbox().send_pending(conn, now, send=send, clock=clock)
 
 
 def waiting(conn: sqlite3.Connection) -> tuple[int, str | None]:
@@ -236,7 +309,7 @@ def waiting(conn: sqlite3.Connection) -> tuple[int, str | None]:
     count = conn.execute("SELECT COUNT(*) FROM alerts WHERE sent_at IS NULL").fetchone()[0]
     error = conn.execute(
         "SELECT last_error FROM alerts WHERE sent_at IS NULL AND last_error IS NOT NULL "
-        "ORDER BY id DESC LIMIT 1"
+        "ORDER BY error_at DESC, id DESC LIMIT 1"
     ).fetchone()
     return count, None if error is None else error["last_error"]
 

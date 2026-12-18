@@ -2,13 +2,17 @@
 stop request and record the result, even if the scheduler has died meanwhile.
 
 The time limit is measured on a monotonic clock: the clock the moments are stored on moves in
-whole seconds and can be stepped by a time sync, and neither may cut a run short."""
+whole seconds and can be stepped by a time sync, and neither may cut a run short. That clock must
+also count time asleep, as a wall-clock limit does, so `_awake_clock` picks one that does on each
+system (Python's own `time.monotonic` stops while a Mac or Linux PC sleeps)."""
 
 import logging
 import os
 import sqlite3
+import sys
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -21,6 +25,17 @@ RETRY_EVERY_S = 3.0
 GIVE_UP_AFTER_S = 300.0
 
 
+def _awake_clock() -> Callable[[], float]:
+    """A monotonic clock that keeps counting while the PC sleeps. Windows' `time.monotonic` does;
+    on macOS it stops, so `CLOCK_MONOTONIC` is read directly (it counts sleep there); on Linux
+    `CLOCK_BOOTTIME` counts it."""
+    if sys.platform == "darwin":
+        return lambda: time.clock_gettime(time.CLOCK_MONOTONIC)
+    if sys.platform == "linux":
+        return lambda: time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic
+
+
 def run(
     home: Path,
     run_id: int,
@@ -29,15 +44,16 @@ def run(
     poll_every: float = 1.0,
     beat_every: float = 5.0,
     sleep: Callable[[float], None] = time.sleep,
-    monotonic: Callable[[], float] = time.monotonic,
+    monotonic: Callable[[], float] | None = None,
 ) -> int:
     """Run the try the run is on. 0 when the result was recorded; 1 when there was nothing to
     run (no such run, not running, or a runner already took this try). `monotonic` gives the
-    seconds the time limit is measured in."""
+    seconds the time limit is measured in (default: a clock that counts time asleep)."""
     log = logs.setup(home, "runner")
     conn = db.connect(home)
+    watch = monotonic if monotonic is not None else _awake_clock()
     try:
-        return _run(home, conn, run_id, clock, poll_every, beat_every, sleep, monotonic, log)
+        return _run(home, conn, run_id, clock, poll_every, beat_every, sleep, watch, log)
     finally:
         conn.close()
 
@@ -58,7 +74,13 @@ def _run(
         if the_run is None or the_run.state is not RunState.RUNNING:
             log.info("run %s is not running, so there is nothing to run", run_id)
             return 1
-        job = store.get_job(conn, the_run.job_key)
+        # The job as it was when the run took its turn, whose shares the run holds: one saved
+        # since, while this process was starting, waits for the next turn.
+        try:
+            job = store.job_at_turn(conn, the_run)
+        except store.JobAtTurnUnreadable as error:
+            log.error("run %s: %s", run_id, error)
+            return 1
         if job is None:
             log.error("run %s belongs to the unknown job %s", run_id, the_run.job_key)
             return 1
@@ -76,7 +98,7 @@ def _run(
         # Asked to stop after it was given its turn: its command is never started, and the try
         # ends stopped, as a stop while it runs ends it.
         log.info("run %s try %s was asked to stop before it started", run_id, number)
-        _finish(conn, run_id, number, try_id, clock, sleep, log, Outcome(None, False, True))
+        _finish(conn, run_id, number, try_id, clock, sleep, log, Outcome(None, False, True), job)
         return 0
     # Its stored secrets, if it names any: a value that cannot be found is never a reason not to
     # start (spec 5.4). Looking them up can take a while (a file on a share that does not
@@ -104,7 +126,7 @@ def _run(
         )
         if looked is None:
             log.info("run %s try %s: %s before it started", run_id, number, waiting.why)
-            _finish(conn, run_id, number, try_id, clock, sleep, log, waiting.outcome)
+            _finish(conn, run_id, number, try_id, clock, sleep, log, waiting.outcome, job)
             return 0
         found = looked
         if found.trouble is not None:
@@ -127,7 +149,7 @@ def _run(
         except OSError:
             pass  # no output file to say it in: the log says it
         log.warning("run %s try %s could not start: %s", run_id, number, problem)
-        _finish(conn, run_id, number, try_id, clock, sleep, log, Outcome(None, False, False))
+        _finish(conn, run_id, number, try_id, clock, sleep, log, Outcome(None, False, False), job)
         return 0
     try:
         outcome = _watch(
@@ -146,11 +168,11 @@ def _run(
         )
         if outcome is None:
             child.kill_tree()  # two copies of one job must never run at once
-            _finish(conn, run_id, number, try_id, clock, sleep, log, None)
+            _finish(conn, run_id, number, try_id, clock, sleep, log, None, job)
         else:
             if outcome.stopped or outcome.timed_out:
                 _drop_partial(job, the_run, log)
-            _finish(conn, run_id, number, try_id, clock, sleep, log, outcome)
+            _finish(conn, run_id, number, try_id, clock, sleep, log, outcome, job)
     except BaseException:
         child.kill_tree()  # no job may keep running once its run can no longer be recorded
         log.exception("run %s try %s: unexpected error", run_id, number)
@@ -195,7 +217,7 @@ class _Waiting:
             return False
         now = self._clock.now()
         last = self._last_beat
-        if last is None or (now - last).total_seconds() >= self._beat_every:
+        if last is None or not 0 <= (now - last).total_seconds() < self._beat_every:
             beat = _beat(self._conn, self._run_id, self._number, now, self._log)
             if beat is False:
                 self.why, self.outcome = "the run had moved on", None
@@ -340,12 +362,12 @@ def _watch(
             asked = False
         if asked:
             child.kill_tree()
-            return Outcome(child.poll(), False, True)
+            return Outcome(None, False, True)  # the kill's code is cats-eye's, not the command's
         if too_long_s is not None and monotonic() - began >= too_long_s:
             child.kill_tree()
-            return Outcome(child.poll(), True, False)
+            return Outcome(None, True, False)
         now = clock.now()
-        if last_beat is None or (now - last_beat).total_seconds() >= beat_every:
+        if last_beat is None or not 0 <= (now - last_beat).total_seconds() < beat_every:
             beat = _beat(conn, run_id, number, now, log)
             if beat is False:
                 return None
@@ -363,13 +385,18 @@ def _finish(
     sleep: Callable[[float], None],
     log: logging.Logger,
     outcome: Outcome | None,
+    ran: Job,
 ) -> None:
     """Record the try, then the run as it is now (a stop request made meanwhile must be kept).
 
     With no outcome the run had moved on: the command was ended, the try is recorded as
     interrupted and the run is left alone. Otherwise the run is written only while it is still
     running this try: if the scheduler judged it interrupted, or it has been started again, the
-    try is recorded and the run left as it is. A busy database is waited out."""
+    try is recorded and the run left as it is. A busy database is waited out.
+
+    Its exit code is judged by the "not yet" codes of the job that ran (`ran`, the job as it was
+    when the run took its turn); whether the job is off, its tries and its wait before the next
+    try are the job's as it is now, since they decide what happens next."""
     now = clock.now()
 
     def write() -> str:
@@ -385,7 +412,7 @@ def _finish(
             assert job is not None  # a removed job keeps its row
             ended = rules.finish_try(
                 fresh,
-                job,
+                replace(job, not_yet=ran.not_yet),
                 now,
                 exit_code=outcome.exit_code,
                 timed_out=outcome.timed_out,

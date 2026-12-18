@@ -30,14 +30,13 @@ from cats_eye import (
     store,
     stored_secrets,
 )
-from cats_eye.clock import Clock, from_text, local_zone, show
+from cats_eye.clock import Clock, from_text, local_zone, show, to_text
 from cats_eye.model import After, Job
-from cats_eye.scheduler import heartbeat_is_fresh
+from cats_eye.scheduler import heartbeat_is_fresh, keepalive_is_missed, keepalive_is_quiet
 from cats_eye.setup_cmd import TASK_NAME
 from cats_eye.stored_secrets import FILE, KEPT, give
 
 MINIMUM_PYTHON = (3, 12)
-KEEPER_SILENT_S = 20 * 60
 _NS = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
 _UTC_PINNED = re.compile(r"(Z|[+-]\d\d:?\d\d)$")
 _ISO_LIMIT = re.compile(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$")
@@ -169,11 +168,84 @@ def check_task(xml: str | None, python: str, home: Path) -> list[Result]:
         )
 
     arguments = text_of("Actions/Exec/Arguments") or ""
-    if str(home).casefold() in arguments.casefold():
+    found = _home_argument(arguments)
+    if found is not None and '"' in found:
+        results.append(
+            _warn(
+                f"{label}: the task's data folder cannot be read from its arguments; "
+                "run setup again"
+            )
+        )
+    elif _same_folder(found, str(home)):
         results.append(_ok(f"{label}: the task uses this data folder"))
     else:
         results.append(_warn(f"{label}: the task's arguments do not name the data folder {home}"))
     return results
+
+
+def split_windows_command_line(line: str) -> list[str]:
+    """Split a command line the way Windows (CommandLineToArgvW) does: double quotes group,
+    2n backslashes before a quote are n backslashes and the quote groups, 2n+1 are n backslashes
+    and a literal quote, backslashes elsewhere are literal."""
+    args: list[str] = []
+    current: list[str] = []
+    started = in_quotes = False
+    i = 0
+    while i < len(line):
+        char = line[i]
+        if char == "\\":
+            count = 0
+            while i < len(line) and line[i] == "\\":
+                count += 1
+                i += 1
+            started = True
+            if i < len(line) and line[i] == '"':
+                current.append("\\" * (count // 2))
+                if count % 2:
+                    current.append('"')
+                    i += 1
+            else:
+                current.append("\\" * count)
+            continue
+        if char == '"':
+            in_quotes = not in_quotes
+            started = True
+        elif char in " \t" and not in_quotes:
+            if started:
+                args.append("".join(current))
+                current, started = [], False
+        else:
+            current.append(char)
+            started = True
+        i += 1
+    if started:
+        args.append("".join(current))
+    return args
+
+
+def _home_argument(arguments: str) -> str | None:
+    """The value of --home in the task's arguments, or None when there is none."""
+    parts = split_windows_command_line(arguments)
+    for index, part in enumerate(parts):
+        if part == "--home" and index + 1 < len(parts):
+            value = parts[index + 1]
+        elif part.startswith("--home="):
+            value = part[len("--home=") :]
+        else:
+            continue
+        return value
+    return None
+
+
+def _same_folder(found: str | None, home: str) -> bool:
+    """Whole paths, ignoring case, slash direction and a trailing backslash."""
+    if found is None:
+        return False
+
+    def normal(path: str) -> str:
+        return path.replace("/", "\\").rstrip("\\").casefold()
+
+    return normal(found) == normal(home)
 
 
 def _python() -> list[Result]:
@@ -295,15 +367,25 @@ def _keeper(conn: sqlite3.Connection, clock: Clock, platform: str) -> list[Resul
     if beat is None:
         text = "Keep-alive: it has never checked in"
         return [_fail(text) if platform == "win32" else _warn(text)]
-    age = max(0, int((clock.now() - beat.beat_at).total_seconds()))
-    mode = store.get_setting(conn, "keeper.mode")
-    suffix = {
-        "stays": ", and it stays running",
-        "exits": ", and it exits after each check",
-    }.get(mode or "", "")
-    text = f"Keep-alive: checked in {durations.show(age)} ago{suffix}"
-    results = [_fail(text) if age >= KEEPER_SILENT_S else _ok(text)]
-    return results
+    now = clock.now()
+    quiet = keepalive_is_quiet(beat.beat_at, now)
+    missed = keepalive_is_missed(beat.beat_at, now)
+    if beat.beat_at > now and missed:
+        ahead = durations.show(int((beat.beat_at - now).total_seconds()))
+        text = f"Keep-alive: its last check-in is dated {ahead} in the future"
+    else:
+        age = max(0, int((now - beat.beat_at).total_seconds()))
+        mode = store.get_setting(conn, "keeper.mode")
+        suffix = {
+            "stays": ", and it stays running",
+            "exits": ", and it exits after each check",
+        }.get(mode or "", "")
+        text = f"Keep-alive: checked in {durations.show(age)} ago{suffix}"
+    if quiet:
+        return [_fail(text)]
+    if missed:
+        return [_warn(f"{text}; restart will be refused until the keep-alive checks in again")]
+    return [_ok(text)]
 
 
 def _task(home: Path, run: Run, platform: str) -> list[Result]:
@@ -319,19 +401,69 @@ def _task(home: Path, run: Run, platform: str) -> list[Result]:
     return check_task(xml, sys.executable, home)
 
 
-def _password_store(conn: sqlite3.Connection) -> list[Result]:
+def _current_probe(conn: sqlite3.Connection) -> str | None:
+    """The hash of the probe in the password store when it is the one saved, else None."""
+    saved = store.get_setting(conn, "probe.sha256")
+    value = secrets.get("probe")
+    if saved is not None and value is not None and _sha256(value) == saved:
+        return saved
+    return None
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _put_probe(conn: sqlite3.Connection, clock: Clock) -> str:
+    """Replace the probe, in the order the scheduler's check relies on (see
+    `Scheduler._password_store_state`): mark it as being replaced, put the value, then save the
+    hash and clear the mark in one write. Returns the hash."""
+    token = os.urandom(16).hex()
+    digest = _sha256(token)
+    store.set_setting(conn, scheduler.PROBE_REPLACING, to_text(clock.now()))
+    try:
+        secrets.put("probe", token)
+    except BaseException:
+        store.set_setting(conn, scheduler.PROBE_REPLACING, None)
+        raise
+    with db.transaction(conn):
+        store.set_setting(conn, "probe.sha256", digest)
+        store.set_setting(conn, scheduler.PROBE_REPLACING, None)
+    return digest
+
+
+def _password_store(conn: sqlite3.Connection, clock: Clock) -> list[Result]:
+    """A probe is left in the password store for the scheduler to read from its own session. One
+    that is still in place is kept, so the scheduler's answer stays an answer for it; a new one
+    is written only when there is none, and the line then says the scheduler has not read it."""
     try:
         name = secrets.backend()
-        token = os.urandom(16).hex()
-        secrets.put("probe", token)
-        store.set_setting(conn, "probe.sha256", hashlib.sha256(token.encode()).hexdigest())
-        readable = secrets.get("probe") == token
+        digest = _current_probe(conn)
+        if digest is None:
+            digest = _put_probe(conn, clock)
+        value = secrets.get("probe")
+        readable = value is not None and _sha256(value) == digest
     except secrets.Unavailable as error:
         return [_fail(f"Password store: it cannot be used here ({error})")]
-    seen = store.get_setting(conn, "selfcheck.password_store") or "not checked yet"
-    text = f"Password store: {name}; read by the scheduler: {seen}"
     if not readable:
         return [_fail(f"Password store: {name} did not give back what was stored")]
+    seen = store.get_setting(conn, "selfcheck.password_store")
+    at = store.get_setting(conn, "selfcheck.password_store_at")
+    ago = (
+        f"{durations.show(max(0, durations.between(from_text(at), clock.now())))} ago" if at else ""
+    )
+    prefix = f"Password store: {name}; read by the scheduler:"
+    if seen is None:
+        return [_warn(f"{prefix} not checked yet")]
+    if store.get_setting(conn, "selfcheck.password_store_probe") != digest:
+        return [
+            _warn(
+                f"{prefix} not yet for the probe left now; its last answer, {seen}"
+                + (f", was {ago}" if ago else "")
+                + ", for an earlier one"
+            )
+        ]
+    text = f"{prefix} {seen}" + (f", checked {ago}" if ago else "")
     if seen == "ok":
         return [_ok(text)]
     if seen in ("not checked yet", "no probe yet"):
@@ -503,7 +635,7 @@ def checks(
     needs_db("Dashboard", lambda conn: _dashboard(conn, clock, zone))
     needs_db("Keep-alive", lambda conn: _keeper(conn, clock, platform))
     results += _safe("Keep-alive task", lambda: _task(home, run, platform))
-    needs_db("Password store", _password_store)
+    needs_db("Password store", lambda conn: _password_store(conn, clock))
     needs_db("Mail", lambda conn: _mail(conn, smtp))
     needs_db("Stored secrets", _stored_secrets)
     needs_db("Database connections", lambda conn: _connections(home, conn))

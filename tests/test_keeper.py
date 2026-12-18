@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from cats_eye import cli, db, keeper, paths, proc, store
+from cats_eye import cli, db, keeper, mail, paths, proc, store
 from cats_eye.clock import FakeClock, utc
 
 NOW = utc(2026, 12, 8, 16)
@@ -36,7 +36,7 @@ class Started:
         part = args[-1]
         if _for(self.beats, part):
             conn = db.connect(self.home)
-            store.beat(conn, part, 4242, self.clk.now())
+            store.beat(conn, part, 4242, self.clk.now(), started_at=self.clk.now())
             conn.close()
         return proc.Spawned(4242, _for(self.left, part))
 
@@ -57,7 +57,13 @@ def with_an_old_beat(home: Path, clk: FakeClock, part: str) -> keeper.Spawn:
     def spawning(args: list[str], log: Path) -> proc.Spawned:
         if args[-1] == part:
             with closing(db.connect(home)) as conn:
-                store.beat(conn, part, 7, clk.now() - timedelta(seconds=10))
+                store.beat(
+                    conn,
+                    part,
+                    7,
+                    clk.now() - timedelta(seconds=10),
+                    started_at=clk.now() - timedelta(seconds=10),
+                )
         return spawn(args, log)
 
     return spawning
@@ -66,14 +72,14 @@ def with_an_old_beat(home: Path, clk: FakeClock, part: str) -> keeper.Spawn:
 def dashboard_running(home: Path, when: datetime = NOW) -> None:
     """A dashboard heartbeat at `when`, so a pass leaves the dashboard alone."""
     conn = db.connect(home)
-    store.beat(conn, DASHBOARD, 4343, when)
+    store.beat(conn, DASHBOARD, 4343, when, started_at=when)
     conn.close()
 
 
 def test_a_healthy_scheduler_is_left_alone(home: Path):
     clk = FakeClock(NOW)
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 1, NOW)
+    store.beat(conn, "scheduler", 1, NOW, started_at=NOW)
     dashboard_running(home)
     spawn = started(home, clk)
     assert keeper.run(home, clk, spawn=spawn) == 0
@@ -97,7 +103,13 @@ def test_a_missing_scheduler_is_started(home: Path):
 
 def test_a_stale_heartbeat_counts_as_missing(home: Path):
     clk = FakeClock(NOW)
-    store.beat(db.connect(home), "scheduler", 1, NOW - timedelta(seconds=60))
+    store.beat(
+        db.connect(home),
+        "scheduler",
+        1,
+        NOW - timedelta(seconds=60),
+        started_at=NOW - timedelta(seconds=60),
+    )
     dashboard_running(home)
     spawn = started(home, clk)
     keeper.run(home, clk, spawn=spawn, sleep=no_sleep)
@@ -106,7 +118,13 @@ def test_a_stale_heartbeat_counts_as_missing(home: Path):
 
 def test_a_heartbeat_just_inside_the_limit_is_healthy(home: Path):
     clk = FakeClock(NOW)
-    store.beat(db.connect(home), "scheduler", 1, NOW - timedelta(seconds=59))
+    store.beat(
+        db.connect(home),
+        "scheduler",
+        1,
+        NOW - timedelta(seconds=59),
+        started_at=NOW - timedelta(seconds=59),
+    )
     dashboard_running(home)
     spawn = started(home, clk)
     keeper.run(home, clk, spawn=spawn, sleep=no_sleep)
@@ -116,7 +134,13 @@ def test_a_heartbeat_just_inside_the_limit_is_healthy(home: Path):
 def test_a_heartbeat_an_hour_ahead_is_not_a_running_scheduler(home: Path):
     # The scheduler beat while the clock ran an hour fast, then died; the clock was set right.
     clk = FakeClock(NOW)
-    store.beat(db.connect(home), "scheduler", 1, NOW + timedelta(hours=1))
+    store.beat(
+        db.connect(home),
+        "scheduler",
+        1,
+        NOW + timedelta(hours=1),
+        started_at=NOW + timedelta(hours=1),
+    )
     dashboard_running(home)
     spawn = started(home, clk)
     keeper.run(home, clk, spawn=spawn, sleep=no_sleep)
@@ -126,7 +150,13 @@ def test_a_heartbeat_an_hour_ahead_is_not_a_running_scheduler(home: Path):
 
 def test_a_heartbeat_an_hour_ahead_is_not_the_first_beat_of_the_one_it_started(home: Path):
     clk = FakeClock(NOW)
-    store.beat(db.connect(home), "scheduler", 1, NOW + timedelta(hours=1))
+    store.beat(
+        db.connect(home),
+        "scheduler",
+        1,
+        NOW + timedelta(hours=1),
+        started_at=NOW + timedelta(hours=1),
+    )
     keeper.run(
         home,
         clk,
@@ -138,7 +168,13 @@ def test_a_heartbeat_an_hour_ahead_is_not_the_first_beat_of_the_one_it_started(h
 
 def test_a_heartbeat_a_few_seconds_ahead_is_still_a_running_scheduler(home: Path):
     clk = FakeClock(NOW)  # a small correction set the clock back a few seconds
-    store.beat(db.connect(home), "scheduler", 1, NOW + timedelta(seconds=5))
+    store.beat(
+        db.connect(home),
+        "scheduler",
+        1,
+        NOW + timedelta(seconds=5),
+        started_at=NOW + timedelta(seconds=5),
+    )
     dashboard_running(home)
     spawn = started(home, clk)
     keeper.run(home, clk, spawn=spawn, sleep=no_sleep)
@@ -155,14 +191,15 @@ def test_it_stays_when_windows_would_not_let_the_scheduler_leave(home: Path):
     def sleep(seconds: float) -> None:  # time passes, and the scheduler it started keeps beating
         sleeps.append(seconds)
         clk.advance(seconds=int(seconds))
-        store.beat(conn, "scheduler", 4242, clk.now())
-        store.beat(conn, DASHBOARD, 4343, clk.now())
+        store.beat(conn, "scheduler", 4242, clk.now(), started_at=clk.now())
+        store.beat(conn, DASHBOARD, 4343, clk.now(), started_at=clk.now())
 
     keeper.run(home, clk, spawn=spawn, sleep=sleep, max_passes=3)
     assert store.get_setting(conn, "keeper.mode") == "stays"
     assert sleeps == [60, 60] and len(spawn.calls) == 1
     beat = store.heartbeat(conn, "keeper")
-    assert beat is not None and beat.beat_at == clk.now()
+    # It beats at each pass; it started once, when the keeper did.
+    assert beat is not None and (beat.started_at, beat.beat_at) == (NOW, clk.now())
 
 
 def test_while_it_stays_a_pass_that_fails_is_logged_and_the_passes_go_on(
@@ -182,8 +219,8 @@ def test_while_it_stays_a_pass_that_fails_is_logged_and_the_passes_go_on(
 
     def sleep(seconds: float) -> None:
         clk.advance(seconds=int(seconds))
-        store.beat(conn, "scheduler", 4242, clk.now())
-        store.beat(conn, DASHBOARD, 4343, clk.now())
+        store.beat(conn, "scheduler", 4242, clk.now(), started_at=clk.now())
+        store.beat(conn, DASHBOARD, 4343, clk.now(), started_at=clk.now())
 
     monkeypatch.setattr(keeper, "_pass", locked_once)
     dashboard_running(home)
@@ -215,7 +252,7 @@ def test_a_failure_noting_the_pass_that_made_it_stay_does_not_end_it(
 
     def sleep(seconds: float) -> None:
         clk.advance(seconds=int(seconds))
-        store.beat(conn, "scheduler", 4242, clk.now())
+        store.beat(conn, "scheduler", 4242, clk.now(), started_at=clk.now())
 
     monkeypatch.setattr(keeper, "_note", locked_once)
     spawn = started(home, clk, left=False)
@@ -247,7 +284,7 @@ def test_a_scheduler_that_never_beats_is_a_problem_and_a_later_healthy_pass_clea
         sleep=lambda s: clk.advance(seconds=int(s)),
     )
     assert store.get_setting(conn, "keeper.problem") == "the scheduler did not start"
-    store.beat(conn, "scheduler", 1, clk.now())
+    store.beat(conn, "scheduler", 1, clk.now(), started_at=clk.now())
     keeper.run(home, clk, spawn=started(home, clk))
     assert store.get_setting(conn, "keeper.problem") is None
 
@@ -328,7 +365,7 @@ def a_pass_with_the_lock_held(home: Path, *, beats: bool) -> tuple[str | None, l
     the keeper waits for the lock. The keeper's problem afterwards, and the subjects it emailed."""
     clk = FakeClock(NOW)
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 1, NOW - timedelta(hours=2))
+    store.beat(conn, "scheduler", 1, NOW - timedelta(hours=2), started_at=NOW - timedelta(hours=2))
     dashboard_running(home)
     held = proc.Lock.acquire(paths.lock_file(home))
     assert held is not None
@@ -337,7 +374,9 @@ def a_pass_with_the_lock_held(home: Path, *, beats: bool) -> tuple[str | None, l
     def sleep(seconds: float) -> None:
         sleeps.append(seconds)
         if beats and len(sleeps) == 3:
-            store.beat(conn, "scheduler", 1, clk.now())  # its first tick after the wake
+            store.beat(
+                conn, "scheduler", 1, clk.now(), started_at=clk.now()
+            )  # its first tick after the wake
 
     sent: list[str] = []
     spawn = started(home, clk)
@@ -389,7 +428,7 @@ def test_the_outcome_of_a_pass_is_logged(home: Path):
 def test_the_keeper_command_runs_one_pass(home: Path):
     clk = FakeClock(NOW)
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 1, NOW)
+    store.beat(conn, "scheduler", 1, NOW, started_at=NOW)
     dashboard_running(home)  # this spawn is the real one: it must start nothing
     assert cli.main(["keeper"], clock=clk) == 0
     assert store.heartbeat(conn, "keeper") is not None
@@ -401,7 +440,7 @@ def test_the_keeper_command_runs_one_pass(home: Path):
 def test_a_missing_dashboard_is_started(home: Path):
     clk = FakeClock(NOW)
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 1, NOW)
+    store.beat(conn, "scheduler", 1, NOW, started_at=NOW)
     spawn = started(home, clk)
     assert keeper.run(home, clk, spawn=spawn, sleep=no_sleep) == 0
     assert spawn.calls == [
@@ -416,7 +455,7 @@ def test_a_missing_dashboard_is_started(home: Path):
 def test_a_stale_dashboard_heartbeat_counts_as_missing(home: Path):
     clk = FakeClock(NOW)
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 1, NOW)
+    store.beat(conn, "scheduler", 1, NOW, started_at=NOW)
     dashboard_running(home, NOW - timedelta(seconds=60))  # it died: an orderly end removes it
     spawn = started(home, clk)
     keeper.run(home, clk, spawn=spawn, sleep=no_sleep)
@@ -426,7 +465,7 @@ def test_a_stale_dashboard_heartbeat_counts_as_missing(home: Path):
 def test_a_running_dashboard_is_left_alone(home: Path):
     clk = FakeClock(NOW)
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 1, NOW)
+    store.beat(conn, "scheduler", 1, NOW, started_at=NOW)
     dashboard_running(home)
     spawn = started(home, clk)
     assert keeper.run(home, clk, spawn=spawn, sleep=no_sleep) == 0
@@ -446,7 +485,7 @@ def test_the_scheduler_is_started_before_the_dashboard(home: Path):
 def test_a_dashboard_that_never_beats_is_noted_and_nothing_is_emailed(home: Path):
     clk = FakeClock(NOW)
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 1, NOW)
+    store.beat(conn, "scheduler", 1, NOW, started_at=NOW)
     sent: list[str] = []
     sleeps: list[float] = []
 
@@ -465,7 +504,9 @@ def test_a_dashboard_that_never_beats_is_noted_and_nothing_is_emailed(home: Path
     assert store.get_setting(conn, keeper.DASHBOARD_PROBLEM) == keeper.DASHBOARD_DID_NOT_START
     assert store.get_setting(conn, keeper.PROBLEM) is None
     assert sent == []
-    store.beat(conn, "scheduler", 1, clk.now())  # a later pass finds both running
+    store.beat(
+        conn, "scheduler", 1, clk.now(), started_at=clk.now()
+    )  # a later pass finds both running
     dashboard_running(home, clk.now())
     keeper.run(
         home, clk, spawn=started(home, clk), sleep=sleep, send=lambda c, s, b: sent.append(s)
@@ -477,7 +518,7 @@ def test_a_dashboard_that_never_beats_is_noted_and_nothing_is_emailed(home: Path
 def test_a_dashboard_beat_from_before_the_spawn_does_not_count(home: Path):
     clk = FakeClock(NOW)
     with closing(db.connect(home)) as conn:
-        store.beat(conn, "scheduler", 1, NOW)
+        store.beat(conn, "scheduler", 1, NOW, started_at=NOW)
     keeper.run(home, clk, spawn=with_an_old_beat(home, clk, DASHBOARD), sleep=no_sleep)
     with closing(db.connect(home)) as conn:
         assert store.get_setting(conn, keeper.DASHBOARD_PROBLEM) == keeper.DASHBOARD_DID_NOT_START
@@ -529,15 +570,15 @@ def test_an_error_looking_at_the_dashboard_does_not_fail_the_pass(
 def test_it_stays_when_windows_would_not_let_the_dashboard_leave(home: Path):
     clk = FakeClock(NOW)
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 1, NOW)
+    store.beat(conn, "scheduler", 1, NOW, started_at=NOW)
     spawn = started(home, clk, left={DASHBOARD: False})
     sleeps: list[float] = []
 
     def sleep(seconds: float) -> None:  # time passes, and both parts keep beating
         sleeps.append(seconds)
         clk.advance(seconds=int(seconds))
-        store.beat(conn, "scheduler", 1, clk.now())
-        store.beat(conn, DASHBOARD, 4242, clk.now())
+        store.beat(conn, "scheduler", 1, clk.now(), started_at=clk.now())
+        store.beat(conn, DASHBOARD, 4242, clk.now(), started_at=clk.now())
 
     keeper.run(home, clk, spawn=spawn, sleep=sleep, max_passes=3)
     assert store.get_setting(conn, "keeper.mode") == "stays"
@@ -549,7 +590,7 @@ def test_a_failure_noting_the_dashboard_that_made_it_stay_does_not_end_it(
 ):
     clk = FakeClock(NOW)
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 1, NOW)
+    store.beat(conn, "scheduler", 1, NOW, started_at=NOW)
     real_set = store.set_setting
     failed: list[str] = []
 
@@ -561,8 +602,8 @@ def test_a_failure_noting_the_dashboard_that_made_it_stay_does_not_end_it(
 
     def sleep(seconds: float) -> None:
         clk.advance(seconds=int(seconds))
-        store.beat(conn, "scheduler", 1, clk.now())
-        store.beat(conn, DASHBOARD, 4242, clk.now())
+        store.beat(conn, "scheduler", 1, clk.now(), started_at=clk.now())
+        store.beat(conn, DASHBOARD, 4242, clk.now(), started_at=clk.now())
 
     monkeypatch.setattr(keeper.store, "set_setting", locked_once)
     spawn = started(home, clk, left={DASHBOARD: False})
@@ -579,3 +620,60 @@ def _close_logs():
     for handler in list(logging.getLogger("cats_eye.keeper").handlers):
         handler.close()
         logging.getLogger("cats_eye.keeper").removeHandler(handler)
+
+
+# ------------------------------------------------ an alert that could not be sent is tried again
+
+
+def advance(clk: FakeClock):
+    return lambda seconds: clk.advance(seconds=int(seconds))
+
+
+def test_a_keeper_alert_that_could_not_be_sent_is_tried_on_the_next_pass(home: Path):
+    clk = FakeClock(NOW)
+    sent: list[str] = []
+    mail_is_up = False
+
+    def send(conn: sqlite3.Connection, subject: str, body: str) -> None:
+        if not mail_is_up:  # the network is not up yet, just after the restart
+            raise mail.SendFailed("could not connect to the mail server (OSError)")
+        sent.append(subject)
+
+    def a_pass() -> None:
+        dashboard_running(home, clk.now())
+        keeper.run(home, clk, spawn=started(home, clk, beats=False), sleep=advance(clk), send=send)
+
+    a_pass()
+    with closing(db.connect(home)) as conn:
+        assert store.get_setting(conn, keeper.ALERTED) is None
+    assert sent == []
+    mail_is_up = True
+    clk.advance(minutes=5)
+    a_pass()
+    assert sent == ["cats-eye: the scheduler did not start"]
+    clk.advance(minutes=5)
+    a_pass()
+    assert sent == ["cats-eye: the scheduler did not start"]
+
+
+def test_a_different_keeper_problem_is_emailed_again(home: Path):
+    clk = FakeClock(NOW)
+    sent: list[str] = []
+
+    def send(conn: sqlite3.Connection, subject: str, body: str) -> None:
+        sent.append(subject)
+
+    dashboard_running(home, clk.now())
+    keeper.run(home, clk, spawn=started(home, clk, beats=False), sleep=advance(clk), send=send)
+    clk.advance(minutes=5)
+    dashboard_running(home, clk.now())
+    held = proc.Lock.acquire(paths.lock_file(home))
+    assert held is not None
+    try:  # now a scheduler holds the lock and does not answer
+        keeper.run(home, clk, spawn=started(home, clk), sleep=advance(clk), send=send)
+    finally:
+        held.release()
+    assert sent == [
+        "cats-eye: the scheduler did not start",
+        "cats-eye: the scheduler is running but not responding",
+    ]

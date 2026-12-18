@@ -109,6 +109,44 @@ def test_a_skip_travels_down_the_chain_and_the_alert_counts_it():
     assert Alert("failed", w.run("a").id, "a", not_run_after=2) in w.effects
 
 
+def test_a_chain_of_150_jobs_settles_when_its_first_fails():
+    keys = [f"j{n:03d}" for n in range(150)]
+    jobs = [job(keys[0], start=at("08:00"))]
+    jobs += [job(key, start=after(before)) for before, key in zip(keys, keys[1:], strict=False)]
+    w = World(*jobs, start=local(7))
+    w.to(local(8))
+    w.finish(keys[0], exit_code=1)
+    assert [w.run(key).state for key in keys[1:]] == ["skipped"] * 149
+
+
+def test_rules_that_never_settle_still_raise_with_many_jobs(monkeypatch):
+    keys = [f"j{n:03d}" for n in range(150)]
+    w = World(*[job(key, start=at("08:00")) for key in keys], start=local(7))
+
+    def always_new(state, now, tz):
+        return replace(state, scheduled_through=state.scheduled_through + timedelta(seconds=1)), []
+
+    monkeypatch.setattr(rules, "_PHASES", (*rules._PHASES, always_new))
+    with pytest.raises(rules.DidNotSettle):
+        rules.tick(w.state, local(8), w.tz)
+
+
+def test_the_failure_email_counts_only_skipped_followers():
+    w = World(
+        job("extract", start=at("08:00")),
+        job("load", start=after("extract")),
+        job("report", start=after("load")),
+        start=local(7),
+    )
+    assert w.request("run_now", "load", with_followers=True) is None  # "load" is busy
+    w.to(local(8))
+    w.finish("extract", exit_code=1)
+    skipped = [r for r in w.runs("load") if r.state is RunState.SKIPPED]
+    assert [r.reason for r in skipped] == ["Extract failed"]
+    assert [r.state for r in w.runs("report")] == []  # not skipped: it follows the busy run
+    assert Alert("failed", w.run("extract").id, "extract", not_run_after=1) in w.effects
+
+
 def test_run_now_leaves_the_jobs_after_it_alone_unless_asked():
     w = World(job("a", start=at("08:00")), job("b", start=after("a")), start=local(9))
     assert w.request("run_now", "a", with_followers=False) is None
@@ -664,6 +702,28 @@ def test_not_run_after_counts_down_the_chain_and_stops_where_a_job_starts():
     assert rules.not_run_after(jobs, "a", RunState.SUCCEEDED) == 0
     assert rules.not_run_after(jobs, "a", RunState.NOT_YET) == 0
     assert rules.not_run_after(jobs, "b", RunState.STOPPED) == 3  # c, d and e
+    # "d" is busy: its run is skipped, and the job after it ("e") is not
+    assert rules.not_run_after(jobs, "b", RunState.STOPPED, busy={"d"}) == 2  # c and d
+    # "d" would start after a failure, but it is busy: its run is skipped as still busy
+    assert rules.not_run_after(jobs, "b", RunState.FAILED, busy={"d"}) == 2  # c and d
+    assert rules.not_run_after(jobs, "b", RunState.NOT_YET, busy={"d"}) == 0  # nothing is made
+
+
+def test_a_busy_job_that_would_start_after_a_failure_is_counted_as_not_run():
+    w = World(
+        job("a", start=at("08:00", "09:00")),
+        job("b", start=after("a", either_way=True)),
+        start=local(7),
+    )
+    w.to(local(8))
+    w.finish("a")  # b starts at 8:00 and is still running at 9:00
+    w.to(local(9))
+    w.finish("a", exit_code=1)
+    assert [(r.state, r.reason) for r in w.runs("b")] == [
+        (RunState.RUNNING, None),
+        (RunState.SKIPPED, rules.STILL_BUSY),
+    ]
+    assert alerts(w) == [Alert("failed", w.run("a").id, "a", not_run_after=1)]
 
 
 # ---------------------------------------------------------------- what a run holds
@@ -1244,6 +1304,52 @@ def test_a_check_that_ran_out_counts_the_jobs_after_it():
     assert (r.state, r.reason) == ("skipped", "its check did not pass in time")
     assert alerts(w) == [Alert("check", r.id, "a", not_run_after=1)]  # b; c starts
     assert (w.run("b").state, w.run("c").state) == ("skipped", "running")
+
+
+def test_two_runs_of_one_chain_interrupted_in_one_tick_count_from_after_both():
+    """Load is no longer busy once its own run is interrupted in the same tick, so the skip after
+    extract travels on to report: two jobs do not run after extract, not one."""
+    w = World(
+        job("extract", start=at("08:00")),
+        job("load", start=after("extract")),
+        job("report", start=after("load")),
+        start=local(7),
+    )
+    assert w.request("run_now", "load", with_followers=True) is None
+    w.to(local(8))
+    w.runner_dies("load")
+    w.runner_dies("extract")
+    w.to(local(8, 1))
+    load = next(r for r in w.runs("load") if r.origin == "manual")
+    assert [r.reason for r in w.runs("load") if r.state is RunState.SKIPPED] == [
+        "Extract was interrupted"
+    ]
+    assert alerts(w) == [
+        Alert("interrupted", load.id, "load", not_run_after=1),
+        Alert("interrupted", w.runs("extract")[0].id, "extract", not_run_after=2),
+    ]
+
+
+def test_two_checks_of_one_chain_running_out_in_one_tick_count_from_after_both():
+    """Load's check and extract's 8:15 check both run out at 9:00: load is skipped then too, so
+    the skip after extract travels on to report."""
+    w = World(
+        job("extract", start=at("08:00", "08:15"), waits_for=Check("ready", then="skip")),
+        job("load", start=after("extract"), waits_for=Check("ready", then="skip", up_to_s=3600)),
+        job("report", start=after("load")),
+        start=local(7),
+    )
+    w.to(local(8))
+    w.check("extract", True)
+    w.finish("extract")  # load waits for its check until 9:00
+    w.to(local(8, 15))  # extract's 8:15 run waits for its check until 9:00
+    w.to(local(9))
+    load, extract = w.runs("load")[0], w.runs("extract")[1]
+    assert (load.state, extract.state) == ("skipped", "skipped")
+    assert alerts(w) == [
+        Alert("check", load.id, "load", not_run_after=1),
+        Alert("check", extract.id, "extract", not_run_after=2),
+    ]
 
 
 def test_a_reload_that_turns_a_job_off_skips_its_waiting_run():

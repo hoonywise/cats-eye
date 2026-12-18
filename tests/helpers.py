@@ -4,6 +4,7 @@ import os
 import ssl
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -11,7 +12,7 @@ from datetime import datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
 
-from cats_eye import db, proc, scheduler, store
+from cats_eye import db, mail, proc, scheduler, secrets, store
 from cats_eye.clock import Clock, FakeClock, SystemClock
 from cats_eye.model import At, Job, Run, State
 from tests.builders import LA, at
@@ -69,6 +70,7 @@ class FakeSMTP:
         self.login_error = login_error
         self.starttls_error: Exception | None = None
         self.send_error: Exception | None = None
+        self.refused: dict[str, tuple[int, bytes]] = {}
         self.context: ssl.SSLContext | None = None
 
     def factory(self, server: str, port: int, timeout: float | None = None) -> "FakeSMTP":
@@ -87,14 +89,84 @@ class FakeSMTP:
         if self.login_error is not None:
             raise self.login_error
 
-    def send_message(self, message: EmailMessage) -> None:
+    def send_message(self, message: EmailMessage) -> dict[str, tuple[int, bytes]]:
+        """Like `smtplib.SMTP.send_message`: the recipients the server refused while taking the
+        others (`refused`, empty by default)."""
         self.calls.append("send_message")
         if self.send_error is not None:
             raise self.send_error
         self.sent = message
+        return self.refused
 
     def quit(self) -> None:
         self.calls.append("quit")
+
+
+class WatchedClock(FakeClock):
+    """A pretend clock another thread can wait on (`wait_until`), such as the scheduler's mail
+    thread while the test moves the clock on."""
+
+    def __init__(self, start: datetime) -> None:
+        super().__init__(start)
+        self._moved = threading.Condition()
+
+    def advance(self, seconds: int = 0, minutes: int = 0, hours: int = 0) -> None:
+        with self._moved:
+            super().advance(seconds=seconds, minutes=minutes, hours=hours)
+            self._moved.notify_all()
+
+    def set(self, moment: datetime) -> None:
+        with self._moved:
+            super().set(moment)
+            self._moved.notify_all()
+
+    def wait_until(self, moment: datetime, seconds: float) -> bool:
+        """Whether the clock reached `moment` within `seconds` real seconds."""
+        with self._moved:
+            return self._moved.wait_for(lambda: self.now() >= moment, seconds)
+
+
+class SlowSMTP(FakeSMTP):
+    """A mail server whose STARTTLS answers `seconds` later on the clock, whoever moves the clock
+    there; `began` is set as that step begins. If the clock has not got there within GIVE_UP_S
+    real seconds, the thread waiting for the server is the one that would move it (the mail is
+    sent inside the tick): the step then moves the clock there itself, as that time would have
+    passed, so the test fails instead of hanging."""
+
+    GIVE_UP_S = 30
+
+    def __init__(self, clock: WatchedClock, seconds: int) -> None:
+        super().__init__()
+        self.clock = clock
+        self.seconds = seconds
+        self.began = threading.Event()
+
+    def starttls(self, *, context: object = None) -> None:
+        answered_at = self.clock.now() + timedelta(seconds=self.seconds)
+        self.began.set()
+        if not self.clock.wait_until(answered_at, self.GIVE_UP_S):
+            self.clock.set(answered_at)
+        super().starttls(context=context)
+
+
+def save_mail_settings(home: Path) -> None:
+    """Mail settings in the database and the mail password in the password store: ask for a
+    pretend one (`fake_keyring`)."""
+    conn = db.connect(home)
+    try:
+        mail.save(
+            conn,
+            mail.Settings(
+                "smtp.example.com",
+                587,
+                "alerts@example.com",
+                "alerts@example.com",
+                ("pat@example.com",),
+            ),
+        )
+    finally:
+        conn.close()
+    secrets.put(mail.PASSWORD_NAME, "app-password")
 
 
 # ---------------------------------------------------------------- driving a scheduler
@@ -154,11 +226,16 @@ def scheduler_again(
     *,
     clock: Clock,
     spawn: Callable[[Sequence[str], Path], proc.Spawned] | None = None,
+    lock_taken_at: datetime | None = None,
 ) -> scheduler.Scheduler:
     """Another scheduler on the same data folder with its jobs as they are, as after a restart: a
     pretend clock and the zone LA. The conftest closes it after the test."""
     made = scheduler.Scheduler(
-        home, clock, tz=LA, spawn=spawn if spawn is not None else proc.spawn_detached
+        home,
+        clock,
+        tz=LA,
+        spawn=spawn if spawn is not None else proc.spawn_detached,
+        lock_taken_at=lock_taken_at,
     )
     _made.append(made)
     return made

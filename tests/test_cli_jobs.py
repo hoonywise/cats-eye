@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from cats_eye import ask, cli, db, jobsfile, paths, proc, store
-from cats_eye.clock import FakeClock
+from cats_eye.clock import FakeClock, to_text
 from cats_eye.connections import Connection
 from cats_eye.model import Request, Run, RunState
 from tests.builders import LA, World, at, job, local
@@ -528,3 +528,17 @@ def test_jobs_list_shows_a_shared_things_name(home: Path, tmp_path: Path):
 
 def test_jobs_list_says_when_there_are_no_jobs(home: Path):
     assert run_cli(home, "jobs", "list") == (0, "No jobs are loaded.\n")
+
+
+def test_runs_never_prints_a_negative_length(home: Path):
+    conn = morning_in_the_database(home)
+    (run,) = store.recent_runs(conn, "build", 1)
+    assert run.started_at is not None
+    set_back = to_text(run.started_at - timedelta(seconds=90))  # the clock was set back
+    with db.transaction(conn):
+        conn.execute("UPDATE runs SET ended_at = ? WHERE id = ?", (set_back, run.id))
+        conn.execute("UPDATE tries SET ended_at = ? WHERE run_id = ?", (set_back, run.id))
+    code, out = run_cli(home, "runs", "build", clk=FakeClock(local(9, 30)))
+    assert code == 0
+    assert "   0s   " in out
+    assert "-" not in out.split("   output/")[0]

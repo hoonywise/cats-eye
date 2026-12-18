@@ -218,12 +218,16 @@ def _connection_of(home: Path, name: str) -> Connection | None:
 
 
 def _run_and_job(home: Path, run_id: int) -> tuple[Run, Job] | None:
-    """The run and its job, a removed one too, as the runner reads it: the rules keep a removed
-    job's running run going."""
+    """The run and its job, a removed one too, as the runner reads it (`store.job_at_turn`): an
+    export runs the job as it was when its run took its turn, and the rules keep a removed job's
+    running run going. A run waiting for its check has not taken a turn, so it gets its job as it
+    is now. None when there is no such run or job, or the job it kept cannot be read."""
     conn = db.connect(home)
     try:
         run = store.get_run(conn, run_id)
-        job = None if run is None else store.get_job(conn, run.job_key)
+        job = None if run is None else store.job_at_turn(conn, run)
+    except store.JobAtTurnUnreadable:
+        return None
     finally:
         conn.close()
     return None if run is None or job is None else (run, job)

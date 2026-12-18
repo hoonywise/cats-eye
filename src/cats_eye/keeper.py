@@ -17,7 +17,7 @@ from cats_eye.scheduler import LOCK_TRY_EVERY_S, LOCK_WAIT_S, heartbeat_is_fresh
 START_WAIT_S = 30
 STAY_EVERY_S = 60
 PROBLEM = "keeper.problem"  # what the last pass could not do; unset after a healthy pass
-ALERTED = "keeper.alerted"  # the moment the keeper emailed about its problem; unset likewise
+ALERTED = "keeper.alerted"  # the problem the keeper last emailed successfully; unset likewise
 DID_NOT_START = "the scheduler did not start"
 NOT_RESPONDING = "the scheduler is running but not responding"
 # why the last pass could not start the dashboard; unset by a pass that finds it running
@@ -46,6 +46,7 @@ def run(
     The database is opened here, before either part is started, so the two never make a new
     database together. The dashboard is looked at after the scheduler, and nothing in its part can
     stop or fail the pass."""
+    started = clock.now()  # the heartbeat names this process by its pid and this
     home.mkdir(parents=True, exist_ok=True)
     log = logs.setup(home, "keeper")
     conn = db.connect(home)
@@ -54,7 +55,7 @@ def run(
         stays = False
         while True:
             try:
-                problem, stays_now = _pass(home, clock, conn, spawn, sleep, log)
+                problem, stays_now = _pass(home, clock, conn, spawn, sleep, log, started)
                 if stays_now:  # first, so a failure in _note cannot end the keeper
                     stays = True
                     store.set_setting(conn, "keeper.mode", "stays")
@@ -83,10 +84,12 @@ def _pass(
     spawn: Spawn,
     sleep: Callable[[float], None],
     log: logging.Logger,
+    started: datetime,
 ) -> tuple[str | None, bool]:
-    """Do one pass. What it could not do (None when the scheduler is running), and whether it
-    started a scheduler that Windows would not let leave the group."""
-    store.beat(conn, "keeper", os.getpid(), clock.now())
+    """Do one pass of the keeper that started at `started`. What it could not do (None when the
+    scheduler is running), and whether it started a scheduler that Windows would not let leave
+    the group."""
+    store.beat(conn, "keeper", os.getpid(), clock.now(), started_at=started)
     scheduler = store.heartbeat(conn, "scheduler")
     if scheduler is not None and heartbeat_is_fresh(scheduler.beat_at, clock.now()):
         log.info("the scheduler is running")
@@ -208,15 +211,17 @@ def _note(
     log: logging.Logger,
 ) -> None:
     """Keep the pass's problem in `keeper.problem`, and email it the first time: the scheduler
-    that would send alerts is the part that is not running. Not again until a healthy pass clears
-    both settings, even when the email could not be sent, so a mail server that is down is not
-    tried every five minutes. Mail never stops the keeper."""
+    that would send alerts is the part that is not running. `keeper.alerted` holds the problem an
+    email was sent for, and only once the send worked: a send that failed (the network is often
+    not up yet just after a restart) is tried again on the next pass, and a different problem is
+    emailed too. The same problem is not emailed twice before a healthy pass clears both
+    settings. Mail never stops the keeper."""
     if problem is None:
         store.set_setting(conn, PROBLEM, None)
         store.set_setting(conn, ALERTED, None)
         return
     store.set_setting(conn, PROBLEM, problem)
-    if store.get_setting(conn, ALERTED) is not None:
+    if store.get_setting(conn, ALERTED) == problem:
         return
     body = (
         f"The keep-alive could not start the scheduler at {_when(now, tz)}: {problem}.\n"
@@ -230,7 +235,7 @@ def _note(
         log.error("could not email that %s: %s", problem, error if safe else type(error).__name__)
     else:
         log.info("emailed that %s", problem)
-    store.set_setting(conn, ALERTED, to_text(now))
+        store.set_setting(conn, ALERTED, problem)
 
 
 def _when(moment: datetime, tz: tzinfo | None) -> str:

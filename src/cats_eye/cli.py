@@ -7,7 +7,7 @@ import time
 import tomllib
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from datetime import datetime, timedelta, tzinfo
+from datetime import datetime, tzinfo
 from pathlib import Path
 
 from cats_eye import (
@@ -143,14 +143,12 @@ def _mail_set(args: argparse.Namespace) -> int:
     if not password:
         print(mail.NO_PASSWORD, file=sys.stderr)
         return 1
+    conn = db.connect(home)
     try:
-        secrets.put(mail.PASSWORD_NAME, password)
+        mail.save_with_password(conn, settings, password)
     except secrets.Unavailable as error:
         print(mail.password_not_saved(error), file=sys.stderr)
         return 1
-    conn = db.connect(home)
-    try:
-        mail.save(conn, settings)
     finally:
         conn.close()
     print(mail.set_up_words(settings.sender))
@@ -579,16 +577,13 @@ def _stop(args: argparse.Namespace) -> int:
     return _control(args, "stop")
 
 
-KEEPER_SEEN_WITHIN = timedelta(minutes=10)  # two keep-alive passes: `restart` relies on it
-
-
 def _keep_alive_works(conn: sqlite3.Connection, now: datetime) -> bool:
-    """The keep-alive checked in within KEEPER_SEEN_WITHIN and the scheduler has not found it
-    silent, so something will start the scheduler again."""
+    """The keep-alive checked in within scheduler.KEEPALIVE_MISSED (two passes; not dated ahead) and
+    the scheduler has not found it silent, so something will start the scheduler again."""
     beat = store.heartbeat(conn, "keeper")
     return (
         beat is not None
-        and now - beat.beat_at < KEEPER_SEEN_WITHIN
+        and not scheduler.keepalive_is_missed(beat.beat_at, now)
         and store.get_setting(conn, scheduler.KEEPALIVE_PROBLEM) is None
     )
 
@@ -608,9 +603,11 @@ def _still_running(conn: sqlite3.Connection, before: store.Heartbeat | None) -> 
     a new scheduler starting at once cannot hide the stop. It is still running when the same
     process beats again after it answered, since one that stops never beats after the tick that
     accepted, or when it has done neither within STOP_WAIT_S: a scheduler that is stopping may
-    still be finishing that tick, whose mail alone can take 30 seconds a step. No lock is taken:
-    a new scheduler may be waiting for it. A wait longer than SAY_WAITING_AFTER_S is said, once,
-    so the command is not silent while it waits."""
+    still be finishing that tick, whose slow steps (starting runners, looking up a check's stored
+    secrets, ending a check's process tree) can each take seconds, and then closing, which waits
+    a few seconds for its mail thread. No lock is taken: a new scheduler may be waiting for it.
+    A wait longer than SAY_WAITING_AFTER_S is said, once, so the command is not silent while it
+    waits."""
     answered = store.heartbeat(conn, "scheduler")
     watched = before or answered
     if watched is None or answered is None or not _same_process(answered, watched):

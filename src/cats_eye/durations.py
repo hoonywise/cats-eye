@@ -1,6 +1,7 @@
 """Durations as text ("5m") and as seconds."""
 
 import re
+from datetime import datetime
 
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 _PATTERN = re.compile(r"([1-9][0-9]*)([smhd])")
@@ -31,3 +32,8 @@ def show(seconds: int) -> str:
         minutes, rest = divmod(seconds, 60)
         return f"{minutes}m {rest}s" if rest else f"{minutes}m"
     return f"{seconds}s"
+
+
+def between(start: datetime, end: datetime) -> int:
+    """Whole seconds from start to end; 0 when the clock was set back and end is before start."""
+    return max(0, int((end - start).total_seconds()))

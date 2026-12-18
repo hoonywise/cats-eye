@@ -48,6 +48,23 @@ class FakeKeyring(keyring.backend.KeyringBackend):
         del self.stored[(service, username)]
 
 
+class StuckKeyring(FakeKeyring):
+    """A store whose delete fails but still holds the password (a locked Mac Keychain).
+    `readable` False makes the read-back fail too."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.readable = True
+
+    def get_password(self, service: str, username: str) -> str | None:
+        if not self.readable:
+            raise OSError("keychain locked")
+        return super().get_password(service, username)
+
+    def delete_password(self, service: str, username: str) -> None:
+        raise keyring.errors.PasswordDeleteError("could not delete")
+
+
 class FakeKeyringWithPersist(FakeKeyring):
     """Like the Windows store: it has a `persist` setting."""
 
@@ -151,6 +168,11 @@ def _installed[T: keyring.backend.KeyringBackend](fake: T) -> Iterator[T]:
 @pytest.fixture
 def fake_keyring() -> Iterator[FakeKeyring]:
     yield from _installed(FakeKeyring())
+
+
+@pytest.fixture
+def stuck_keyring() -> Iterator[StuckKeyring]:
+    yield from _installed(StuckKeyring())
 
 
 @pytest.fixture

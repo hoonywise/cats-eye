@@ -2,6 +2,7 @@ import re
 import smtplib
 import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -21,7 +22,7 @@ from cats_eye import (
     store,
     stored_secrets,
 )
-from cats_eye.clock import FakeClock, utc
+from cats_eye.clock import FakeClock, to_text, utc
 from cats_eye.model import Check, SqlExport
 from tests.builders import World, after, job, local
 from tests.cli_helpers import saved
@@ -88,6 +89,51 @@ def test_what_is_wrong_with_the_task(change: dict[str, str], level: str, words: 
     assert any(r.level == level and words in r.text for r in results)
 
 
+def test_a_task_for_a_folder_that_starts_with_this_one_is_not_this_folder() -> None:
+    xml = task_xml(arguments=r'-m cats_eye --home "C:\cats-eye-test" keeper')
+    results = doctor.check_task(xml, r"C:\cats\.venv\Scripts\python.exe", Path(r"C:\cats-eye"))
+    assert any(r.level == "warn" and "C:\\cats-eye" in r.text for r in results)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        r'-m cats_eye --home "C:\My Data\cats-eye" keeper',
+        r"-m cats_eye --home C:\My-Data\cats-eye keeper",
+        r'-m cats_eye --home "c:/my-data/CATS-EYE\\" keeper',
+        r'-m cats_eye --home="C:\My-Data\cats-eye" keeper',
+    ],
+)
+def test_the_task_folder_is_read_the_way_windows_splits_a_command_line(arguments: str) -> None:
+    home = Path(r"C:\My Data\cats-eye" if "My Data" in arguments else r"C:\My-Data\cats-eye")
+    results = doctor.check_task(task_xml(arguments=arguments), ARGS[0], home)
+    assert set(levels(results)) == {"ok"}
+
+
+def test_a_drive_root_correctly_quoted_is_matched() -> None:
+    results = doctor.check_task(task_xml(arguments=r'--home "E:\\" keeper'), ARGS[0], Path("E:\\"))
+    assert set(levels(results)) == {"ok"}
+
+
+def test_a_drive_root_in_the_old_quoting_cannot_be_read() -> None:
+    results = doctor.check_task(task_xml(arguments=r'--home "E:\" keeper'), ARGS[0], Path("E:\\"))
+    assert any(r.level == "warn" and "cannot be read" in r.text for r in results)
+
+
+@pytest.mark.parametrize(
+    "line, expected",
+    [
+        (r'a "b c" d', ["a", "b c", "d"]),
+        (r'"C:\x y\\" z', ["C:\\x y\\", "z"]),
+        (r'"C:\x y\" z', ['C:\\x y" z']),
+        (r"C:\x\y  z", [r"C:\x\y", "z"]),
+        (r'a""b', ["ab"]),
+    ],
+)
+def test_the_splitter_follows_the_windows_rules(line: str, expected: list[str]) -> None:
+    assert doctor.split_windows_command_line(line) == expected
+
+
 def test_the_command_is_compared_without_regard_to_letter_case() -> None:
     results = doctor.check_task(task_xml(command=r"c:\CATS\.venv\scripts\PYTHON.exe"), *ARGS)
     assert set(levels(results)) == {"ok"}
@@ -113,24 +159,34 @@ def test_the_first_run_on_a_fresh_folder(home: Path, fake_keyring) -> None:  # t
     assert fake_keyring.stored[("cats-eye", "probe")]  # it left a probe for the scheduler to read
 
 
+def saw_probe(conn, state: str, at) -> None:  # type: ignore[no-untyped-def]
+    """What the scheduler records after reading the probe that is saved now."""
+    store.set_setting(conn, "selfcheck.password_store", state)
+    store.set_setting(
+        conn, "selfcheck.password_store_probe", store.get_setting(conn, "probe.sha256")
+    )
+    store.set_setting(conn, "selfcheck.password_store_at", to_text(at))
+
+
 def test_it_reports_what_the_scheduler_recorded(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    doctor.checks(home, FakeClock(NOW))  # leaves a probe
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 16))
-    store.set_setting(conn, "selfcheck.password_store", "ok")
-    store.beat(conn, "keeper", 8, utc(2026, 12, 8, 15, 58))
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 16), started_at=utc(2026, 12, 8, 16))
+    saw_probe(conn, "ok", utc(2026, 12, 8, 15, 20))
+    store.beat(conn, "keeper", 8, utc(2026, 12, 8, 15, 58), started_at=utc(2026, 12, 8, 15, 58))
     store.set_setting(conn, "keeper.mode", "stays")
     results = doctor.checks(
         home, FakeClock(utc(2026, 12, 8, 16)), tz=ZoneInfo("America/Los_Angeles")
     )
     text = "\n".join(r.text for r in results)
     assert "Scheduler: running since Tue Dec 8, 8:00 AM" in text
-    assert "read by the scheduler: ok" in text
+    assert "read by the scheduler: ok, checked 40m ago" in text
     assert "Keep-alive: checked in 2m ago, and it stays running" in text
 
 
 def test_a_scheduler_not_seen_for_a_while_is_not_running(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 15, 50))
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 15, 50), started_at=utc(2026, 12, 8, 15, 50))
     results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
     (scheduler,) = [r for r in results if r.text.startswith("Scheduler:")]
     assert scheduler.level == "fail"
@@ -176,12 +232,18 @@ def test_the_dashboard_check(home: Path, fake_keyring: FakeKeyring) -> None:
     )
     store.set_setting(conn, dashboard.ENDED_AT, None)  # as a start that opens the port does
     store.set_setting(conn, dashboard.PORT_SETTING, "8080")
-    store.beat(conn, "dashboard", 9, utc(2026, 12, 8, 15, 30))  # it started at 7:30 AM
-    store.beat(conn, "dashboard", 9, utc(2026, 12, 8, 15, 59, 58))
+    store.beat(
+        conn, "dashboard", 9, utc(2026, 12, 8, 15, 30), started_at=utc(2026, 12, 8, 15, 30)
+    )  # it started at 7:30 AM
+    store.beat(
+        conn, "dashboard", 9, utc(2026, 12, 8, 15, 59, 58), started_at=utc(2026, 12, 8, 15, 30)
+    )
     assert dashboard_line(home) == doctor.Result(
         "ok", "Dashboard: running since Tue Dec 8, 7:30 AM, at http://127.0.0.1:8080"
     )
-    store.beat(conn, "dashboard", 9, utc(2026, 12, 8, 15, 50))  # then it died
+    store.beat(
+        conn, "dashboard", 9, utc(2026, 12, 8, 15, 50), started_at=utc(2026, 12, 8, 15, 30)
+    )  # then it died
     conn.close()
     assert dashboard_line(home) == doctor.Result(
         "fail", "Dashboard: not running; it was last seen Tue Dec 8, 7:50 AM"
@@ -194,7 +256,9 @@ def test_the_dashboard_check_names_the_port_it_serves_on(
     conn = db.connect(home)  # `port 8080` was run, and the dashboard has not restarted since
     store.set_setting(conn, dashboard.PORT_SETTING, "8080")
     store.set_setting(conn, dashboard.SERVING_PORT, "2287")
-    store.beat(conn, "dashboard", 9, utc(2026, 12, 8, 15, 59, 58))
+    store.beat(
+        conn, "dashboard", 9, utc(2026, 12, 8, 15, 59, 58), started_at=utc(2026, 12, 8, 15, 59, 58)
+    )
     conn.close()
     assert dashboard_line(home) == doctor.Result(
         "ok", "Dashboard: running since Tue Dec 8, 7:59 AM, at http://127.0.0.1:2287"
@@ -220,7 +284,7 @@ def test_recorded_problems_include_the_dashboard(home: Path, fake_keyring: FakeK
 
 def test_a_heartbeat_an_hour_ahead_is_not_a_running_scheduler(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
     conn = db.connect(home)  # it beat while the clock ran an hour fast; the clock was set right
-    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 17))
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 17), started_at=utc(2026, 12, 8, 17))
     results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
     (scheduler,) = [r for r in results if r.text.startswith("Scheduler:")]
     assert scheduler.level == "fail" and "not running" in scheduler.text
@@ -228,7 +292,9 @@ def test_a_heartbeat_an_hour_ahead_is_not_a_running_scheduler(home: Path, fake_k
 
 def test_a_heartbeat_a_few_seconds_ahead_is_a_running_scheduler(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 16, 0, 5))
+    store.beat(
+        conn, "scheduler", 7, utc(2026, 12, 8, 16, 0, 5), started_at=utc(2026, 12, 8, 16, 0, 5)
+    )
     results = doctor.checks(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
     (scheduler,) = [r for r in results if r.text.startswith("Scheduler:")]
     assert scheduler.level == "ok" and "running since" in scheduler.text
@@ -236,12 +302,23 @@ def test_a_heartbeat_a_few_seconds_ahead_is_a_running_scheduler(home: Path, fake
 
 def test_a_keeper_silent_for_20_minutes_fails(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
     conn = db.connect(home)
-    store.beat(conn, "keeper", 8, utc(2026, 12, 8, 15, 40))
+    store.beat(conn, "keeper", 8, utc(2026, 12, 8, 15, 40), started_at=utc(2026, 12, 8, 15, 40))
     store.set_setting(conn, "keeper.mode", "exits")
     results = doctor.checks(home, FakeClock(NOW))
     (keeper,) = [r for r in results if r.text.startswith("Keep-alive:")]
     assert keeper.level == "fail"
     assert "checked in 20m ago, and it exits after each check" in keeper.text
+
+
+def test_a_keeper_beat_dated_ahead_fails_and_says_so(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    conn = db.connect(home)
+    store.beat(
+        conn, "keeper", 8, utc(2026, 12, 8, 19, 0), started_at=utc(2026, 12, 8, 19, 0)
+    )  # 3 hours ahead of NOW
+    results = doctor.checks(home, FakeClock(NOW))
+    (keeper,) = [r for r in results if r.text.startswith("Keep-alive:")]
+    assert keeper.level == "fail"
+    assert "in the future" in keeper.text
 
 
 def test_a_keeper_that_never_checked_in(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
@@ -257,7 +334,7 @@ def test_a_keeper_that_never_checked_in(home: Path, fake_keyring) -> None:  # ty
 
 def test_a_problem_the_keeper_found_is_shown(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
     conn = db.connect(home)
-    store.beat(conn, "keeper", 8, utc(2026, 12, 8, 15, 59))
+    store.beat(conn, "keeper", 8, utc(2026, 12, 8, 15, 59), started_at=utc(2026, 12, 8, 15, 59))
     store.set_setting(conn, "keeper.problem", "the scheduler did not start")
     results = doctor.checks(home, FakeClock(NOW))
     assert any(r.level == "fail" and "the scheduler did not start" in r.text for r in results)
@@ -275,18 +352,21 @@ def test_a_password_store_that_cannot_be_used_is_a_plain_failure(
 def test_a_scheduler_that_could_not_read_the_password_store_is_not_reported_as_ok(
     home: Path, raising_keyring: RaisingKeyring
 ) -> None:
+    usable = FakeKeyring()
+    keyring.set_keyring(usable)
+    doctor.checks(home, FakeClock(NOW))  # leaves a probe, while the store can be used
+    keyring.set_keyring(raising_keyring)
     conn = db.connect(home)
-    store.set_setting(conn, "probe.sha256", "0" * 64)
     store.set_setting(conn, "selfcheck.password_store", "ok")  # from an earlier start by hand
     conn.close()
     sched = scheduler.Scheduler(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
     sched.tick()  # under Task Scheduler, where the store refuses it
     sched.close()
-    keyring.set_keyring(FakeKeyring())  # the owner runs doctor, where it can be read
+    keyring.set_keyring(usable)  # the owner runs doctor, where it can be read
     results = doctor.checks(home, FakeClock(NOW))
     (store_result,) = [r for r in results if r.text.startswith("Password store:")]
     assert store_result.level == "fail"
-    assert store_result.text.endswith("read by the scheduler: unavailable")
+    assert store_result.text.endswith("read by the scheduler: unavailable, checked 0s ago")
 
 
 def test_the_password_store_names_its_backend_and_waits_for_the_scheduler(  # type: ignore[no-untyped-def]
@@ -505,7 +585,7 @@ def test_an_unreadable_time_zone_is_a_failure_and_the_rest_still_runs(  # type: 
 
     monkeypatch.setattr(doctor, "local_zone", broken)
     conn = db.connect(home)
-    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 16))
+    store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 16), started_at=utc(2026, 12, 8, 16))
     results = doctor.checks(home, FakeClock(NOW))
     level = {r.text.split(":")[0]: r.level for r in results}
     assert level["Time zone"] == "fail" and level["Scheduler"] == "ok"
@@ -801,3 +881,96 @@ def test_doctor_warns_of_a_connection_whose_password_secret_gives_no_value(
             f"the file {missing} is not there",
         )
     ]
+
+
+def test_doctor_does_not_pass_off_an_old_probe_result_as_new(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    doctor.checks(home, FakeClock(NOW))
+    conn = db.connect(home)
+    saw_probe(conn, "ok", NOW - timedelta(hours=1))  # an hour ago, for the probe of that time
+    conn.close()
+    fake_keyring.stored.pop(("cats-eye", "probe"))  # the store lost it, so doctor writes a new one
+    (line,) = [
+        r for r in doctor.checks(home, FakeClock(NOW)) if r.text.startswith("Password store:")
+    ]
+    assert line.level == "warn"
+    assert "not yet for the probe left now" in line.text
+    assert "ok, was 1h ago" in line.text
+    assert "read by the scheduler: ok" not in line.text
+
+
+def test_a_probe_that_is_still_in_place_keeps_the_scheduler_answer_with_its_age(
+    home: Path, fake_keyring
+) -> None:  # type: ignore[no-untyped-def]
+    doctor.checks(home, FakeClock(NOW))
+    probe = fake_keyring.stored[("cats-eye", "probe")]
+    conn = db.connect(home)
+    saw_probe(conn, "ok", NOW - timedelta(minutes=25))
+    conn.close()
+    (line,) = [
+        r for r in doctor.checks(home, FakeClock(NOW)) if r.text.startswith("Password store:")
+    ]
+    assert fake_keyring.stored[("cats-eye", "probe")] == probe  # not replaced
+    assert line.level == "ok" and line.text.endswith("read by the scheduler: ok, checked 25m ago")
+
+
+def test_a_new_probe_that_reads_back_as_something_else_fails(
+    home: Path, fake_keyring: FakeKeyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_get = fake_keyring.get_password
+
+    def changed(service: str, username: str) -> str | None:
+        value = real_get(service, username)
+        return None if value is None else value + "-changed"
+
+    monkeypatch.setattr(fake_keyring, "get_password", changed)
+    (line,) = [
+        r for r in doctor.checks(home, FakeClock(NOW)) if r.text.startswith("Password store:")
+    ]
+    assert line.level == "fail"
+    assert line.text.endswith("FakeKeyring did not give back what was stored")
+
+
+def test_a_probe_and_its_hash_are_written_together(
+    home: Path, fake_keyring: FakeKeyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scheduler's check that falls after the new probe is in the password store but before
+    its hash is saved must not record "cannot read the probe"."""
+    doctor.checks(home, FakeClock(NOW))  # an earlier probe, with its hash
+    conn = db.connect(home)
+    store.set_setting(conn, "probe.sha256", "1" * 64)  # forces doctor to write a new probe
+    conn.close()
+    recorded: list[str | None] = []
+    real_set = fake_keyring.set_password
+
+    def set_password(service: str, username: str, password: str) -> None:
+        real_set(service, username, password)  # the new value is in, its hash is not yet
+        sched = scheduler.Scheduler(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
+        sched.tick()  # its first tick runs the self-check
+        sched.close()
+        other = db.connect(home)
+        recorded.append(store.get_setting(other, "selfcheck.password_store"))
+        other.close()
+
+    monkeypatch.setattr(fake_keyring, "set_password", set_password)
+    doctor.checks(home, FakeClock(NOW))
+    assert recorded == [None]  # undecided: nothing recorded, so no false "cannot read the probe"
+    later = db.connect(home)
+    sched = scheduler.Scheduler(home, FakeClock(NOW + timedelta(hours=1)), tz=ZoneInfo("UTC"))
+    sched.tick()
+    sched.close()
+    assert store.get_setting(later, "selfcheck.password_store") == "ok"
+
+
+def test_a_probe_mark_dated_ahead_does_not_hold_the_scheduler_back(
+    home: Path, fake_keyring: FakeKeyring
+) -> None:
+    """A mark left by a doctor that died, dated ahead once the clock was set back, is as stale
+    as one left 5 minutes ago: the scheduler still answers for the password store."""
+    doctor.checks(home, FakeClock(NOW))  # a probe, with its hash
+    conn = db.connect(home)
+    store.set_setting(conn, scheduler.PROBE_REPLACING, to_text(NOW + timedelta(hours=2)))
+    sched = scheduler.Scheduler(home, FakeClock(NOW), tz=ZoneInfo("UTC"))
+    sched.tick()  # its first tick runs the self-check
+    sched.close()
+    assert store.get_setting(conn, "selfcheck.password_store") == "ok"
+    conn.close()

@@ -10,7 +10,7 @@ pass changes nothing. New runs and changes get negative ids; the store gives the
 
 import itertools
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping, Set
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Set
 from dataclasses import replace
 from datetime import datetime, time, timedelta, tzinfo
 from typing import Any
@@ -36,6 +36,8 @@ from cats_eye.model import (
 Phase = Callable[[State, datetime, tzinfo], tuple[State, list[Effect]]]
 Handler = Callable[[State, Request, datetime, tzinfo, bool], tuple[State, str | None]]
 
+# A skip travels one job down a chain per pass, so a tick may need a pass for every job on top
+# of these; a state that still changes after that is a real loop.
 _MAX_PASSES = 100
 _LOOK_AHEAD_DAYS = (1, 8)  # the near day first; 8 days is as far as times.next_slot looks
 _HHMM = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
@@ -54,6 +56,7 @@ REMOVED = "the job was removed"
 NOT_LIVE = "the scheduler is not running"  # a request only a running scheduler can carry out
 _NO_RUN_LEFT = "it has no run left today"
 _TIME_PASSED = "that time has already passed"
+_BEFORE_ON = "the job was not on yet then"  # at or before the moment it was turned on
 _TIME_TAKEN = "it already has a run at that time"
 NOT_A_TIME = '"{text}" is not a time; use HH:MM'  # a clock time `move` cannot read
 NEW_TIME_STEP_MIN = 5  # a run dragged on the page's timeline goes to a whole 5 minutes
@@ -76,12 +79,13 @@ _ENDS_EVERY_CHAIN = frozenset({RunState.STOPPED, RunState.INTERRUPTED})
 
 
 class DidNotSettle(RuntimeError):
-    """The rules did not settle within `_MAX_PASSES` passes of one tick."""
+    """The rules did not settle within `_MAX_PASSES` passes (plus one per job) of one tick."""
 
 
 def tick(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]]:
     effects: list[Effect] = []
-    for _ in range(_MAX_PASSES):
+    max_passes = _MAX_PASSES + len(state.jobs)
+    for _ in range(max_passes):
         before = state
         for phase in _PHASES:
             state, made = phase(state, now, tz)
@@ -89,7 +93,7 @@ def tick(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]]:
         if state == before:
             break
     else:
-        raise DidNotSettle(f"the rules did not settle after {_MAX_PASSES} passes at {now}")
+        raise DidNotSettle(f"the rules did not settle after {max_passes} passes at {now}")
     # Only now, with every pass done, are expired changes dropped: a change's slot is never
     # later than its expiry, so `scheduled_through = now` has already gone past it. Dropping one
     # inside the loop would let a later pass see its slot again, with the old scheduled_through.
@@ -188,9 +192,11 @@ def _interrupted(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
     if now - state.awake_since < _HEARTBEAT_LIMIT:
         return state, []
     changed: dict[int, Run] = {}
-    effects: list[Effect] = []
+    # (kind, run, job, the run as it ended): the counts wait until every run of the tick is
+    # judged, so a job whose own run was interrupted too is not counted as busy.
+    judged: list[tuple[str, Run, Job | None, Run]] = []
     for run in state.runs:
-        if run.state is not RunState.RUNNING or now - _last_beat(run) < _HEARTBEAT_LIMIT:
+        if run.state is not RunState.RUNNING or abs(now - _last_beat(run)) < _HEARTBEAT_LIMIT:
             continue
         job = state.jobs.get(run.job_key)
         if (
@@ -202,7 +208,7 @@ def _interrupted(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
             changed[run.id] = replace(
                 run, state=RunState.WAITING_TURN, rerun_after_interrupt=True, holds=()
             )
-            effects += _alert("rerun", run, job, event="interrupted")
+            judged.append(("rerun", run, job, changed[run.id]))
         else:
             ended = replace(
                 run,
@@ -212,9 +218,16 @@ def _interrupted(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
                 with_followers=reaches_followers(run, job),
             )
             changed[run.id] = ended
-            count = _not_run(state.jobs, ended, RunState.INTERRUPTED, now)
+            judged.append(("interrupted", run, job, ended))
+    after = _with(state, changed)
+    effects: list[Effect] = []
+    for kind, run, job, ended in judged:
+        if kind == "rerun":
+            effects += _alert("rerun", run, job, event="interrupted")
+        else:
+            count = _not_run(after, ended, RunState.INTERRUPTED, now)
             effects += _alert("interrupted", run, job, count=count)
-    return _with(state, changed), effects
+    return after, effects
 
 
 # ---------------------------------------------------------------- phase 3: the jobs after it
@@ -247,7 +260,7 @@ def _after_ended(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
         if job is None:
             continue
         if run.state in FAILED:
-            count = _not_run(state.jobs, run, run.state, now)
+            count = _not_run(state, run, run.state, now, runs.values())
             effects += _alert("failed", run, job, count=count)
         if not followers_follow(run) or run.state is RunState.NOT_YET:
             continue
@@ -338,19 +351,29 @@ def not_run_after(
     *,
     ended_at: datetime | None = None,
     now: datetime | None = None,
+    busy: Collection[str] = (),
 ) -> int:
     """How many jobs down the chain will be skipped when a run of this job ends that way.
 
     Each job that is on and is skipped by spec 6.9 counts, with those after it by the "skipped"
-    row. A job that starts ends the count on its branch: how its own run ends is not known yet.
-    Given the moment the run ended, a job turned on after it does not count (`_followers`); the
-    runs skipped down the chain end `now`, so the jobs after them count from then.
+    row. A job in `busy` (still waiting, running or trying again) counts whether its rule skips
+    it or starts it: phase 3 skips its run either way, and that run passes nothing on, so the
+    jobs after it do not count. Any other job that starts ends the count on its branch: how its
+    own run ends is not known yet. Given the moment the run ended, a job turned on after it does
+    not count (`_followers`); the runs skipped down the chain end `now`, so the jobs after them
+    count from then.
     """
-    return sum(
-        1 + not_run_after(jobs, follower.key, RunState.SKIPPED, ended_at=now, now=now)
-        for follower, rule in _followers(jobs, job_key, ended_at)
-        if _starts(ended_as, rule) is False
-    )
+    found = 0
+    for follower, rule in _followers(jobs, job_key, ended_at):
+        starts = _starts(ended_as, rule)
+        if starts is None or (starts and follower.key not in busy):
+            continue  # it keeps waiting, or it starts
+        found += 1
+        if follower.key not in busy:
+            found += not_run_after(
+                jobs, follower.key, RunState.SKIPPED, ended_at=now, now=now, busy=busy
+            )
+    return found
 
 
 def _followers(
@@ -372,12 +395,18 @@ def _followers(
     return found
 
 
-def _not_run(jobs: Mapping[str, Job], run: Run, ended_as: RunState, now: datetime) -> int:
+def _not_run(
+    state: State, run: Run, ended_as: RunState, now: datetime, runs: Iterable[Run] | None = None
+) -> int:
     """The count for an alert about a run that ended that way, when it ended or else now; 0 for a
-    run that reaches no one (`followers_follow`)."""
+    run that reaches no one (`followers_follow`). It is the runs phase 3 will skip: a job that is
+    busy now (in `runs`, by default the state's) gets one, and passes nothing on."""
     if not followers_follow(run):
         return 0
-    return not_run_after(jobs, run.job_key, ended_as, ended_at=run.ended_at or now, now=now)
+    busy = {r.job_key for r in (state.runs if runs is None else runs) if r.state in ACTIVE}
+    return not_run_after(
+        state.jobs, run.job_key, ended_as, ended_at=run.ended_at or now, now=now, busy=busy
+    )
 
 
 def _starts(ended_as: RunState, rule: After) -> bool | None:
@@ -487,7 +516,9 @@ def _checks(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect
     """A run waiting for its check: when the time is up, it waits its turn or is skipped, as the
     check says; otherwise the check is asked whenever it is due."""
     changed: dict[int, Run] = {}
-    effects: list[Effect] = []
+    # In order, each check to ask, or a run skipped with its job: a skip's count waits until every
+    # run of the tick is judged, so a job whose own run was skipped too is not counted as busy.
+    steps: list[Effect | tuple[Run, Job]] = []
     for run, job in _runs_with_jobs(state):
         if run.state is not RunState.WAITING_CHECK:
             continue
@@ -499,14 +530,22 @@ def _checks(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect
                 changed[run.id] = replace(
                     run, state=RunState.SKIPPED, reason=CHECK_RAN_OUT, ended_at=now
                 )
-                count = _not_run(state.jobs, run, RunState.SKIPPED, now)
-                effects += _alert("check", run, job, count=count)
+                steps.append((run, job))
             else:
                 changed[run.id] = replace(run, state=RunState.WAITING_TURN)
         elif run.check_next_at is None or now >= run.check_next_at:
             changed[run.id] = replace(run, check_next_at=now + timedelta(seconds=check.every_s))
-            effects.append(AskCheck(run.id))
-    return _with(state, changed), effects
+            steps.append(AskCheck(run.id))
+    after = _with(state, changed)
+    effects: list[Effect] = []
+    for step in steps:
+        if isinstance(step, tuple):
+            run, job = step
+            count = _not_run(after, run, RunState.SKIPPED, now)
+            effects += _alert("check", run, job, count=count)
+        else:
+            effects.append(step)
+    return after, effects
 
 
 # ---------------------------------------------------------------- phase 6: retries
@@ -535,7 +574,7 @@ def _turns(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]
 
     No turn is given while an ended run waits to be handled (phases 4 and 5 can end runs after
     phase 3). The next pass handles it first, so every run the tick makes for the jobs after it
-    is here in time, and spec 6.3 holds within a tick: by due time, ties by job name.
+    is here in time, and spec 6.3 holds within a tick: by due time, ties by job name, ignoring case.
     """
     if _unhandled(state.runs):
         return state, []
@@ -544,7 +583,7 @@ def _turns(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]
     started: dict[int, Run] = {}
     waiting = sorted(
         ((run, job) for run, job in _runs_with_jobs(state) if run.state is RunState.WAITING_TURN),
-        key=lambda pair: (pair[0].due_at, pair[1].name),
+        key=lambda pair: (pair[0].due_at, pair[1].name.casefold(), pair[1].key),
     )
     for run, job in waiting:
         things = set(job.shares)
@@ -670,13 +709,19 @@ def _failed_tries(run: Run) -> int:
     return run.tries_used - (1 if run.rerun_after_interrupt else 0)
 
 
-def check_result(state: State, run_id: int, passed: bool, now: datetime) -> State:
-    """A passed check sends its run to wait its turn. Anything else changes nothing."""
+def check_result(state: State, run_id: int, passed: bool, ended_at: datetime) -> State:
+    """A check that passed sends its run to wait its turn, when it ended before the run's time
+    for its check was up (`check_deadline`): a check counts by the moment it ended, not by when
+    it is read. Anything else changes nothing, and phase 5 settles the run when its time is up.
+    The scheduler reads a check that has ended before the rules tick, so one that passed in time
+    counts even when the first tick to read it comes after its time is up."""
     if not passed:
         return state
     runs = tuple(
         replace(r, state=RunState.WAITING_TURN)
-        if r.id == run_id and r.state is RunState.WAITING_CHECK
+        if r.id == run_id
+        and r.state is RunState.WAITING_CHECK
+        and (r.check_deadline is None or ended_at < r.check_deadline)
         else r
         for r in state.runs
     )
@@ -777,6 +822,8 @@ def _move(
     new_due = times.local_to_utc(today, to, tz)
     if new_due < now:
         return state, _TIME_PASSED
+    if not _counts(job, new_due):
+        return state, _BEFORE_ON  # a run at a time that does not count is never made
     end = _end_of_day(now, tz)
     to_come = runs_to_come_today(state, job.key, now, tz)
     if from_ is not None:
