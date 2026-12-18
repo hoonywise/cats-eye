@@ -217,13 +217,14 @@ def _after_ended(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
     """Each ended run not yet handled, in the order the runs were made.
 
     A run whose job was removed gets nothing more. Otherwise: the failure alert; then, unless the
-    run is a Run now without the jobs after it or ended "not yet", a run for each job that starts
-    after it and was already on when it ended (spec 6.9; spec 6.2: a job turned on later first
-    runs at its next due time), and the watcher's switch-off. A run made here is handled in the
-    next pass, so a skip travels down the chain within one tick.
+    run reaches no one (`reaches_followers`: a Run now without the jobs after it, or a run of the
+    schedule's whose job is off) or ended "not yet", a run for each job that starts after it and
+    was already on when it ended (spec 6.9; spec 6.2: a job turned on later first runs at its
+    next due time), and the watcher's switch-off. A run made here is handled in the next pass,
+    so a skip travels down the chain within one tick.
 
-    This phase comes before due runs, so a watcher is off, and its waiting runs skipped as `off`
-    skips them, before its next time can make a run in the same tick.
+    This phase comes before due runs, so a watcher is off, and its waiting runs ended as `off`
+    ends them, before its next time can make a run in the same tick.
     """
     todo = _unhandled(state.runs)
     if not todo:
@@ -363,7 +364,7 @@ def _followers(
 
 def _not_run(jobs: Mapping[str, Job], run: Run, ended_as: RunState, now: datetime) -> int:
     """The count for an alert about a run that ended that way, when it ended or else now; 0 for a
-    Run now that does not reach the jobs after it."""
+    run that reaches no one (`reaches_followers`)."""
     if not reaches_followers(run, jobs.get(run.job_key)):
         return 0
     return not_run_after(jobs, run.job_key, ended_as, ended_at=run.ended_at or now, now=now)
@@ -957,7 +958,8 @@ def _on(
 def _off(
     state: State, req: Request, now: datetime, tz: tzinfo, live: bool
 ) -> tuple[State, str | None]:
-    """The job is off: its waiting runs are ended and a running try goes on (`_turn_off`)."""
+    """The job is off: its waiting runs of the schedule's are ended and a running try goes on
+    (`_turn_off`). A run by hand is left alone."""
     job = state.jobs.get(req.job_key or "")
     if job is None:
         return state, _no_such_job(req)
@@ -1224,9 +1226,10 @@ _REQUESTS: dict[str, Handler] = {
 
 
 def _turn_off(state: State, key: str, now: datetime) -> State:
-    """The job is off, and its waiting runs are ended (`_skip_waiting`). A running run goes on
-    to the end of its try, with no more tries (`finish_try`). A job already off is left as it
-    is. The `off` request and a watcher's success both turn a job off this way."""
+    """The job is off, and its waiting runs of the schedule's are ended (`_skip_waiting`); a run
+    by hand is left alone. A running run goes on to the end of its try, with no more tries if it
+    is the schedule's (`finish_try`). A job already off is left as it is. The `off` request and
+    a watcher's success both turn a job off this way."""
     job = state.jobs[key]
     if not job.on:
         return state
@@ -1236,13 +1239,14 @@ def _turn_off(state: State, key: str, now: datetime) -> State:
 
 def _skip_waiting(state: State, keys: set[str], reason: str, now: datetime) -> State:
     """The schedule's runs of those jobs that wait for a check or a turn are skipped. They reach
-    no one: a job that follows a job that is off does not start by itself (spec 6.9). One that
-    waits to try again is failed, as a running try that fails then is (`finish_try`): a try
-    failed and no other will come. Phase 3 sends its alert and makes no runs after it
-    (`reaches_followers`). A run the owner asked for by hand is left alone (spec 6.2)."""
+    no one: a job that follows a job that is off does not start by itself (spec 6.9). One with a
+    failed try behind it, waiting to try again or, its wait over, for its turn, is failed, as a
+    running try that fails then is (`finish_try`): a try failed and no other will come. Phase 3
+    sends its alert and makes no runs after it (`reaches_followers`). A run the owner asked for
+    by hand is left alone (spec 6.2)."""
     ended = {
         r.id: replace(r, state=RunState.FAILED, reason=reason, ended_at=now)
-        if r.state is RunState.RETRYING
+        if r.state is RunState.RETRYING or _failed_tries(r) > 0
         else replace(r, state=RunState.SKIPPED, reason=reason, ended_at=now, followers_done=True)
         for r in state.runs
         if r.job_key in keys and r.state in WAITING and r.origin != "manual"

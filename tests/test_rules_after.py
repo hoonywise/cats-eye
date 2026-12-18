@@ -904,6 +904,24 @@ def test_a_job_turned_off_ends_its_run_the_same_whichever_moment(off_while):
     assert alerts(w) == [Alert("failed", r.id, "a", not_run_after=0)]
 
 
+def test_turning_a_job_off_fails_a_retry_that_waits_its_turn():
+    w = World(
+        job("holder", start=at("08:05"), shares=("t",)),
+        job("a", start=at("08:00"), shares=("t",), tries=1, retry_wait_s=600),
+        job("next", start=after("a", either_way=True)),
+        start=local(7),
+    )
+    w.to(local(8))
+    w.finish("a", exit_code=1)  # a tries again at 8:10
+    w.to(local(8, 20))  # holder took t at 8:05, so a's retry waits its turn
+    assert (w.run("a").state, w.run("a").tries_used) == ("waiting_turn", 1)
+    assert w.request("off", "a") is None
+    r = w.run("a")
+    assert (r.state, r.reason) == ("failed", "the job was turned off")
+    assert w.runs("next") == []
+    assert alerts(w) == [Alert("failed", r.id, "a", not_run_after=0)]
+
+
 def test_a_try_that_could_not_start_after_off_is_not_tried_again():
     w = World(job("a", start=at("08:00"), tries=2, retry_wait_s=60), start=local(7))
     w.to(local(8))
@@ -979,6 +997,7 @@ def test_a_reload_that_turns_a_job_off_fails_its_retry_and_leaves_a_run_now_alon
     off = (jobs_on[0], replace(jobs_on[1], on=False), replace(jobs_on[2], on=False))
     assert w.load(*off) is None
     assert (w.run("a").state, w.run("a").reason) == ("failed", "the job was turned off")
+    assert alerts(w) == [Alert("failed", w.run("a").id, "a", not_run_after=0)]
     assert w.run("h").state == "waiting_turn"
 
 
