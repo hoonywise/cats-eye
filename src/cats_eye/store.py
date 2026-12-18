@@ -521,6 +521,18 @@ def pending_requests(conn: sqlite3.Connection) -> list[tuple[int, Request]]:
     ]
 
 
+def cancel_shutdowns_before(conn: sqlite3.Connection, moment: datetime) -> list[int]:
+    """Cancel the shutdown requests still new that were made before `moment`; their ids. The
+    times are whole seconds, so one made in the same second as `moment` is kept."""
+    with db.transaction(conn):
+        rows = conn.execute(
+            "UPDATE requests SET state = 'cancelled' "
+            "WHERE kind = 'shutdown' AND state = 'new' AND created_at < ? RETURNING id",
+            (to_text(moment),),
+        ).fetchall()
+    return [row["id"] for row in rows]
+
+
 def finish_request(
     conn: sqlite3.Connection, request_id: int, refusal: str | None, now: datetime
 ) -> None:

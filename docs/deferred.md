@@ -203,9 +203,8 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #51 `tests/test_runner.py:89`: Opening a connection, get_run and closing is repeated inline; the `stored` helper is defined later and not used here
 - #52 `tests/test_scheduler.py:336`: The keyring-null env dict is built twice; test_two_schedulers_at_once repeats scheduler_process's env
 
-### PR #4: watching itself (6)
+### PR #4: watching itself (5)
 
-- #12 `src/cats_eye/scheduler.py:893`: Scheduler.__init__ cancels every pending shutdown request, including one made for the scheduler that is just starting. [same root cause also at: src/cats_eye/scheduler.py:256]
 - #15 `src/cats_eye/runner.py:195`: Time limit moved from wall clock to time.monotonic, which on macOS/Linux stops while the PC sleeps
 - #17 `src/cats_eye/proc.py:120`: A Windows command can spawn descendants before it is assigned to its job object.
 - #22 `src/cats_eye/keeper.py:584`: keeper._note re-implements alerts._reason's safe-error test (isinstance NotSetUp|SendFailed|Unavailable) instead of sharing it

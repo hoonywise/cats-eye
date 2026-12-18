@@ -314,7 +314,11 @@ class Scheduler:
         *,
         tz: tzinfo | None = None,
         spawn: _Spawn = proc.spawn_detached,
+        lock_taken_at: datetime | None = None,
     ) -> None:
+        """`lock_taken_at` is when the process took the scheduler lock (its own clock); without
+        it, now. A shutdown request made before it is for an earlier scheduler."""
+        taken_at = clock.now() if lock_taken_at is None else lock_taken_at
         self.home = home
         self.clock = clock
         self.tz = tz or local_zone()
@@ -361,13 +365,14 @@ class Scheduler:
         self._cleanup_hold: datetime | None = None  # the clean-up's wait, also here (_note_jump)
         self._hold_saved = False  # whether that wait is saved in `cleanup.not_before`
         self.shutdown_asked = False  # a tick accepted a shutdown request: the loop ends
-        # A shutdown request is for the scheduler that was running when it was made: one left
-        # waiting (its command was ended mid-wait) must not stop this one.
-        for request_id, req in store.pending_requests(self.conn):
-            if req.kind == "shutdown" and store.cancel_request(self.conn, request_id):
-                self.log.info(
-                    "request %s (shutdown) was for an earlier scheduler: cancelled", request_id
-                )
+        # A shutdown request made before this process took its lock is for the scheduler that was
+        # running then: one left waiting (its command was ended mid-wait) must not stop this one.
+        # One made after it (a `restart` sent just after the keep-alive started this scheduler)
+        # is carried out by the first tick.
+        for request_id in store.cancel_shutdowns_before(self.conn, taken_at):
+            self.log.info(
+                "request %s (shutdown) was for an earlier scheduler: cancelled", request_id
+            )
         self._mailer = _Mailer(home, clock, self.log)
 
     def tick(self) -> None:
@@ -1067,6 +1072,7 @@ def run(
     if lock is None:
         print("The scheduler is already running.")
         return 3
+    lock_taken_at = clock.now()
     stopping = False
 
     def stop(signum: int, frame: FrameType | None) -> None:
@@ -1079,7 +1085,7 @@ def run(
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGINT, signal.SIGTERM):
                 previous[sig] = signal.signal(sig, stop)
-        scheduler = Scheduler(home, clock, tz=tz)
+        scheduler = Scheduler(home, clock, tz=tz, lock_taken_at=lock_taken_at)
         ticks = 0
         while not stopping and (max_ticks is None or ticks < max_ticks):
             scheduler.tick()

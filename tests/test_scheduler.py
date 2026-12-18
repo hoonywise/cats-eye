@@ -36,6 +36,7 @@ from tests.helpers import (
     load,
     pass_time,
     save_mail_settings,
+    scheduler_again,
     scheduler_with,
     script,
     state_of,
@@ -1555,6 +1556,27 @@ def test_a_shutdown_request_is_accepted(home):
     asked = ask(home, Request("shutdown"), clk.now())
     s.tick()
     assert answer(home, asked) == ("done", None)
+
+
+def test_a_restart_sent_while_a_scheduler_starts_is_carried_out(home):
+    clk = FakeClock(local(8))
+    lock_taken = clk.now()
+    clk.advance(seconds=5)
+    asked = ask(home, Request("shutdown"), clk.now())  # after the lock, before the first read
+    s = scheduler_again(home, clock=clk, lock_taken_at=lock_taken)
+    s.tick()
+    assert answer(home, asked) == ("done", None)
+    assert s.shutdown_asked
+
+
+def test_a_shutdown_made_before_a_scheduler_took_its_lock_is_cancelled(home):
+    clk = FakeClock(local(8))
+    old = ask(home, Request("shutdown"), clk.now())
+    clk.advance(seconds=5)
+    s = scheduler_again(home, clock=clk, lock_taken_at=clk.now())
+    s.tick()
+    assert answer(home, old) == ("cancelled", None)
+    assert not s.shutdown_asked
 
 
 # ---------------------------------------------------------------- with no scheduler running

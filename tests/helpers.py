@@ -226,11 +226,16 @@ def scheduler_again(
     *,
     clock: Clock,
     spawn: Callable[[Sequence[str], Path], proc.Spawned] | None = None,
+    lock_taken_at: datetime | None = None,
 ) -> scheduler.Scheduler:
     """Another scheduler on the same data folder with its jobs as they are, as after a restart: a
     pretend clock and the zone LA. The conftest closes it after the test."""
     made = scheduler.Scheduler(
-        home, clock, tz=LA, spawn=spawn if spawn is not None else proc.spawn_detached
+        home,
+        clock,
+        tz=LA,
+        spawn=spawn if spawn is not None else proc.spawn_detached,
+        lock_taken_at=lock_taken_at,
     )
     _made.append(made)
     return made
