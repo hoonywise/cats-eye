@@ -173,11 +173,11 @@ def test_a_run_due_yesterday_that_failed_today_turns_todays_eye_red(home):
     conn = overnight_failure(home)
     doc = day.document(conn, local(8), LA)
     assert (doc["eye"], doc["eye_words"]) == ("bad", "needs attention")
-    assert "Nightly build (due yesterday) failed at 12:40 AM" in doc["notices"]
+    assert "Nightly build (due yesterday) failed at 12:40 AM." in doc["notices"]
     # The run stays on the day it was due.
     yesterday = day.document(conn, local(8), LA, MON)
     assert [p["words"] for p in pieces_of(yesterday, "nightly")] == ["failed (1h 10m)"]
-    assert "Nightly build (due yesterday) failed at 12:40 AM" not in yesterday["notices"]
+    assert "Nightly build (due yesterday) failed at 12:40 AM." not in yesterday["notices"]
     assert [p["state"] for p in pieces_of(doc, "nightly")] == ["planned"]  # only tonight's run
 
 
@@ -195,6 +195,29 @@ def test_a_failure_from_yesterday_gives_way_to_a_run_that_ended_today(home):
     doc = day.document(conn, local(8), LA)
     assert doc["eye"] == "good"
     assert not [n for n in doc["notices"] if "Nightly build" in n]
+
+
+def test_a_failure_from_yesterday_is_red_after_a_skip_due_today_that_ended_before_it(home):
+    w = World(job("sync", name="Hourly sync", start=every("1h")), start=local(22, 59, day=MON))
+    w.to(local(23, 1, day=MON))
+    w.to(local(0, 20))  # the midnight run is skipped: the 11:00 PM run is still busy
+    w.finish("sync", exit_code=3)
+    conn = saved(home, w)
+    store.beat(conn, "scheduler", 1, local(0, 29, 30), started_at=local(0, 29, 30))
+    doc = day.document(conn, local(0, 30), LA)
+    assert (doc["eye"], doc["eye_words"]) == ("bad", "needs attention")
+    assert "Hourly sync (due yesterday) failed at 12:20 AM." in doc["notices"]
+
+
+def test_a_run_due_yesterday_and_missed_today_turns_todays_eye_red(home):
+    export = job("export", name="Nightly export", start=at("23:00"), if_missed_s=600)
+    w = World(export, start=local(21, day=MON))
+    w.down_until(local(7))  # the PC was off: the 11:00 PM run is made missed at 7:00 AM
+    conn = saved(home, w)
+    store.beat(conn, "scheduler", 1, local(7, 59, 30), started_at=local(7, 59, 30))
+    doc = day.document(conn, local(8), LA)
+    assert (doc["eye"], doc["eye_words"]) == ("bad", "needs attention")
+    assert "Nightly export (due yesterday) was missed." in doc["notices"]
 
 
 def test_the_eye_is_red_while_a_run_tries_again(home):

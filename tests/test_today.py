@@ -6,7 +6,7 @@ import pytest
 from cats_eye import alerts, db, forecast, store, stored_secrets, today
 from cats_eye.clock import FakeClock, to_text
 from cats_eye.model import Check, Run, RunState, State, Try
-from tests.builders import LA, TUE, WED, World, at, job, local
+from tests.builders import LA, TUE, WED, World, at, every, job, local
 from tests.cli_helpers import (
     ended_elsewhere,
     morning_in_the_database,
@@ -476,6 +476,75 @@ def test_the_header_names_a_run_due_yesterday_that_failed_today(home):
     w.finish("nightly", exit_code=3)
     conn = saved(home, w)
     store.beat(conn, "scheduler", 1, local(7, 59, 30), started_at=local(7, 59, 30))
-    assert "Nightly build (due yesterday) failed at 12:40 AM" in today.header(conn, local(8), LA)
+    assert "Nightly build (due yesterday) failed at 12:40 AM." in today.header(conn, local(8), LA)
     earlier = today.header(conn, local(8, day=WED), LA)  # a day on, it is no longer today's
     assert not [line for line in earlier if "Nightly build" in line]
+
+
+def carried(conn, now) -> list[tuple[str, RunState, str]]:
+    return [
+        (name, run.state, today.carried_notice(run, name, LA))
+        for run, name in today.carried_over(conn, now, LA)
+    ]
+
+
+def test_a_failure_from_yesterday_is_not_settled_by_a_run_due_today_that_ended_before_it(home):
+    """The 11:00 PM run runs long, so the midnight run is skipped as still busy at 12:00 AM; the
+    11:00 PM run then fails at 12:20 AM. The skip ended first: it says nothing of the failure."""
+    w = World(job("sync", name="Hourly sync", start=every("1h")), start=local(22, 59, day=MON))
+    w.to(local(23, 1, day=MON))
+    w.to(local(0, 20))
+    assert [r.state for r in w.runs("sync")] == [RunState.RUNNING, RunState.SKIPPED]
+    w.finish("sync", exit_code=3)  # no tries left: failed
+    conn = saved(home, w)
+    assert carried(conn, local(0, 30)) == [
+        ("Hourly sync", RunState.FAILED, "Hourly sync (due yesterday) failed at 12:20 AM.")
+    ]
+    w.to(local(1, 1))
+    w.finish("sync")  # the 1:00 AM run works: a run that ended after the failure settles it
+    assert carried(saved(home / "later", w), local(1, 5)) == []
+
+
+def test_a_run_due_yesterday_and_missed_today_is_carried(home):
+    """cats-eye is not running from 9:00 PM to 7:00 AM: the 11:00 PM run is made missed at 7:00
+    AM, as it ends, so today's notices name it."""
+    export = job("export", name="Nightly export", start=at("23:00"), if_missed_s=600)
+    w = World(export, start=local(21, day=MON))
+    w.down_until(local(7))
+    conn = saved(home, w)
+    store.beat(conn, "scheduler", 1, local(7, 59, 30), started_at=local(7, 59, 30))
+    assert carried(conn, local(8)) == [
+        ("Nightly export", RunState.MISSED, "Nightly export (due yesterday) was missed.")
+    ]
+    assert "Nightly export (due yesterday) was missed." in today.header(conn, local(8), LA)
+
+
+def test_a_failure_from_yesterday_gives_way_to_a_later_run_of_yesterday_that_worked(home):
+    """Two runs due yesterday ended today: the 11:30 PM one timed out at 12:10 AM, the 11:45 PM
+    one succeeded at 12:20 AM. The run that ended last decides. (Built in the database: the
+    rules give one job no second run while its first goes on.)"""
+    w = World(job("sync", name="Half-hourly sync", start=at("23:30", "23:45")), start=local(0, 30))
+    timed_out = Run(
+        -1,
+        "sync",
+        "schedule",
+        local(23, 30, day=MON),
+        RunState.TIMED_OUT,
+        local(23, 30, day=MON),
+        slot=local(23, 30, day=MON),
+        started_at=local(23, 30, day=MON),
+        ended_at=local(0, 10),
+        tries_used=1,
+        followers_done=True,
+    )
+    succeeded = replace(
+        timed_out,
+        id=-2,
+        due_at=local(23, 45, day=MON),
+        state=RunState.SUCCEEDED,
+        slot=local(23, 45, day=MON),
+        started_at=local(0, 10),
+        ended_at=local(0, 20),
+    )
+    w.state = replace(w.state, runs=(timed_out, succeeded))
+    assert carried(saved(home, w), local(0, 30)) == []

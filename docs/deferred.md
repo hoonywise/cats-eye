@@ -33,9 +33,8 @@ Found while fixing the stage 1 findings: by the review of each fix, and by the f
 
 - The plan for a job that repeats every minute still takes about 2.75 s on the Mac, down from 22 s. A day of such a job makes some 1,440 runs, and the rules scan every run at each tick (`src/cats_eye/rules.py:129`, `:612`, `:1350`, `:1383`), as do the plan's own steps (`src/cats_eye/forecast.py:197-201`, `:275-281`). With such a job the timeline refreshes about every 3 s at best, and its pane opens as slowly. Making those scans cheaper is a change to the rules' core, beyond the finding. (The fix for stage 1 PR#2 #16.)
 - A running run with no usual length that is already past its time limit is planned to end 60 s from now, not as timed out (`src/cats_eye/forecast.py:162-176` with `:379`). Until its runner records the time-out, within about 20 s, the jobs after it show as planned instead of skipped. Fix idea: treat such a run as timing out when its limit is already behind now. (Final review of this pull request, on the fix for stage 1 PR#3 #27.)
-- `today`'s "ends about 1:10 AM" gives no day for an end after midnight, so it can read as earlier today (`src/cats_eye/today.py:345`). (Review of the fix for stage 1 PR#3 #10.)
-- On the dashboard, a run missed yesterday is drawn at the left edge of today's timeline, and its label says only "missed: cats-eye was not running". Its day is in its tooltip alone (`src/cats_eye/dashboard/day.py:228-243`). (Review of the fix for stage 1 PR#3 #10.)
-- The dashboard works out the runs carried over from an earlier day twice per refresh, once for the notices and once for the eye (`src/cats_eye/today.py:142-143` through `src/cats_eye/dashboard/day.py:151`, and `day.py:494`). A small cost. (Review of the fix for stage 1 PR#3 #19.)
+- `today`'s "ends about 1:10 AM" gives no day for an end after midnight, so it can read as earlier today (`src/cats_eye/today.py:359`). (Review of the fix for stage 1 PR#3 #10.)
+- On the dashboard, a run missed yesterday is drawn at the left edge of today's timeline, and its label says only "missed: cats-eye was not running". Its day is in its tooltip alone (`src/cats_eye/dashboard/day.py:229-244`). (Review of the fix for stage 1 PR#3 #10.)
 
 ### Mail and alerts
 
@@ -65,16 +64,16 @@ Found while fixing the stage 1 findings: by the review of each fix, and by the f
 
 - Jobs at the same moment are ordered by name, ignoring case, in three places that must agree (`src/cats_eye/rules.py:586`, `src/cats_eye/forecast.py:321-327`, `src/cats_eye/alerts.py:134`). The downtime email's order has no test. (Review of the fix for stage 1 PR#2 #15.)
 - The runner's "is a beat due" test is written twice, in `_Waiting.go_on` (`src/cats_eye/runner.py:219-220`) and in `_watch` (`:369-370`), and only `_watch`'s copy is tested with a clock set back (`tests/test_runner.py:1158-1173`). (Review of the fix for stage 1 PR#2 #6; the duplication was stage 1 PR#3 #48.)
-- `today._time_on` (`src/cats_eye/today.py:373-381`) repeats `today._moment` (`:511-514`), which could take its "yesterday" branch. (Review of the fix for stage 1 PR#3 #10.)
-- "Timed out or stopped", the tries whose exit code would be cats-eye's kill, is spelled in two places (`src/cats_eye/alerts.py:43`, `src/cats_eye/today.py:500`). (Review of the fix for stage 1 PR#3 #22.)
+- `today._time_on` (`src/cats_eye/today.py:387-395`) repeats `today._moment` (`:525-528`), which could take its "yesterday" branch. (Review of the fix for stage 1 PR#3 #10.)
+- "Timed out or stopped", the tries whose exit code would be cats-eye's kill, is spelled in two places (`src/cats_eye/alerts.py:43`, `src/cats_eye/today.py:514`). (Review of the fix for stage 1 PR#3 #22.)
 - `src/cats_eye/doctor.py:469-470` looks for "not checked yet" and "no probe yet", but neither reaches it: the scheduler never saves the first, and saves the second with no probe, which line 458 has already answered. (Review of the fix for stage 1 PR#1 #27.)
 - `setup_cmd._windows_quoted`'s docstring could say that a Windows path never holds `"`, which is why only trailing backslashes are doubled (`src/cats_eye/setup_cmd.py:20-24`). (Review of the fix for stage 1 PR#1 #10.)
 
 ### Tests not written, or brittle
 
 - The test helper `_lived_end` (`tests/test_forecast.py:715-723`) treats a run with no usual length as never ending, while the plan now ends it at its time limit. So the tests that compare the plan with a lived day do not cover a job with only a time limit. (Review of the fix for stage 1 PR#3 #27.)
-- `today._time_on` has no test on a day the clocks change, nor for a moment on the next day (`src/cats_eye/today.py:373-381`). (Review of the fix for stage 1 PR#3 #10.)
-- No test for a carried-over run due two or more days before it ended (the date branch of `carried_notice`, `src/cats_eye/today.py:172`). (Review of the fix for stage 1 PR#3 #19.)
+- `today._time_on` has no test on a day the clocks change, nor for a moment on the next day (`src/cats_eye/today.py:387-395`). (Review of the fix for stage 1 PR#3 #10.)
+- No test for a carried-over run due two or more days before it ended (the date branch of `carried_notice`, `src/cats_eye/today.py:184`). (Review of the fix for stage 1 PR#3 #19.)
 - `_ask_check` reads a check that has ended before it asks the next one (`src/cats_eye/scheduler.py:751-752`). That branch lost its test when checks began to be read at the start of each tick. (Review of the fix for stage 1 PR#3 #8.)
 - The `SetBack` test clock sets itself back at its fourth reading, so its test depends on how often the runner reads the clock (`tests/test_runner.py:1144-1155`). (Review of the fix for stage 1 PR#2 #6.)
 - `test_a_failed_note_of_a_refusal_does_not_undo_a_sent_alert` does not check that the error line was written (`tests/test_mail.py:600-618`). (Review of the fix for stage 1 PR#3 #13.)
