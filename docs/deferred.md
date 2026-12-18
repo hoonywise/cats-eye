@@ -134,13 +134,11 @@ These are the minor findings that each stage 1 pull request's CrossCheck review 
 
 The list was kept only in the plan's scratch folder, and branch clean-up cleared it. It was recovered on 2026-12-17 from the record of the session that built stage 1.
 
-### PR #1: base and keep-alive (21)
+### PR #1: base and keep-alive (19)
 
 - #8 `docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:1902`: The plan commits schedule state before recording or carrying out its effects, so effects can be lost permanently.
-- #9 `docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:1306`: A run is declared interrupted from the runner's stale heartbeat alone. Nothing ends the job's process tree, and the runner keeps no kill-on-close handle. When a runner dies or stalls while the job lives, the job keeps running after cats-eye has released its shared things or started it again.
 - #25 `src/cats_eye/keeper.py:62`: Keeper reports 'running but not responding' when it meets a scheduler that has just started [same root cause also at: docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:2269]
 - #28 `src/cats_eye/doctor.py:241`: The Windows keep-alive check decodes schtasks /XML output using the OEM codepage, but the XML declares its own encoding. [same root cause also at: docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:786]
-- #30 `src/cats_eye/proc.py:110`: The Windows command can start descendants before it is assigned to its job object.
 - #32 `src/cats_eye/logs.py:21`: setup() compares the new handler's file with `handler.baseFilename` using Path(...) == target, and the logger name is global per part, not per home. [same root cause also at: src/cats_eye/logs.py:24]
 - #33 `src/cats_eye/keeper.py:87`: Start-wait loop never checks whether the spawned scheduler already exited, so a crash at startup costs a full 30 s wait.
 - #35 `tests/test_doctor.py:90`: Many tests call doctor.checks without platform= or run=, so on Windows they run the real powershell.exe and schtasks (default_run) and behave differently from macOS
@@ -193,9 +191,8 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #51 `tests/test_runner.py:89`: Opening a connection, get_run and closing is repeated inline; the `stored` helper is defined later and not used here
 - #52 `tests/test_scheduler.py:336`: The keyring-null env dict is built twice; test_two_schedulers_at_once repeats scheduler_process's env
 
-### PR #4: watching itself (4)
+### PR #4: watching itself (3)
 
-- #17 `src/cats_eye/proc.py:120`: A Windows command can spawn descendants before it is assigned to its job object.
 - #22 `src/cats_eye/keeper.py:584`: keeper._note re-implements alerts._reason's safe-error test (isinstance NotSetUp|SendFailed|Unavailable) instead of sharing it
 - #23 `src/cats_eye/store.py:103`: clean_up re-selects and re-checks the output folder of every run older than 30 days on every daily pass
 - #24 `src/cats_eye/store.py:140`: _remove_output resolves the output root again for every run and repeats the same containment check twice

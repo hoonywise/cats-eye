@@ -60,10 +60,34 @@ if sys.platform == "win32":
         wintypes.LPDWORD,
     )
     _kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+    _kernel32.SetInformationJobObject.argtypes = (
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    )
+    _kernel32.SetInformationJobObject.restype = wintypes.BOOL
     _kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
     _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    _kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    _kernel32.Thread32First.argtypes = (wintypes.HANDLE, wintypes.LPVOID)
+    _kernel32.Thread32First.restype = wintypes.BOOL
+    _kernel32.Thread32Next.argtypes = (wintypes.HANDLE, wintypes.LPVOID)
+    _kernel32.Thread32Next.restype = wintypes.BOOL
+    _kernel32.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    _kernel32.OpenThread.restype = wintypes.HANDLE
+    _kernel32.ResumeThread.argtypes = (wintypes.HANDLE,)
+    _kernel32.ResumeThread.restype = wintypes.DWORD
 
     _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    _CREATE_SUSPENDED = 0x4
+    _TH32CS_SNAPTHREAD = 0x4
+    _THREAD_SUSPEND_RESUME = 0x2
+    _INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+    _RESUME_FAILED = 0xFFFFFFFF
 
     class _JobAccounting(ctypes.Structure):
         """JOBOBJECT_BASIC_ACCOUNTING_INFORMATION."""
@@ -77,6 +101,58 @@ if sys.platform == "win32":
             ("TotalProcesses", wintypes.DWORD),
             ("ActiveProcesses", wintypes.DWORD),
             ("TotalTerminatedProcesses", wintypes.DWORD),
+        ]
+
+    class _BasicLimits(ctypes.Structure):
+        """JOBOBJECT_BASIC_LIMIT_INFORMATION."""
+
+        _fields_ = [
+            ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+            ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IoCounters(ctypes.Structure):
+        """IO_COUNTERS."""
+
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JobLimits(ctypes.Structure):
+        """JOBOBJECT_EXTENDED_LIMIT_INFORMATION."""
+
+        _fields_ = [
+            ("BasicLimitInformation", _BasicLimits),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    class _ThreadEntry(ctypes.Structure):
+        """THREADENTRY32."""
+
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ThreadID", wintypes.DWORD),
+            ("th32OwnerProcessID", wintypes.DWORD),
+            ("tpBasePri", wintypes.LONG),
+            ("tpDeltaPri", wintypes.LONG),
+            ("dwFlags", wintypes.DWORD),
         ]
 
     def _start_detached(args: Sequence[str], out: BufferedWriter) -> Spawned:
@@ -106,10 +182,13 @@ if sys.platform == "win32":
     def _start_in_group(
         command: str | Sequence[str], cwd: str, env: dict[str, str], out: BufferedWriter
     ) -> tuple[subprocess.Popen[bytes], int | None]:
-        """Start the command in a job object of its own; everything it starts joins that job.
-        It joins straight after it starts, so anything it started in that instant stays outside.
-        The job is None when Windows refused one; kill_tree then falls back to taskkill. A text
-        runs through the shell; a list of arguments starts its program with none."""
+        """Start the command in a job object of its own; everything it starts joins that job. It
+        is started suspended and runs only once it is in the job, so nothing it starts is left
+        outside. The job's handle closes when the Popen is let go, or when this process ends,
+        and that ends whatever is still in the job. The job is None when Windows refused one;
+        the command runs all the same and kill_tree falls back to taskkill. A text runs through
+        the shell; a list of arguments starts its program with none. If it cannot be let run, it
+        is ended and CannotStart is raised."""
         popen = subprocess.Popen(
             command,
             shell=isinstance(command, str),
@@ -118,17 +197,77 @@ if sys.platform == "win32":
             stdin=subprocess.DEVNULL,
             stdout=out,
             stderr=subprocess.STDOUT,
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED,
         )
+        job = None
+        try:
+            job = _job_holding(int(popen._handle))  # pyright: ignore[reportAttributeAccessIssue]
+            why = _resume(popen.pid)
+            if why is not None:
+                raise CannotStart(
+                    "it could not be started: it was created, but Windows would not let it run"
+                    f" ({why})"
+                )
+        except BaseException:  # never left waiting to run
+            popen.kill()
+            popen.wait()
+            if job is not None:
+                _kernel32.CloseHandle(job)
+            raise
+        if job is not None:
+            weakref.finalize(popen, _kernel32.CloseHandle, job)
+        return popen, job
+
+    def _job_holding(process: int) -> int | None:
+        """A new job object with the process in it, which ends all in it when its last handle
+        closes; None when Windows refused one. Its handle is not inheritable, so no process
+        started later holds it open."""
         job = _kernel32.CreateJobObjectW(None, None)
         if not job:
-            return popen, None
-        handle = int(popen._handle)  # pyright: ignore[reportAttributeAccessIssue]
-        if not _kernel32.AssignProcessToJobObject(job, handle):
+            return None
+        limits = _JobLimits()
+        limits.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        # Refused, the job still ends the tree on kill_tree, but not when its handle closes.
+        _kernel32.SetInformationJobObject(
+            job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits), ctypes.sizeof(limits)
+        )
+        if not _kernel32.AssignProcessToJobObject(job, process):
             _kernel32.CloseHandle(job)
-            return popen, None
-        weakref.finalize(popen, _kernel32.CloseHandle, job)
-        return popen, job
+            return None
+        return job
+
+    def _resume(pid: int) -> str | None:
+        """Let the suspended process pid run; None once it does, else why not. Popen closes its
+        handle to the process's first thread, so that thread is looked up among all of them."""
+        snapshot = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
+        if snapshot == _INVALID_HANDLE_VALUE:
+            return _windows_says(ctypes.get_last_error())
+        try:
+            entry = _ThreadEntry(dwSize=ctypes.sizeof(_ThreadEntry))
+            found = _kernel32.Thread32First(snapshot, ctypes.byref(entry))
+            while found and entry.th32OwnerProcessID != pid:
+                found = _kernel32.Thread32Next(snapshot, ctypes.byref(entry))
+        finally:
+            _kernel32.CloseHandle(snapshot)
+        if not found:
+            return "its first thread was not found"
+        return _resume_thread(entry.th32ThreadID)
+
+    def _resume_thread(thread_id: int) -> str | None:
+        """Let the thread run; None once it does, else why not."""
+        thread = _kernel32.OpenThread(_THREAD_SUSPEND_RESUME, False, thread_id)
+        if not thread:
+            return _windows_says(ctypes.get_last_error())
+        try:
+            if _kernel32.ResumeThread(thread) == _RESUME_FAILED:
+                return _windows_says(ctypes.get_last_error())
+        finally:
+            _kernel32.CloseHandle(thread)
+        return None
+
+    def _windows_says(error: int) -> str:
+        """Windows' own words for the error, such as "Access is denied"."""
+        return ctypes.FormatError(error).rstrip(".")
 
     def _job_is_empty(job: int) -> bool:
         info = _JobAccounting()
@@ -250,7 +389,9 @@ def spawn_detached(args: Sequence[str], log: Path) -> Spawned:
 
 class Child:
     """A command started through the shell, or a program started from a list of arguments, kept
-    together with everything it starts: a process group on a Mac, a job object on Windows."""
+    together with everything it starts: a process group on a Mac, a job object on Windows. On
+    Windows whatever is left of it is ended once the Child is let go or this process ends, so
+    keep it while the command should run."""
 
     def __init__(self, popen: subprocess.Popen[bytes], job: int | None) -> None:
         self._popen = popen
