@@ -32,12 +32,11 @@ from cats_eye import (
 )
 from cats_eye.clock import Clock, from_text, local_zone, show
 from cats_eye.model import After, Job
-from cats_eye.scheduler import heartbeat_is_fresh
+from cats_eye.scheduler import heartbeat_is_fresh, keepalive_is_quiet
 from cats_eye.setup_cmd import TASK_NAME
 from cats_eye.stored_secrets import FILE, KEPT, give
 
 MINIMUM_PYTHON = (3, 12)
-KEEPER_SILENT_S = 20 * 60
 _NS = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
 _UTC_PINNED = re.compile(r"(Z|[+-]\d\d:?\d\d)$")
 _ISO_LIMIT = re.compile(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$")
@@ -295,14 +294,18 @@ def _keeper(conn: sqlite3.Connection, clock: Clock, platform: str) -> list[Resul
     if beat is None:
         text = "Keep-alive: it has never checked in"
         return [_fail(text) if platform == "win32" else _warn(text)]
-    age = max(0, int((clock.now() - beat.beat_at).total_seconds()))
+    now = clock.now()
+    if beat.beat_at > now and keepalive_is_quiet(beat.beat_at, now):
+        ahead = durations.show(int((beat.beat_at - now).total_seconds()))
+        return [_fail(f"Keep-alive: its last check-in is dated {ahead} in the future")]
+    age = max(0, int((now - beat.beat_at).total_seconds()))
     mode = store.get_setting(conn, "keeper.mode")
     suffix = {
         "stays": ", and it stays running",
         "exits": ", and it exits after each check",
     }.get(mode or "", "")
     text = f"Keep-alive: checked in {durations.show(age)} ago{suffix}"
-    results = [_fail(text) if age >= KEEPER_SILENT_S else _ok(text)]
+    results = [_fail(text) if keepalive_is_quiet(beat.beat_at, now) else _ok(text)]
     return results
 
 

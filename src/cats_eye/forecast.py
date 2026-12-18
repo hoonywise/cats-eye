@@ -50,9 +50,11 @@ WAITS_ITS_TURN = "waits its turn"
 BEING_STOPPED = "being stopped"
 
 _HISTORY = 10  # a usual length is worked out from the newest lengths only
+# `next_moment` asks the rules about a state whose running runs beat this far past the moment:
+# the plan has no runner to go quiet, so the rules' own heartbeat checks name no moments in it.
+_ALIVE_PAST_THE_PLAN = timedelta(days=1)
 _MAX_STEPS = 20_000  # ticks; a plan that needs more raises instead of looping
 _PAST_ITS_END = timedelta(seconds=60)  # how soon a run past its expected end is expected to end
-_ALIVE_PAST_THE_PLAN = timedelta(days=1)
 # States a run keeps in the plan from when the plan was made (a run waiting its turn is planned).
 _KEPT = frozenset({RunState.RUNNING, RunState.WAITING_CHECK, RunState.RETRYING})
 
@@ -108,7 +110,7 @@ def plan(
     `usual` maps a job's key to its usual length in seconds. `running_since` maps a running run's
     id to the start of its current try; without an entry, the run's own start is used.
     """
-    day = _Day(state, now, tz, usual, alive_until=until + _ALIVE_PAST_THE_PLAN)
+    day = _Day(state, now, tz, usual)
     since = running_since or {}
     for run in state.runs:
         if run.state is not RunState.RUNNING:
@@ -133,15 +135,12 @@ class _Day:
         now: datetime,
         tz: tzinfo,
         usual: Mapping[str, int | None],
-        *,
-        alive_until: datetime,
     ) -> None:
         self.given = given
         self.now = now
         self.tz = tz
         self.usual = usual
-        self.alive_until = alive_until
-        self.state = self._kept_alive(replace(given, awake_since=now))
+        self.state = self._kept_alive(replace(given, awake_since=now), now)
         self.ends: dict[int, datetime] = {}  # run id -> the moment it ends in the plan
         self.longer: set[int] = set()  # runs already past their expected end at `now`
         self.waited: set[int] = set()  # runs seen waiting their turn once a tick had settled
@@ -195,7 +194,8 @@ class _Day:
             for r in self.state.runs
             if r.state is RunState.RUNNING and r.id in self.ends
         ]
-        if (named := rules.next_time(self.state, moment, self.tz)) is not None:
+        alive = self._kept_alive(self.state, moment + _ALIVE_PAST_THE_PLAN)
+        if (named := rules.next_time(alive, moment, self.tz)) is not None:
             found.append(named)
         return min(found, default=None)
 
@@ -229,7 +229,7 @@ class _Day:
             if r.state is RunState.RUNNING and r.id not in self.ends
         }
         skips = [c for c in self.state.changes if c.kind == "skip" and not c.used]
-        self.state, effects = rules.tick(self.state, moment, self.tz)
+        self.state, effects = rules.tick(self._kept_alive(self.state, moment), moment, self.tz)
         for run in self.state.runs:
             if (
                 run.id not in known
@@ -247,7 +247,6 @@ class _Day:
                 # A settled tick starts every run whose shared things are free, so a run still
                 # waiting its turn is waiting for something shared.
                 self.waited.add(run.id)
-        self.state = self._kept_alive(self.state)
         return effects
 
     def _takes_a_skip(self, run: Run, skips: Sequence[Change]) -> bool:
@@ -268,10 +267,11 @@ class _Day:
                 return True
         return False
 
-    def _kept_alive(self, state: State) -> State:
+    def _kept_alive(self, state: State, moment: datetime) -> State:
+        """The runs running at `moment` have a heartbeat of that moment: the plan has no runner
+        to go quiet (a beat dated ahead would be stale to the rules, as one dated behind is)."""
         runs = tuple(
-            replace(r, beat_at=self.alive_until) if r.state is RunState.RUNNING else r
-            for r in state.runs
+            replace(r, beat_at=moment) if r.state is RunState.RUNNING else r for r in state.runs
         )
         return replace(state, runs=runs)
 

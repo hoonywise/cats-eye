@@ -150,6 +150,21 @@ def test_a_vanished_runner_means_interrupted():
     assert r.state == "interrupted" and Alert("interrupted", r.id, "a") in w.effects
 
 
+def test_a_run_beat_dated_ahead_is_interrupted():
+    """The clock was set back 30 minutes after the last beat and the runner is gone: a beat dated
+    ahead of now is as stale as an old one, once the heartbeat limit has passed."""
+    w = World(job("a", start=at("08:45")), start=local(8))
+    w.to(local(8, 45))
+    w.runner_dies("a")
+    w.state = replace(
+        w.state,
+        runs=tuple(replace(r, beat_at=local(9, 15)) for r in w.state.runs),
+    )
+    w.to(local(8, 46))
+    r = w.run("a")
+    assert r.state == "interrupted" and Alert("interrupted", r.id, "a") in w.effects
+
+
 def test_run_again_if_interrupted_happens_once():
     w = World(job("a", start=at("08:45"), if_interrupted="run_again"), start=local(8))
     w.to(local(8, 45))

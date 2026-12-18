@@ -244,6 +244,15 @@ def test_a_keeper_silent_for_20_minutes_fails(home: Path, fake_keyring) -> None:
     assert "checked in 20m ago, and it exits after each check" in keeper.text
 
 
+def test_a_keeper_beat_dated_ahead_fails_and_says_so(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    conn = db.connect(home)
+    store.beat(conn, "keeper", 8, utc(2026, 12, 8, 19, 0))  # 3 hours ahead of NOW
+    results = doctor.checks(home, FakeClock(NOW))
+    (keeper,) = [r for r in results if r.text.startswith("Keep-alive:")]
+    assert keeper.level == "fail"
+    assert "in the future" in keeper.text
+
+
 def test_a_keeper_that_never_checked_in(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
     def keeper_level(platform: str) -> str:
         results = doctor.checks(home, FakeClock(NOW), platform=platform, run=_windows_run())

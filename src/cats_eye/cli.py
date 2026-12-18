@@ -7,7 +7,7 @@ import time
 import tomllib
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from datetime import datetime, timedelta, tzinfo
+from datetime import datetime, tzinfo
 from pathlib import Path
 
 from cats_eye import (
@@ -579,16 +579,13 @@ def _stop(args: argparse.Namespace) -> int:
     return _control(args, "stop")
 
 
-KEEPER_SEEN_WITHIN = timedelta(minutes=10)  # two keep-alive passes: `restart` relies on it
-
-
 def _keep_alive_works(conn: sqlite3.Connection, now: datetime) -> bool:
-    """The keep-alive checked in within KEEPER_SEEN_WITHIN and the scheduler has not found it
-    silent, so something will start the scheduler again."""
+    """The keep-alive checked in within scheduler.KEEPALIVE_QUIET (not dated ahead of now) and
+    the scheduler has not found it silent, so something will start the scheduler again."""
     beat = store.heartbeat(conn, "keeper")
     return (
         beat is not None
-        and now - beat.beat_at < KEEPER_SEEN_WITHIN
+        and not scheduler.keepalive_is_quiet(beat.beat_at, now)
         and store.get_setting(conn, scheduler.KEEPALIVE_PROBLEM) is None
     )
 

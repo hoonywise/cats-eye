@@ -168,9 +168,8 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #56 `tests/test_cli.py:22`: The version string "cats-eye 0.1.0" is hardcoded in two tests
 - #57 `tests/test_proc.py:187`: Fixed time.sleep(1) stands in for waiting until the command has ended
 
-### PR #2: the rules (9)
+### PR #2: the rules (8)
 
-- #6 `src/cats_eye/rules.py:182`: The heartbeat check `now - _last_beat(run) < _HEARTBEAT_LIMIT` is also true when the last beat is in the future. A clock set back never reads as stale.
 - #7 `src/cats_eye/rules.py:82`: A valid long dependency chain can exhaust the fixed-point limit and crash the tick.
 - #8 `src/cats_eye/rules.py:1490`: _move accepts a move to the exact moment the job was turned on, but `_counts` needs the time to be later than on_since, so the moved run is never made [same root cause also at: src/cats_eye/rules.py:672]
 - #9 `src/cats_eye/rules.py:229`: A failure alert's not_run_after count includes the followers of a job that was still busy, but those followers are never skipped
@@ -223,17 +222,15 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #51 `tests/test_runner.py:89`: Opening a connection, get_run and closing is repeated inline; the `stored` helper is defined later and not used here
 - #52 `tests/test_scheduler.py:336`: The keyring-null env dict is built twice; test_two_schedulers_at_once repeats scheduler_process's env
 
-### PR #4: watching itself (12)
+### PR #4: watching itself (10)
 
 - #1 `src/cats_eye/scheduler.py:316`: A start whose first tick cannot decide saves its own heartbeat before the downtime is told, so a restart or crash before the rules recover loses the earlier outage for good [same root cause also at: src/cats_eye/scheduler.py:471]
 - #3 `src/cats_eye/scheduler.py:355`: `_lived_through_gap` leaves `self._back_at` stale when a gap occurs while an earlier downtime has not yet been reported.
-- #4 `src/cats_eye/cli.py:412`: Restart treats a keeper heartbeat arbitrarily far in the future as recent. [same root cause also at: src/cats_eye/scheduler.py:594]
 - #7 `src/cats_eye/scheduler.py:356`: A tick that runs longer than AWAKE_GAP (10 s) is treated as a lived-through downtime gap. [same root cause also at: src/cats_eye/scheduler.py:108, src/cats_eye/scheduler.py:908]
 - #12 `src/cats_eye/scheduler.py:893`: Scheduler.__init__ cancels every pending shutdown request, including one made for the scheduler that is just starting. [same root cause also at: src/cats_eye/scheduler.py:256]
 - #14 `src/cats_eye/keeper.py:86`: The keeper judges the scheduler 'not responding' from a heartbeat that the scheduler's slow mail step can leave stale, and then emails it.
 - #15 `src/cats_eye/runner.py:195`: Time limit moved from wall clock to time.monotonic, which on macOS/Linux stops while the PC sleeps
 - #17 `src/cats_eye/proc.py:120`: A Windows command can spawn descendants before it is assigned to its job object.
-- #21 `src/cats_eye/cli.py:226`: _keep_alive_works re-implements a freshness test of the keeper heartbeat with its own KEEPER_SEEN_WITHIN, separate from doctor's KEEPER_SILENT_S and scheduler's KEEPALIVE_QUIET_S
 - #22 `src/cats_eye/keeper.py:584`: keeper._note re-implements alerts._reason's safe-error test (isinstance NotSetUp|SendFailed|Unavailable) instead of sharing it
 - #23 `src/cats_eye/store.py:103`: clean_up re-selects and re-checks the output folder of every run older than 30 days on every daily pass
 - #24 `src/cats_eye/store.py:140`: _remove_output resolves the output root again for every run and repeats the same containment check twice

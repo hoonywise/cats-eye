@@ -1095,3 +1095,34 @@ def test_an_export_moved_to_another_connection_and_back_brings_back_no_old_notic
     assert ran(home, on_reporting).state == "succeeded"
     save(home, on_warehouse)  # back on warehouse, and not started since
     assert notices_now(home) == []
+
+
+class SetBack:
+    """A clock that reads a second later each time, until the fourth reading, when it is set back
+    30 minutes."""
+
+    def __init__(self, start: datetime) -> None:
+        self._start = start
+        self._reads = 0
+
+    def now(self) -> datetime:
+        self._reads += 1
+        back = timedelta(minutes=30) if self._reads >= 4 else timedelta(0)
+        return self._start + timedelta(seconds=self._reads) - back
+
+
+def test_a_runner_beats_after_the_clock_is_set_back(home, monkeypatch):
+    """A live runner whose clock now reads earlier than its last beat still writes a beat, so
+    the run is not taken for dead."""
+    written: list[datetime] = []
+    real = store.beat_run
+
+    def noted(conn, run_id, now, **kwargs):
+        written.append(now)
+        return real(conn, run_id, now, **kwargs)
+
+    monkeypatch.setattr(store, "beat_run", noted)
+    run_id = save(home, job("a", command=script("sleep_then_exit.py", 1, 0)))
+    assert runner.run(home, run_id, SetBack(NOW), poll_every=0.05, beat_every=0.1) == 0
+    assert written and max(written) > NOW  # beats before the set-back
+    assert any(at < NOW for at in written), "no beat after the clock was set back"

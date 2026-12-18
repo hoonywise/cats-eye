@@ -190,7 +190,7 @@ def _interrupted(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
     changed: dict[int, Run] = {}
     effects: list[Effect] = []
     for run in state.runs:
-        if run.state is not RunState.RUNNING or now - _last_beat(run) < _HEARTBEAT_LIMIT:
+        if run.state is not RunState.RUNNING or abs(now - _last_beat(run)) < _HEARTBEAT_LIMIT:
             continue
         job = state.jobs.get(run.job_key)
         if (

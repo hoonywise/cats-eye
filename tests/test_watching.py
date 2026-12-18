@@ -501,6 +501,24 @@ def test_a_quiet_keep_alive_is_told_once_and_clears_when_it_returns(home):
     conn.close()
 
 
+def test_a_keepalive_beat_dated_ahead_counts_as_silent(home):
+    """The keep-alive's last beat is 3 hours ahead of now (the clock was set back): it counts as
+    silent, so after the quiet limit awake the scheduler records the problem and tells it."""
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, clock=clk)
+    keeper_checked_in(home, local(11))
+    s.tick()
+    awake_until(s, clk, local(8, 19, 59))
+    assert alert_texts(home, "keepalive") == []
+    awake_until(s, clk, local(8, 20))
+    assert [t[0] for t in alert_texts(home, "keepalive")] == [
+        "cats-eye: the keep-alive has stopped checking in"
+    ]
+    conn = db.connect(home)
+    assert store.get_setting(conn, "keepalive.problem") is not None
+    conn.close()
+
+
 def test_the_keep_alive_is_not_judged_right_after_a_wake(home):
     clk = FakeClock(local(8))
     s = scheduler_with(home, clock=clk)
@@ -1290,8 +1308,8 @@ def no_keeper(home: Path) -> None:
     pass
 
 
-def keeper_ten_minutes_ago(home: Path) -> None:
-    keeper_checked_in(home, local(9) - timedelta(minutes=10))
+def keeper_25_minutes_ago(home: Path) -> None:
+    keeper_checked_in(home, local(9) - timedelta(minutes=25))
 
 
 def keeper_with_a_problem(home: Path) -> None:
@@ -1301,7 +1319,7 @@ def keeper_with_a_problem(home: Path) -> None:
     conn.close()
 
 
-@pytest.mark.parametrize("keep_alive", [no_keeper, keeper_ten_minutes_ago, keeper_with_a_problem])
+@pytest.mark.parametrize("keep_alive", [no_keeper, keeper_25_minutes_ago, keeper_with_a_problem])
 def test_restart_refuses_when_nothing_would_start_the_scheduler_again(home, keep_alive):
     keep_alive(home)
     held = proc.Lock.acquire(paths.lock_file(home))  # a scheduler is running

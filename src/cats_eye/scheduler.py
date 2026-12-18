@@ -62,7 +62,7 @@ DOWN_AFTER_S = 300  # a gap between heartbeats this long is told even when nothi
 # within 5 minutes, so only a gap this long, the keep-alive not doing its part, is told.
 RESTART_DOWN_AFTER_S = 900
 LATE_AFTER_S = 60  # a run made this long after its due time is starting late
-KEEPALIVE_QUIET_S = 1200  # the keep-alive is told about after this long without a heartbeat
+KEEPALIVE_QUIET = timedelta(minutes=20)  # without a heartbeat this long it has stopped (spec 7)
 KEEPALIVE_PROBLEM = "keepalive.problem"  # set while the keep-alive has stopped checking in
 # Set once the clock is found more than CLOCK_BEHIND behind `scheduled_through`, until it reaches
 # that moment: no scheduled run starts before then. Further than a time sync's usual correction.
@@ -91,6 +91,13 @@ NO_ZONE = (
 
 _Spawn = Callable[[Sequence[str], Path], proc.Spawned]
 _log = logging.getLogger("cats_eye.scheduler")  # the logger logs.setup(home, "scheduler") gives
+
+
+def keepalive_is_quiet(beat_at: datetime, now: datetime) -> bool:
+    """True when the keep-alive's last heartbeat is KEEPALIVE_QUIET or more from now, before or
+    after: one dated ahead was written before the clock was set back, so it says nothing about
+    now. The one limit `restart`, doctor and the scheduler's watch all use."""
+    return abs(now - beat_at) >= KEEPALIVE_QUIET
 
 
 def heartbeat_is_fresh(beat_at: datetime, now: datetime) -> bool:
@@ -685,7 +692,7 @@ class Scheduler:
     # ------------------------------------------------------------ watching the keep-alive
 
     def _watch_keepalive(self, now: datetime) -> None:
-        """The keep-alive is watched too (spec 7): when it has been silent for KEEPALIVE_QUIET_S
+        """The keep-alive is watched too (spec 7): when it has been silent for KEEPALIVE_QUIET
         while this scheduler was awake, the setting `keepalive.problem` and one alert, not again
         until a younger heartbeat clears the setting. Nothing when no keep-alive has ever checked
         in. Silence is counted from the later of its heartbeat and the moment this scheduler woke:
@@ -694,13 +701,14 @@ class Scheduler:
         if beat is None:
             return
         noted = store.get_setting(self.conn, KEEPALIVE_PROBLEM)
-        quiet = timedelta(seconds=KEEPALIVE_QUIET_S)
-        if now - beat.beat_at < quiet:
+        if not keepalive_is_quiet(beat.beat_at, now):
             if noted is not None:
                 store.set_setting(self.conn, KEEPALIVE_PROBLEM, None)
                 self.log.info("the keep-alive is checking in again")
             return
-        if noted is not None or now - max(beat.beat_at, self.awake_since) < quiet:
+        # A beat dated ahead of now is no check-in at all: count from the wake alone.
+        since = self.awake_since if beat.beat_at > now else max(beat.beat_at, self.awake_since)
+        if noted is not None or now - since < KEEPALIVE_QUIET:
             return
         with db.transaction(self.conn):
             store.set_setting(

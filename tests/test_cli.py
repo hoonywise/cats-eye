@@ -293,7 +293,7 @@ def test_restart_dashboard_with_none_running(home: Path, last_beat: datetime | N
 
 
 def test_restart_dashboard_is_refused_without_a_keep_alive(home: Path):
-    beat(home, "keeper", NINE - timedelta(minutes=10))  # two passes missed
+    beat(home, "keeper", NINE - timedelta(minutes=25))  # four passes missed
     beat(home, "dashboard", NINE, DASHBOARD_PID)
     assert restart(home, "dashboard") == (1, DASHBOARD_REFUSED)
     assert end_asked(home) is None
@@ -356,3 +356,30 @@ def test_restart_names_only_what_it_can_restart(home: Path, capsys: pytest.Captu
         restart(home, "runner")
     assert stop.value.code == 2
     assert "invalid choice" in capsys.readouterr().err
+
+
+def test_a_keepalive_beat_dated_ahead_counts_as_silent(home: Path):
+    """The PC clock was 3 hours fast when the keep-alive last checked in, then set right: the
+    beat is dated ahead of now, so it says nothing about the keep-alive working now."""
+    beat(home, "keeper", NINE + timedelta(hours=3))
+    beat(home, "dashboard", NINE, DASHBOARD_PID)
+    assert restart(home, "dashboard") == (1, DASHBOARD_REFUSED)
+    assert end_asked(home) is None
+
+
+def test_restart_and_doctor_agree_on_a_quiet_keep_alive(home: Path, fake_keyring):  # type: ignore[no-untyped-def]
+    from cats_eye import doctor
+
+    def doctor_level() -> str:
+        results = doctor.checks(home, clock.FakeClock(NINE))
+        (keeper,) = [r for r in results if r.text.startswith("Keep-alive:")]
+        return keeper.level
+
+    beat(home, "keeper", NINE - timedelta(minutes=12))
+    with closing(db.connect(home)) as conn:
+        assert cli._keep_alive_works(conn, NINE)
+    assert doctor_level() == "ok"
+    beat(home, "keeper", NINE - timedelta(minutes=25))
+    with closing(db.connect(home)) as conn:
+        assert not cli._keep_alive_works(conn, NINE)
+    assert doctor_level() == "fail"

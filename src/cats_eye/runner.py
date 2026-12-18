@@ -195,7 +195,7 @@ class _Waiting:
             return False
         now = self._clock.now()
         last = self._last_beat
-        if last is None or (now - last).total_seconds() >= self._beat_every:
+        if last is None or not 0 <= (now - last).total_seconds() < self._beat_every:
             beat = _beat(self._conn, self._run_id, self._number, now, self._log)
             if beat is False:
                 self.why, self.outcome = "the run had moved on", None
@@ -345,7 +345,7 @@ def _watch(
             child.kill_tree()
             return Outcome(child.poll(), True, False)
         now = clock.now()
-        if last_beat is None or (now - last_beat).total_seconds() >= beat_every:
+        if last_beat is None or not 0 <= (now - last_beat).total_seconds() < beat_every:
             beat = _beat(conn, run_id, number, now, log)
             if beat is False:
                 return None
