@@ -238,32 +238,50 @@ if sys.platform == "win32":
 
     def _resume(pid: int) -> str | None:
         """Let the suspended process pid run; None once it does, else why not. Popen closes its
-        handle to the process's first thread, so that thread is looked up among all of them."""
+        handle to the process's first thread, so every thread the process has is resumed: the
+        first one, which was suspended, then runs. Resuming a thread that was not suspended (one
+        security software put into the new process, say) changes nothing. When none was
+        suspended, the first thread was not found waiting, and the process is not let run."""
         snapshot = _kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
         if snapshot == _INVALID_HANDLE_VALUE:
             return _windows_says(ctypes.get_last_error())
+        threads: list[int] = []
         try:
             entry = _ThreadEntry(dwSize=ctypes.sizeof(_ThreadEntry))
             found = _kernel32.Thread32First(snapshot, ctypes.byref(entry))
-            while found and entry.th32OwnerProcessID != pid:
+            while found:
+                if entry.th32OwnerProcessID == pid:
+                    threads.append(entry.th32ThreadID)
                 found = _kernel32.Thread32Next(snapshot, ctypes.byref(entry))
         finally:
             _kernel32.CloseHandle(snapshot)
-        if not found:
+        if not threads:
             return "its first thread was not found"
-        return _resume_thread(entry.th32ThreadID)
+        resumed = False
+        refused: str | None = None
+        for thread_id in threads:
+            before = _resume_thread(thread_id)
+            if isinstance(before, str):
+                refused = refused or before
+            elif before >= 1:
+                resumed = True
+        if resumed:
+            return None
+        return refused or "none of its threads was waiting to run"
 
-    def _resume_thread(thread_id: int) -> str | None:
-        """Let the thread run; None once it does, else why not."""
+    def _resume_thread(thread_id: int) -> int | str:
+        """Let the thread run: how many times it was suspended before (0: it was not), else why
+        not."""
         thread = _kernel32.OpenThread(_THREAD_SUSPEND_RESUME, False, thread_id)
         if not thread:
             return _windows_says(ctypes.get_last_error())
         try:
-            if _kernel32.ResumeThread(thread) == _RESUME_FAILED:
+            before = _kernel32.ResumeThread(thread)
+            if before == _RESUME_FAILED:
                 return _windows_says(ctypes.get_last_error())
+            return before
         finally:
             _kernel32.CloseHandle(thread)
-        return None
 
     def _windows_says(error: int) -> str:
         """Windows' own words for the error, such as "Access is denied"."""
