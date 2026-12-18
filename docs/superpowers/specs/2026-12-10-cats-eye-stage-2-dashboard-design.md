@@ -159,6 +159,8 @@ This is how the three parked behaviours are handled. The rules are not changed f
 
 The owner judges these once they have seen them on the page. Changing any of them is a separate decision.
 
+Changed on 2026-12-17: the owner decided all three, see `2026-12-17-cats-eye-off-switch-design.md`, which wins over this list. A run going when its job is turned off gets no more tries and the jobs after it do not start; Skip is refused for a job that is off; and turning a job off leaves a run asked for by hand alone.
+
 ### 6.5 What stays as the main design says
 
 The layout of the home screen and the job pane, the seven controls, live updates within about 3 seconds, earlier days (the last 5 offered, 90 days kept), the rules for dragging, the themes, and the other screens. The three prototypes in `docs/design/prototypes/` remain the reference for layout and behaviour.

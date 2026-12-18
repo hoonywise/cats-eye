@@ -2,7 +2,7 @@
 
 Date: 2026-12-17. Status: approved by the owner on 2026-12-17 ("go with your picks").
 
-This note changes a few rules of the main design (`2026-12-08-cats-eye-design.md`). On 2026-12-09 the owner parked five behaviour questions until they had used cats-eye on real jobs. After stage 4 they still found them hard to picture with only two jobs, asked for Claude's takes, and approved all of them.
+This note changes a few rules of the main design (`2026-12-08-cats-eye-design.md`), and the three parked behaviours in section 6.4 of the stage 2 note (`2026-12-10-cats-eye-stage-2-dashboard-design.md`). Where they disagree, this note wins. On 2026-12-09 the owner parked five behaviour questions until they had used cats-eye on real jobs. After stage 4 they still found them hard to picture with only two jobs, asked for Claude's takes, and approved all of them.
 
 ## Why
 
