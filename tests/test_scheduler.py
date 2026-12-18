@@ -12,7 +12,7 @@ import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfoNotFoundError
 
@@ -118,6 +118,32 @@ def recording_spawn(started: list[int]):
         return proc.Spawned(1, True)
 
     return spawn
+
+
+class PretendCheck:
+    """A pretend clock's stand-in for a check's process (`proc.Child`), which the test ends:
+    `end` is its exit code and the moment it ended, None while it is going."""
+
+    def __init__(self) -> None:
+        self.end: tuple[int, datetime] | None = None
+
+    def ended(self) -> tuple[int, datetime] | None:
+        return self.end
+
+    def kill_tree(self) -> None:
+        """There is no process to end."""
+
+
+def pretend_checks(monkeypatch: pytest.MonkeyPatch) -> list[PretendCheck]:
+    """Asking a check starts no process: each one asked is a PretendCheck, added to the list."""
+    asked: list[PretendCheck] = []
+
+    def start(cls, command, **kwargs):
+        asked.append(PretendCheck())
+        return asked[-1]
+
+    monkeypatch.setattr(proc.Child, "start", classmethod(start))
+    return asked
 
 
 @contextmanager
@@ -504,7 +530,8 @@ def test_a_checks_own_time_counts_from_after_its_lookup(home, tmp_path, monkeypa
 
 def test_a_check_that_passed_since_the_last_tick_still_counts(home):
     """Ticks further apart than the check's interval: when it is time to ask again, the last
-    check has already passed, and that answer is read rather than lost to a new check."""
+    check has already passed, and that answer is read before the rules, rather than lost to a
+    new check, so the job starts at that tick."""
     always = Check(script("exit_with.py", 0), every_s=1)
     s = scheduler_with(
         home, job("a", command=script("exit_with.py", 0), start=at_now(), waits_for=always)
@@ -514,7 +541,7 @@ def test_a_check_that_passed_since_the_last_tick_still_counts(home):
         if state_of(home, "a") != "waiting_check":
             break
         time.sleep(1.2)
-    assert state_of(home, "a") == "waiting_turn"
+    assert state_of(home, "a") in ("running", "succeeded")
 
 
 def test_a_check_that_hangs_counts_as_not_yet(home, tmp_path, monkeypatch):
@@ -1013,6 +1040,61 @@ def test_a_check_that_cannot_start_counts_as_not_yet(home):
     pass_time(s, clk, 60)  # asked again at 08:01
     assert state_of(home, "a") == "waiting_check"
     assert log_of(home).count("the folder does not exist") == 2
+
+
+def test_a_check_that_passed_before_its_deadline_runs_the_job(home, monkeypatch):
+    """The check ends with code 0 a moment before its time is up, and the first tick to read it
+    comes at that time: it counts by when it ended, so the job runs, and nobody is told it was
+    skipped."""
+    clk = FakeClock(local(8))
+    checks = pretend_checks(monkeypatch)
+    started: list[int] = []
+    ready = Check("ready", every_s=60, up_to_s=30, then="skip")  # its time is up at 8:00:30
+    a = job("a", command="x", start=at("08:00"), waits_for=ready)
+    s = scheduler_with(home, a, clock=clk, spawn=recording_spawn(started))
+    s.tick()  # 8:00:00: asks the check
+    clk.advance(seconds=15)
+    s.tick()  # it is still going
+    [check] = checks
+    check.end = (0, local(8, 0, 29))
+    clk.advance(seconds=15)
+    s.tick()  # 8:00:30
+    assert started == [latest(home, "a").id]
+    assert state_of(home, "a") == "running"
+    assert "check" not in alert_kinds(home)
+
+
+def test_a_check_that_passed_after_its_deadline_does_not_run_a_skip_job(home, monkeypatch):
+    """A tick decides before the check's time is up, then is held up (here b's runner takes a
+    minute to start) while the check ends with code 0, 30 seconds after its time was up. It
+    counts by when it ended: too late, so the job is skipped, as its check says."""
+    clk = FakeClock(local(8))
+    checks = pretend_checks(monkeypatch)
+    started: list[int] = []
+
+    def slow(args: Sequence[str], log: Path) -> proc.Spawned:
+        started.append(int(args[-1]))
+        clk.advance(seconds=61)
+        for check in checks:
+            check.end = (0, local(8, 1))
+        return proc.Spawned(1, True)
+
+    ready = Check("ready", every_s=60, up_to_s=30, then="skip")  # its time is up at 8:00:30
+    s = scheduler_with(
+        home,
+        job("a", command="x", start=at("08:00"), waits_for=ready),
+        job("b", command="x", start=at("08:00")),
+        clock=clk,
+        spawn=slow,
+    )
+    s.tick()  # 8:00:00: asks a's check, then starts b's runner, which takes until 8:01:01
+    [check] = checks
+    assert check.end == (0, local(8, 1)) and started == [latest(home, "b").id]
+    s.tick()  # 8:01:01
+    run = latest(home, "a")
+    assert (run.state, run.reason) == ("skipped", "its check did not pass in time")
+    assert started == [latest(home, "b").id]
+    assert "check" in alert_kinds(home)
 
 
 def test_a_runner_that_could_not_start_is_handled_by_the_rules(home, fake_keyring: FakeKeyring):

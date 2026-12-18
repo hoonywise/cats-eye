@@ -9,6 +9,7 @@ from typing import IO, Any
 import pytest
 
 from cats_eye import proc
+from cats_eye.clock import FakeClock, utc
 from tests.helpers import SCRIPTS, is_alive, script, wait_until
 
 PY = f'"{sys.executable}"'
@@ -276,6 +277,38 @@ def test_poll_gives_the_exit_code(tmp_path: Path):
     )
     wait_until(lambda: child.poll() is not None)
     assert child.poll() == 3
+
+
+def test_a_child_given_a_clock_notes_when_it_ended(tmp_path: Path):
+    """By that clock, as it ends: the moment stays the same however late it is asked for."""
+    clk = FakeClock(utc(2026, 12, 9, 8))
+    child = proc.Child.start(
+        script("exit_with.py", 3),
+        cwd=str(tmp_path),
+        env=os.environ,
+        output=tmp_path / "out.log",
+        clock=clk.now,
+    )
+    wait_until(lambda: child.ended() is not None)
+    clk.advance(minutes=5)
+    assert child.ended() == (3, utc(2026, 12, 9, 8))
+
+
+def test_a_child_is_not_ended_while_it_is_going(tmp_path: Path):
+    pidfile = tmp_path / "check.pid"
+    child = proc.Child.start(
+        script("write_pid_then_sleep.py", pidfile, 3600),
+        cwd=str(tmp_path),
+        env=os.environ,
+        output=tmp_path / "out.log",
+        clock=FakeClock(utc(2026, 12, 9, 8)).now,
+    )
+    try:
+        wait_until(pidfile.exists)
+        assert child.ended() is None
+    finally:
+        child.kill_tree()
+    wait_until(lambda: child.ended() is not None)
 
 
 def test_the_command_runs_in_its_folder_with_its_environment(tmp_path: Path):

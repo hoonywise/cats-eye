@@ -266,6 +266,11 @@ class Scheduler:
         with self._step("save the clean-up's wait"):
             self._save_hold(now)
         self._last_tick = now
+        for run_id in list(self._checks):
+            # Before the rules: a check that passed before its time was up counts by when it
+            # ended, even if the rules would see its time is up now (`rules.check_result`).
+            with self._step(f"read the check of run {run_id}"):
+                self._read_check(run_id, now)
         work: list[StartTry | AskCheck] = []
         failure: Exception | None = None
         try:
@@ -599,6 +604,7 @@ class Scheduler:
                 cwd=cwd,
                 env=stored_secrets.environment(os.environ, add, drop),
                 output=output,
+                clock=self.clock.now,  # it counts by when it ended (`_read_check`)
             )
         except proc.CannotStart as problem:
             self.log.warning(
@@ -639,23 +645,33 @@ class Scheduler:
                 type(error).__name__,
             )
 
+    def _read_check(self, run_id: int, now: datetime) -> bool:
+        """Read the run's check if it has ended, and forget it; True when it had. Ended with code
+        0 before its run's time for it was up: its run waits its turn (`rules.check_result`).
+        Ended with another code, or too late: not yet."""
+        going = self._checks[run_id]
+        end = going.child.ended()
+        if end is None:
+            return False
+        code, ended_at = end
+        if code == 0:
+            with db.transaction(self.conn):
+                before = store.load_state(self.conn, self.awake_since, now=now)
+                after = rules.check_result(before, run_id, True, ended_at)
+                store.save_state(self.conn, before, after, now)
+        self.log.info("run %s: its check ended with code %s", run_id, code)
+        del self._checks[run_id]
+        return True
+
     def _settle_check(self, run_id: int, now: datetime) -> bool:
         """Act on the run's check in progress; True when it is over and forgotten.
 
-        Ended with code 0: its run waits its turn. Ended with another code: not yet. Still going
-        while its run no longer waits for it, or for longer than CHECK_LIMIT_S since it started
-        (or the clock went back past the tick that asked it): ended, and not yet."""
-        going = self._checks[run_id]
-        code = going.child.poll()
-        if code is not None:
-            if code == 0:
-                with db.transaction(self.conn):
-                    before = store.load_state(self.conn, self.awake_since, now=now)
-                    after = rules.check_result(before, run_id, True, now)
-                    store.save_state(self.conn, before, after, now)
-            self.log.info("run %s: its check ended with code %s", run_id, code)
-            del self._checks[run_id]
+        Ended: read (`_read_check`). Still going while its run no longer waits for it, or for
+        longer than CHECK_LIMIT_S since it started (or the clock went back past the tick that
+        asked it): ended, and not yet."""
+        if self._read_check(run_id, now):
             return True
+        going = self._checks[run_id]
         run = store.get_run(self.conn, run_id)
         age = now - going.started_at
         if run is None or run.state is not RunState.WAITING_CHECK:

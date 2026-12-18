@@ -690,13 +690,19 @@ def _failed_tries(run: Run) -> int:
     return run.tries_used - (1 if run.rerun_after_interrupt else 0)
 
 
-def check_result(state: State, run_id: int, passed: bool, now: datetime) -> State:
-    """A passed check sends its run to wait its turn. Anything else changes nothing."""
+def check_result(state: State, run_id: int, passed: bool, ended_at: datetime) -> State:
+    """A check that passed sends its run to wait its turn, when it ended before the run's time
+    for its check was up (`check_deadline`): a check counts by the moment it ended, not by when
+    it is read. Anything else changes nothing, and phase 5 settles the run when its time is up.
+    The scheduler reads a check that has ended before the rules tick, so one that passed in time
+    counts even when the first tick to read it comes after its time is up."""
     if not passed:
         return state
     runs = tuple(
         replace(r, state=RunState.WAITING_TURN)
-        if r.id == run_id and r.state is RunState.WAITING_CHECK
+        if r.id == run_id
+        and r.state is RunState.WAITING_CHECK
+        and (r.check_deadline is None or ended_at < r.check_deadline)
         else r
         for r in state.runs
     )

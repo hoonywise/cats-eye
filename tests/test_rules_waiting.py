@@ -240,6 +240,34 @@ def test_a_run_whose_job_no_longer_has_a_check_waits_its_turn():
     assert w.run("refresh").state == "running"
 
 
+def test_a_check_that_passed_before_its_time_was_up_counts_when_read_after():
+    """A check counts by when it ended: one that passed at 9:29:59, read at the 9:30 tick before
+    the time is looked at, lets the job run though its time was up at 9:30."""
+    w = World(
+        job("refresh", start=at("08:45"), waits_for=Check("ready", then="skip")), start=local(8)
+    )
+    w.to(local(9, 29))
+    waiting = w.run("refresh")
+    w.state = rules.check_result(w.state, waiting.id, True, local(9, 29, 59))
+    w.to(local(9, 30))
+    assert w.run("refresh").state == "running" and alerts(w) == []
+
+
+@pytest.mark.parametrize("ended_at", [local(9, 30), local(9, 30, 30)])
+def test_a_check_that_passed_once_its_time_was_up_does_not_count(ended_at):
+    """Its time was up at 9:30: a check that passed then or later is too late, even when it is
+    read before the 9:30 tick, so the job is skipped as its check says."""
+    w = World(
+        job("refresh", start=at("08:45"), waits_for=Check("ready", then="skip")), start=local(8)
+    )
+    w.to(local(9, 29))
+    waiting = w.run("refresh")
+    assert rules.check_result(w.state, waiting.id, True, ended_at) == w.state
+    w.to(local(9, 31))
+    r = w.run("refresh")
+    assert (r.state, r.reason) == ("skipped", "its check did not pass in time")
+
+
 # ---------------------------------------------------------------- turns, beyond the brief
 
 

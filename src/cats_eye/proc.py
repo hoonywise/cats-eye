@@ -4,10 +4,12 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from io import BufferedWriter
 from pathlib import Path
 from typing import Self
@@ -254,14 +256,21 @@ class Child:
         self._popen = popen
         self._job = job
         self._tree_gone = False
+        self._end: tuple[int, datetime] | None = None  # set once by the thread `_note_end`
 
     @classmethod
     def start(
-        cls, command: str | Sequence[str], *, cwd: str, env: Mapping[str, str], output: Path
+        cls,
+        command: str | Sequence[str],
+        *,
+        cwd: str,
+        env: Mapping[str, str],
+        output: Path,
+        clock: Callable[[], datetime] | None = None,
     ) -> Self:
         """Start command in the folder cwd, its output and errors added to the end of output: a
         text through the shell, a list of arguments with no shell. Any failure to start raises
-        CannotStart."""
+        CannotStart. Given a clock, a thread waits for it to end and notes when (`ended`)."""
         try:
             # os.stat, not Path.exists: from Python 3.14 that answers False, rather than raising
             # PermissionError, inside a folder we cannot enter. That error goes to the handler.
@@ -282,7 +291,10 @@ class Child:
             raise CannotStart(f"it could not be started: {why}") from err
         except ValueError as err:  # a NUL in the command or a path, "=" in an environment name
             raise CannotStart(f"it could not be started: {err}") from err
-        return cls(popen, job)
+        child = cls(popen, job)
+        if clock is not None:
+            threading.Thread(target=child._note_end, args=(clock,), daemon=True).start()
+        return child
 
     @property
     def pid(self) -> int:
@@ -291,6 +303,15 @@ class Child:
     def poll(self) -> int | None:
         """The exit code once the command has ended, else None."""
         return self._popen.poll()
+
+    def ended(self) -> tuple[int, datetime] | None:
+        """The exit code and the moment the command ended, by the clock it was started with; None
+        while it is going, or when it was started without a clock."""
+        return self._end
+
+    def _note_end(self, clock: Callable[[], datetime]) -> None:
+        code = self._popen.wait()
+        self._end = (code, clock())  # one assignment: the code is never seen without its moment
 
     def kill_tree(self) -> None:
         """End the command and everything it started, and return once nothing of it is left.
