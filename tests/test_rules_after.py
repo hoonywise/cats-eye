@@ -704,6 +704,26 @@ def test_not_run_after_counts_down_the_chain_and_stops_where_a_job_starts():
     assert rules.not_run_after(jobs, "b", RunState.STOPPED) == 3  # c, d and e
     # "d" is busy: its run is skipped, and the job after it ("e") is not
     assert rules.not_run_after(jobs, "b", RunState.STOPPED, busy={"d"}) == 2  # c and d
+    # "d" would start after a failure, but it is busy: its run is skipped as still busy
+    assert rules.not_run_after(jobs, "b", RunState.FAILED, busy={"d"}) == 2  # c and d
+    assert rules.not_run_after(jobs, "b", RunState.NOT_YET, busy={"d"}) == 0  # nothing is made
+
+
+def test_a_busy_job_that_would_start_after_a_failure_is_counted_as_not_run():
+    w = World(
+        job("a", start=at("08:00", "09:00")),
+        job("b", start=after("a", either_way=True)),
+        start=local(7),
+    )
+    w.to(local(8))
+    w.finish("a")  # b starts at 8:00 and is still running at 9:00
+    w.to(local(9))
+    w.finish("a", exit_code=1)
+    assert [(r.state, r.reason) for r in w.runs("b")] == [
+        (RunState.RUNNING, None),
+        (RunState.SKIPPED, rules.STILL_BUSY),
+    ]
+    assert alerts(w) == [Alert("failed", w.run("a").id, "a", not_run_after=1)]
 
 
 # ---------------------------------------------------------------- what a run holds

@@ -56,7 +56,7 @@ REMOVED = "the job was removed"
 NOT_LIVE = "the scheduler is not running"  # a request only a running scheduler can carry out
 _NO_RUN_LEFT = "it has no run left today"
 _TIME_PASSED = "that time has already passed"
-_BEFORE_ON = "that is before the job was turned on"
+_BEFORE_ON = "the job was not on yet then"  # at or before the moment it was turned on
 _TIME_TAKEN = "it already has a run at that time"
 NOT_A_TIME = '"{text}" is not a time; use HH:MM'  # a clock time `move` cannot read
 NEW_TIME_STEP_MIN = 5  # a run dragged on the page's timeline goes to a whole 5 minutes
@@ -356,24 +356,24 @@ def not_run_after(
     """How many jobs down the chain will be skipped when a run of this job ends that way.
 
     Each job that is on and is skipped by spec 6.9 counts, with those after it by the "skipped"
-    row, but for a job in `busy` (still waiting, running or trying again): its skipped run counts,
-    and passes nothing on (phase 3), so the jobs after it do not. A job that starts ends the count
-    on its branch: how its own run ends is not known yet. Given the moment the run ended, a job
-    turned on after it does not count (`_followers`); the runs skipped down the chain end `now`,
-    so the jobs after them count from then.
+    row. A job in `busy` (still waiting, running or trying again) counts whether its rule skips
+    it or starts it: phase 3 skips its run either way, and that run passes nothing on, so the
+    jobs after it do not count. Any other job that starts ends the count on its branch: how its
+    own run ends is not known yet. Given the moment the run ended, a job turned on after it does
+    not count (`_followers`); the runs skipped down the chain end `now`, so the jobs after them
+    count from then.
     """
-    return sum(
-        1
-        + (
-            0
-            if follower.key in busy
-            else not_run_after(
+    found = 0
+    for follower, rule in _followers(jobs, job_key, ended_at):
+        starts = _starts(ended_as, rule)
+        if starts is None or (starts and follower.key not in busy):
+            continue  # it keeps waiting, or it starts
+        found += 1
+        if follower.key not in busy:
+            found += not_run_after(
                 jobs, follower.key, RunState.SKIPPED, ended_at=now, now=now, busy=busy
             )
-        )
-        for follower, rule in _followers(jobs, job_key, ended_at)
-        if _starts(ended_as, rule) is False
-    )
+    return found
 
 
 def _followers(
