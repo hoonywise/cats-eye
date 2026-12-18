@@ -490,6 +490,13 @@ def test_a_time_limit_is_measured_on_the_monotonic_clock_it_is_given(home):
     assert one.result == "timed_out"
 
 
+def test_a_timed_out_try_records_no_exit_code(home):
+    run = ran(home, job("a", command=script("sleep_then_exit.py", 60, 0), too_long_s=2))
+    (one,) = tries_of(home, run.id)
+    assert run.state == "timed_out"
+    assert (one.exit_code, one.result) == (None, "timed_out")
+
+
 def test_too_long_stops_the_whole_tree(home, tmp_path):
     pidfile = tmp_path / "grandchild.pid"
     run = ran(home, job("a", command=script("grandchild.py", pidfile), too_long_s=3))
@@ -503,6 +510,7 @@ def test_a_stop_request_stops_it(home):
     run = ran(home, job("a", command=script("sleep_then_exit.py", 60, 0)), stop_after=0.3)
     (one,) = tries_of(home, run.id)
     assert run.state == "stopped" and run.stop_requested and one.result == "stopped"
+    assert one.exit_code is None
 
 
 def test_a_stop_request_made_as_the_command_ends_is_kept_and_does_not_change_the_result(home):

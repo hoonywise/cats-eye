@@ -495,7 +495,10 @@ def exit_note(run: Run, tries: Sequence[Try]) -> str:
 
 def try_exit_words(found: Try) -> str:
     """One try's own exit code, whatever its result; `no exit code` for a failed try that has
-    none; nothing for any other try that has none, such as one still running."""
+    none; nothing for any other try that has none, such as one still running, and nothing for a
+    try cats-eye ended (timed out, stopped): a code on its row is the kill's, not the job's."""
+    if found.result in (RunState.TIMED_OUT.value, RunState.STOPPED.value):
+        return ""
     if found.exit_code is None and found.result != "failed":
         return ""
     return _code_words(found.exit_code)

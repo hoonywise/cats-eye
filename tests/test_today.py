@@ -305,6 +305,12 @@ def test_try_exit_words_give_each_try_its_own_code():
     assert today.try_exit_words(_try(1, "failed", None)) == "no exit code"
     assert today.try_exit_words(_try(1, None, None)) == ""  # still running
     assert today.try_exit_words(_try(1, "timed_out", None)) == ""
+    assert today.try_exit_words(_try(1, "stopped", None)) == ""
+
+
+def test_a_try_cats_eye_ended_shows_no_code_even_when_its_row_holds_one():
+    assert today.try_exit_words(_try(1, "timed_out", 1)) == ""
+    assert today.try_exit_words(_try(1, "stopped", -15)) == ""
 
 
 def test_shares_words():

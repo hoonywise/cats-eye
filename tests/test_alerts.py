@@ -381,3 +381,12 @@ def test_an_alert_whose_sent_mark_failed_is_not_sent_again(home: Path):
     assert outbox.send_pending(held, local(10, 5), send=send) == 0  # type: ignore[arg-type]
     assert sent == ["s", "t"]
     assert alerts.waiting(conn) == (0, None)
+
+
+@pytest.mark.parametrize("state", [RunState.TIMED_OUT, RunState.STOPPED])
+def test_an_email_for_a_try_cats_eye_ended_has_no_exit_code_line(state):
+    # Rows written before the fix still hold the kill's code (1 on Windows, -15 on a Mac).
+    ended = replace(FAILED, state=state, tries_used=1)
+    killed = [replace(TRIES[0], exit_code=1, result=state.value)]
+    _, body = alerts.compose("failed", REFRESH, ended, killed, LA)
+    assert "Exit code" not in body

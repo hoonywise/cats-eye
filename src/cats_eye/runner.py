@@ -340,10 +340,10 @@ def _watch(
             asked = False
         if asked:
             child.kill_tree()
-            return Outcome(child.poll(), False, True)
+            return Outcome(None, False, True)  # the kill's code is cats-eye's, not the command's
         if too_long_s is not None and monotonic() - began >= too_long_s:
             child.kill_tree()
-            return Outcome(child.poll(), True, False)
+            return Outcome(None, True, False)
         now = clock.now()
         if last_beat is None or not 0 <= (now - last_beat).total_seconds() < beat_every:
             beat = _beat(conn, run_id, number, now, log)

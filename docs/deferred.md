@@ -163,14 +163,13 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #10 `src/cats_eye/jobsfile.py:470`: job_to_dict omits if_fails.wait when tries > 0 and retry_wait_s == 0, which from_dict rejects
 - #17 `src/cats_eye/rules.py:954`: HH:MM parsing re-implemented: _HHMM regex and _clock_time duplicate jobsfile's _TIME regex and clock_time
 
-### PR #3: running jobs (29)
+### PR #3: running jobs (28)
 
 - #2 `src/cats_eye/runner.py:55`: A runner can execute a reloaded job specification while holding the shared resources from the previous specification.
 - #14 `src/cats_eye/today.py:105`: forecast.plan can raise RuntimeError (the _MAX_STEPS guard) or a rules error, and today.rows does not catch it, so `today` crashes with a traceback and shows no plan.
 - #15 `src/cats_eye/runner.py:217`: _finish counts only its own 3 s sleeps toward GIVE_UP_AFTER_S, not sqlite's 30 s busy wait inside each attempt, so a database that is really locked is retried for about 55 minutes rather than 5
 - #16 `src/cats_eye/runner.py:213`: The `_finish` retry loop catches every sqlite3.OperationalError, not just 'database is locked', and uses a `now` taken once before the loop.
 - #20 `src/cats_eye/today.py:96`: `rows` reads the ended runs and the active state in separate statements with no read transaction. A run that ends between the two reads appears in neither list. [same root cause also at: src/cats_eye/today.py:93]
-- #22 `src/cats_eye/runner.py:161`: On a stop request or timeout, Outcome(child.poll(), ...) may record exit_code None or a signal code. The stop-request and time-limit checks also run only when the child has not just exited.
 - #23 `src/cats_eye/scheduler.py:254`: _fail_unstarted does not record the failure in a way the rules see if the process dies after spawn failure
 - #28 `src/cats_eye/runner.py:65`: The environment is built as {**os.environ, **job.env}, a plain dict merge. On Windows os.environ keys are upper-cased and the job's env keys keep their own case, so one variable can end up in the dict twice.
 - #31 `tests/test_runner.py:152`: Test relies on a fixed 0.8 s real sleep outracing a 0.3 s command that must also start Python [same root cause also at: tests/test_runner.py:176]

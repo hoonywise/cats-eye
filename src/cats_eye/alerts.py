@@ -39,6 +39,10 @@ def _first_line(kind: str, name: str, run: Run, tz: tzinfo) -> tuple[str, str]:
     return "was skipped", f"{name} was skipped because its check did not pass in time."
 
 
+# A try cats-eye ended itself: its row may hold the kill's code (older rows do), not the job's.
+_ENDED_BY_US = (RunState.TIMED_OUT.value, RunState.STOPPED.value)
+
+
 def compose(
     kind: str,
     job: Job,
@@ -58,7 +62,7 @@ def compose(
     moment = when or run.ended_at
     if moment is not None:
         lines.append(f"When: {show(moment, tz)}")
-    if tries and tries[-1].exit_code is not None:
+    if tries and tries[-1].exit_code is not None and tries[-1].result not in _ENDED_BY_US:
         lines.append(f"Exit code: {tries[-1].exit_code}")
     if len(tries) > 1:
         lines.append(f"Tries: {len(tries)}")
