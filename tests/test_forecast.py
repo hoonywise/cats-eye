@@ -5,8 +5,8 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from cats_eye import forecast, rules
-from cats_eye.model import ACTIVE, Check, Every, Job, Run, RunState
+from cats_eye import db, forecast, rules, store
+from cats_eye.model import ACTIVE, Check, Every, Job, Run, RunState, State
 from tests.builders import LA, World, after, at, every, job, local
 
 # ---------------------------------------------------------------- usual length
@@ -729,3 +729,34 @@ def test_the_plan_orders_ties_the_same_way():
     starts = {i.job_key: i.start for i in items}
     assert starts["build"] == local(6) and starts["refresh"] == local(6, 10)
     assert [i.job_key for i in items if i.start == local(6)] == ["alpha", "build", "zeta"]
+
+
+def test_a_try_that_ended_before_it_began_counts_as_zero(home):
+    # A time sync set the clock back 90 s during a successful try of a new job.
+    conn = db.connect(home)
+    with db.transaction(conn):
+        ids = store.save_state(
+            conn,
+            State({}, (), (), local(9), local(9)),
+            State(
+                {},
+                (
+                    Run(-1, "build", "schedule", local(7), RunState.SUCCEEDED, local(7)),
+                    Run(-2, "build", "schedule", local(8), RunState.SUCCEEDED, local(8)),
+                ),
+                (),
+                local(9),
+                local(9),
+            ),
+            local(9),
+        )
+    first, second = ids[-1], ids[-2]
+    for run_id, start, end in (
+        (first, local(7), local(7) - timedelta(seconds=90)),
+        (second, local(8), local(8, 1)),
+    ):
+        store.end_try(conn, store.add_try(conn, run_id, 1, start, ""), end, 0, "succeeded")
+    lengths = store.success_lengths(conn, "build")
+    assert min(lengths) == 0
+    usual = forecast.usual_length(lengths, None)
+    assert usual is not None and usual >= 0

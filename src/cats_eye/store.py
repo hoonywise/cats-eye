@@ -18,7 +18,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from cats_eye import db, jobsfile, paths
+from cats_eye import db, durations, jobsfile, paths
 from cats_eye.clock import from_text, to_text
 from cats_eye.model import (
     ACTIVE,
@@ -496,8 +496,7 @@ def success_lengths(conn: sqlite3.Connection, job_key: str, limit: int = 10) -> 
         (job_key, limit),
     )
     return [
-        int((from_text(row["ended_at"]) - from_text(row["started_at"])).total_seconds())
-        for row in rows
+        durations.between(from_text(row["started_at"]), from_text(row["ended_at"])) for row in rows
     ]
 
 

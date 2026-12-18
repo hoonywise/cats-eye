@@ -318,7 +318,7 @@ def run_words(run: Run) -> str:
         return f"{words}: {run.reason}" if run.reason else words
     if run.ended_at is None:
         return words
-    length = durations.show(max(0, int((run.ended_at - run.started_at).total_seconds())))
+    length = durations.show(durations.between(run.started_at, run.ended_at))
     return f"{words} ({length})"
 
 
@@ -516,9 +516,7 @@ def _run_line(
             words += f" ({note})"
         started = f"started {_moment(run.started_at, now, tz)}"
         ended = run.ended_at
-        length = (
-            "-" if ended is None else durations.show(int((ended - run.started_at).total_seconds()))
-        )
+        length = "-" if ended is None else durations.show(durations.between(run.started_at, ended))
         output = tries[-1].output if tries else "-"
     parts = [words, f"due {_moment(run.due_at, now, tz)}", started, length, output]
     return "   ".join(parts if job is None else [job, *parts])
