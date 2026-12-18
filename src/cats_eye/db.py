@@ -68,7 +68,10 @@ CREATE TABLE secret_uses (job_key TEXT NOT NULL, env_name TEXT NOT NULL, secret 
     # 6: when an alert's last error happened, so the newest error can be told.
     "ALTER TABLE alerts ADD COLUMN error_at TEXT;",
     # 7: the job as it was when the run last took its turn, which its runner runs (JSON: see
-    # store.keep_job_at_turn). Empty on a run that has not taken a turn since this step.
+    # store.keep_job_at_turn). Empty on a run that has not taken a turn since this step. It keeps
+    # a job's entry as jobs.spec does: a later step that reshapes jobs.spec must reshape
+    # runs.job_at_turn the same way, or a run in flight at that upgrade cannot be read by its
+    # runner (store.JobAtTurnUnreadable), never starts, and is judged interrupted.
     "ALTER TABLE runs ADD COLUMN job_at_turn TEXT;",
 )
 SCHEMA_VERSION = len(_STEPS)
