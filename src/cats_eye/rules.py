@@ -179,7 +179,8 @@ def _end_removed(state: State, now: datetime) -> State:
 
 def _interrupted(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[Effect]]:
     """A running run whose runner has gone quiet. A job set to run again if interrupted waits
-    its turn again, once, unless the owner asked to stop the run; any other run is interrupted.
+    its turn again, once, unless the owner asked to stop the run or it is a run of the
+    schedule's whose job is off (spec 6.2); any other run is interrupted.
     Either way it lets go of what it held, and an alert when the job emails about interruptions:
     "rerun" for one put back in line, "interrupted" for one that ends, since an alert is kept
     once per kind and run. A removed job's run is interrupted too, with no alert: there is no job
@@ -196,14 +197,22 @@ def _interrupted(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
             job is not None
             and job.if_interrupted == "run_again"
             and not (run.rerun_after_interrupt or run.stop_requested)
+            and not schedule_off(run, job)
         ):
             changed[run.id] = replace(
                 run, state=RunState.WAITING_TURN, rerun_after_interrupt=True, holds=()
             )
             effects += _alert("rerun", run, job, event="interrupted")
         else:
-            changed[run.id] = replace(run, state=RunState.INTERRUPTED, ended_at=now, holds=())
-            count = _not_run(state.jobs, run, RunState.INTERRUPTED, now)
+            ended = replace(
+                run,
+                state=RunState.INTERRUPTED,
+                ended_at=now,
+                holds=(),
+                with_followers=reaches_followers(run, job),
+            )
+            changed[run.id] = ended
+            count = _not_run(state.jobs, ended, RunState.INTERRUPTED, now)
             effects += _alert("interrupted", run, job, count=count)
     return _with(state, changed), effects
 
@@ -215,13 +224,14 @@ def _after_ended(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
     """Each ended run not yet handled, in the order the runs were made.
 
     A run whose job was removed gets nothing more. Otherwise: the failure alert; then, unless the
-    run is a Run now without the jobs after it or ended "not yet", a run for each job that starts
-    after it and was already on when it ended (spec 6.9; spec 6.2: a job turned on later first
-    runs at its next due time), and the watcher's switch-off. A run made here is handled in the
-    next pass, so a skip travels down the chain within one tick.
+    run reaches no one (`reaches_followers`: a Run now without the jobs after it, or a run of the
+    schedule's whose job is off) or ended "not yet", a run for each job that starts after it and
+    was already on when it ended (spec 6.9; spec 6.2: a job turned on later first runs at its
+    next due time), and the watcher's switch-off. A run made here is handled in the next pass,
+    so a skip travels down the chain within one tick.
 
-    This phase comes before due runs, so a watcher is off, and its waiting runs skipped as `off`
-    skips them, before its next time can make a run in the same tick.
+    This phase comes before due runs, so a watcher is off, and its waiting runs ended as `off`
+    ends them, before its next time can make a run in the same tick.
     """
     todo = _unhandled(state.runs)
     if not todo:
@@ -284,8 +294,24 @@ def _after_ended(state: State, now: datetime, tz: tzinfo) -> tuple[State, list[E
 
 def followers_follow(run: Run) -> bool:
     """Whether the jobs that start after the run's job follow this run once it ends: true but for
-    a Run now asked for without them."""
+    a Run now asked for without them, and for a run of the schedule's that ended while its job was
+    off (spec 6.2, "Turned off"). A run records that as it ends (`reaches_followers`), so the job
+    turned off or on after that, before the run is handled, changes nothing."""
     return run.with_followers
+
+
+def reaches_followers(run: Run, job: Job | None) -> bool:
+    """Whether the jobs that start after the run's job will follow it, were it to end with its job
+    as it is: not for a Run now asked for without them (`followers_follow`), and not for a run of
+    the schedule's whose job is off (spec 6.2). A run ending records this answer; the forecast and
+    the what-if lines ask it of a run still going. `job` is None for a removed job."""
+    return followers_follow(run) and not (job is not None and schedule_off(run, job))
+
+
+def schedule_off(run: Run, job: Job) -> bool:
+    """The run is the schedule's, not one the owner asked for by hand, and its job is off: Off
+    turns off the schedule, so the run gets no more tries and reaches no one (spec 6.2)."""
+    return not job.on and run.origin != "manual"
 
 
 def _following(
@@ -348,7 +374,7 @@ def _followers(
 
 def _not_run(jobs: Mapping[str, Job], run: Run, ended_as: RunState, now: datetime) -> int:
     """The count for an alert about a run that ended that way, when it ended or else now; 0 for a
-    Run now that does not reach the jobs after it."""
+    run that reaches no one (`followers_follow`)."""
     if not followers_follow(run):
         return 0
     return not_run_after(jobs, run.job_key, ended_as, ended_at=run.ended_at or now, now=now)
@@ -607,7 +633,9 @@ def finish_try(
     while tries are left, and is failed after that. Either way the run lets go of what it held.
 
     The job's tries are for failures (spec 6.1): a try that was interrupted and started again
-    does not use one up. `tries_used` still counts every start, since it numbers the tries.
+    does not use one up. `tries_used` still counts every start, since it numbers the tries. A run
+    of the schedule's whose job is off gets no more tries: it is failed, as turned off, and an
+    ended run records whether the jobs after it follow it (`reaches_followers`, spec 6.2).
     """
     if stopped:
         ending = RunState.STOPPED
@@ -617,12 +645,23 @@ def finish_try(
         ending = RunState.SUCCEEDED
     elif exit_code in job.not_yet:
         ending = RunState.NOT_YET
+    elif _failed_tries(run) <= job.tries and schedule_off(run, job):
+        return replace(
+            run,
+            state=RunState.FAILED,
+            reason=TURNED_OFF,
+            ended_at=now,
+            holds=(),
+            with_followers=False,
+        )
     elif _failed_tries(run) <= job.tries:
         retry_at = now + timedelta(seconds=job.retry_wait_s)
         return replace(run, state=RunState.RETRYING, retry_at=retry_at, holds=())
     else:
         ending = RunState.FAILED
-    return replace(run, state=ending, ended_at=now, holds=())
+    return replace(
+        run, state=ending, ended_at=now, holds=(), with_followers=reaches_followers(run, job)
+    )
 
 
 def _failed_tries(run: Run) -> int:
@@ -693,6 +732,8 @@ def _skip(
         return state, _no_such_job(req)
     if job.start is None:
         return state, "it only runs by hand"
+    if not job.on:
+        return state, "it is off"  # spec 6.7: turning it on, then skipping, does it on purpose
     if isinstance(job.start, After):
         slot = None
         expires = _end_of_day(now, tz)
@@ -939,7 +980,8 @@ def _on(
 def _off(
     state: State, req: Request, now: datetime, tz: tzinfo, live: bool
 ) -> tuple[State, str | None]:
-    """The job is off, its waiting runs are skipped and a running run goes on (`_turn_off`)."""
+    """The job is off: its waiting runs of the schedule's are ended and a running try goes on
+    (`_turn_off`). A run by hand is left alone."""
     job = state.jobs.get(req.job_key or "")
     if job is None:
         return state, _no_such_job(req)
@@ -1008,7 +1050,7 @@ def _take_jobs(state: State, jobs: Mapping[str, Job], says_on: Set[str], now: da
     start rule changed or it goes from off to on. Unused changes made for a rule that is gone are
     dropped; a save from the page (`_save_job`) keeps those for a slot the job's new rule still
     has, its time and its day. The waiting runs of a removed job end as phase 1 ends them; those
-    of a job that goes from on to off are skipped as `off` skips them. Running runs go on to their
+    of a job that goes from on to off are ended as `off` ends them. Running tries go on to their
     end.
     """
     taken: dict[str, Job] = {}
@@ -1206,9 +1248,10 @@ _REQUESTS: dict[str, Handler] = {
 
 
 def _turn_off(state: State, key: str, now: datetime) -> State:
-    """The job is off, and its waiting runs are skipped (`_skip_waiting`). A running run goes on
-    to its end. A job already off is left as it is. The `off` request and a watcher's success
-    both turn a job off this way."""
+    """The job is off, and its waiting runs of the schedule's are ended (`_skip_waiting`); a run
+    by hand is left alone. A running run goes on to the end of its try, with no more tries if it
+    is the schedule's (`finish_try`). A job already off is left as it is. The `off` request and
+    a watcher's success both turn a job off this way."""
     job = state.jobs[key]
     if not job.on:
         return state
@@ -1217,14 +1260,20 @@ def _turn_off(state: State, key: str, now: datetime) -> State:
 
 
 def _skip_waiting(state: State, keys: set[str], reason: str, now: datetime) -> State:
-    """The runs of those jobs that wait for a check, a turn or a retry are skipped. They reach no
-    one: a job that follows a job that is off does not start by itself (spec 6.9)."""
-    skipped = {
-        r.id: replace(r, state=RunState.SKIPPED, reason=reason, ended_at=now, followers_done=True)
+    """The schedule's runs of those jobs that wait for a check or a turn are skipped. They reach
+    no one: a job that follows a job that is off does not start by itself (spec 6.9). One with a
+    failed try behind it, waiting to try again or, its wait over, for its turn, is failed, as a
+    running try that fails then is (`finish_try`): a try failed and no other will come. Phase 3
+    sends its alert and makes no runs after it (`followers_follow`). A run the owner asked for
+    by hand is left alone (spec 6.2)."""
+    ended = {
+        r.id: replace(r, state=RunState.FAILED, reason=reason, ended_at=now, with_followers=False)
+        if r.state is RunState.RETRYING or _failed_tries(r) > 0
+        else replace(r, state=RunState.SKIPPED, reason=reason, ended_at=now, followers_done=True)
         for r in state.runs
-        if r.job_key in keys and r.state in WAITING
+        if r.job_key in keys and r.state in WAITING and r.origin != "manual"
     }
-    return _with(state, skipped)
+    return _with(state, ended)
 
 
 # ---------------------------------------------------------------- small helpers

@@ -97,10 +97,10 @@ def compose_downtime(
     tz: tzinfo,
 ) -> tuple[str, str]:
     """The subject and body of the one alert after the scheduler was not running: how long, then
-    what was missed and what started late. A list that is empty has no line. Each job is named
-    once, in order of its earliest due time: `<name> (due <time>)` for one run, `<name> (<N>
-    runs, last due <time>)` for several. A time on another day than the one the scheduler came
-    back on shows its day."""
+    what was missed and what is starting late, which may still wait for its check or its turn. A
+    list that is empty has no line. Each job is named once, in order of its earliest due time:
+    `<name> (due <time>)` for one run, `<name> (<N> runs, last due <time>)` for several. A time on
+    another day than the one the scheduler came back on shows its day."""
     back_day = back_at.astimezone(tz).date()
 
     def due(moment: datetime) -> str:
@@ -125,7 +125,7 @@ def compose_downtime(
     if missed:
         lines.append(f"Missed: {listed(missed)}")
     if late:
-        lines.append(f"Started late: {listed(late)}")
+        lines.append(f"Starting late: {listed(late)}")
     gap = durations.show(max(0, int((back_at - down_from).total_seconds())))
     return f"cats-eye was not running for {gap}", "\n".join(lines) + "\n"
 

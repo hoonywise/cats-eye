@@ -23,17 +23,16 @@ def test_turning_off_a_job_while_it_runs(home):
         "Warning: B starts after it and will not start by itself until it is on again.",
     )
     assert "A's 12:00 PM run is no longer planned." in said
-    assert "Its run going now is not stopped." in said
-    assert "Still planned after it: B." in said
+    assert "Its run going now is not stopped, but it gets no more tries." in said
+    assert "Still planned after it: B." not in said
+    assert "B's 9:00 AM run is no longer planned." in said
 
 
-def test_skipping_a_job_that_is_off(home):
+def test_skipping_a_job_that_is_off_is_refused(home):
     w = World(job("a", start=at("08:00"), on=False), start=local(7))
     conn = saved(home, w)
-    assert lines(conn, "skip", "a", local(7)) == (
-        "The next run of A will be skipped (Tue Dec 8, 8:00 AM).",
-        "A is off, so this only matters if it is turned on before then.",
-    )
+    found = whatif.preview(conn, Request("skip", "a", {}), local(7), LA, live=True)
+    assert found.refusal == "it is off"
 
 
 def test_turning_off_a_job_whose_run_was_asked_for_by_hand(home):
@@ -42,7 +41,7 @@ def test_turning_off_a_job_whose_run_was_asked_for_by_hand(home):
     assert w.request("run_now", "x") is None  # it waits its turn behind y
     conn = saved(home, w, {"y": 3600, "x": 60})
     said = lines(conn, "off", "x", local(8, 10))
-    assert "X's run will be skipped: the job was turned off." in said
+    assert said == ("X will be off until it is turned on again.",)
 
 
 def test_a_move_takes_the_jobs_after_it_along(home):
@@ -465,9 +464,9 @@ def test_turning_off_a_job_while_it_runs_says_exactly_this(home):
         "A will be off until it is turned on again.",
         "Warning: B starts after it and will not start by itself until it is on again.",
         "A's 12:00 PM run is no longer planned.",
+        "B's 9:00 AM run is no longer planned.",
         "B's 1:00 PM run is no longer planned.",
-        "Its run going now is not stopped.",
-        "Still planned after it: B.",
+        "Its run going now is not stopped, but it gets no more tries.",
     )
 
 

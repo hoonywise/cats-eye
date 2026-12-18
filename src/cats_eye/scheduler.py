@@ -61,7 +61,7 @@ DOWN_AFTER_S = 300  # a gap between heartbeats this long is told even when nothi
 # The same after a restart the owner asked for: they were told the keep-alive brings it back
 # within 5 minutes, so only a gap this long, the keep-alive not doing its part, is told.
 RESTART_DOWN_AFTER_S = 900
-LATE_AFTER_S = 60  # a run made this long after its due time started late
+LATE_AFTER_S = 60  # a run made this long after its due time is starting late
 KEEPALIVE_QUIET_S = 1200  # the keep-alive is told about after this long without a heartbeat
 KEEPALIVE_PROBLEM = "keepalive.problem"  # set while the keep-alive has stopped checking in
 # Set once the clock is found more than CLOCK_BEHIND behind `scheduled_through`, until it reaches
@@ -424,7 +424,7 @@ class Scheduler:
     ) -> None:
         """Inside the tick's transaction: one alert when the scheduler was not running for
         DOWN_AFTER_S or more (RESTART_DOWN_AFTER_S after a restart the owner asked for), or when
-        runs were missed or started late. Nothing the first time cats-eye ever runs."""
+        runs were missed or are starting late. Nothing the first time cats-eye ever runs."""
         last_alive = self._last_alive
         if last_alive is None:
             return

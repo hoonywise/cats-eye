@@ -252,9 +252,23 @@ def test_catch_up_counts_a_moved_run_with_the_others():
     ]
 
 
+def test_skip_is_refused_for_a_job_that_is_off():
+    w = World(
+        job("a", start=at("08:00"), on=False),
+        job("next", start=after("a"), on=False),
+        job("hand", on=False),
+        start=local(7),
+    )
+    assert w.request("skip", "a") == "it is off"
+    assert w.request("skip", "next") == "it is off"
+    assert w.request("skip", "hand") == "it only runs by hand"
+    assert w.state.changes == ()
+
+
 def test_a_skip_for_a_time_the_job_was_off_is_never_used_and_expires():
-    w = World(job("build", start=at("08:45"), on=False), start=local(8))
+    w = World(job("build", start=at("08:45")), start=local(8))
     assert w.request("skip", "build") is None  # for 8:45 today, kept until 8:45 tomorrow
+    w.state = replace(w.state, jobs={"build": replace(w.state.jobs["build"], on=False)})
     w.to(local(12))
     assert w.runs("build") == [] and [c.used for c in w.state.changes] == [False]
     turned_on = replace(w.state.jobs["build"], on=True, on_since=local(12))

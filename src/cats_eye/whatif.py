@@ -3,8 +3,9 @@
 Nothing here decides anything and nothing is written. Each line is read from one of three
 places: the rules' answer to the request, the request's own sentence (`said`), and the plan for
 the rest of the day made from the state before and from the state after (`today.plan_of`). The
-plan assumes each try succeeds, so nothing is said about retries. A change to the shared things
-is made outside the state: it is said from its table compared with the one stored
+plan assumes each try succeeds, so nothing is said about retries, but for the one line the rules
+give when Off leaves the run going now no more tries (`rules.schedule_off`). A change to the
+shared things is made outside the state: it is said from its table compared with the one stored
 (`said.shared_changes`).
 """
 
@@ -325,9 +326,11 @@ def _stays(
     request: Request, after: State, will_be: Iterable[forecast.PlanItem], name: _Names
 ) -> list[str]:
     """What goes on as it is: the request's job's run going now, and the jobs still planned
-    after it when they follow that run (`rules.followers_follow`); and, for a skip or a move of a
-    job that is off, when it would matter."""
+    after it when they follow that run (`rules.reaches_followers`); and, for a move of a job that
+    is off (a skip is refused), when it would matter. Turning off a job whose run going now is the
+    schedule's gives that run no more tries (spec 6.2), which the rules say, not the plan."""
     key = request.job_key or ""
+    job = after.jobs.get(key)
     found: list[str] = []
     going = next(
         (
@@ -338,14 +341,16 @@ def _stays(
         None,
     )
     if going is not None and request.kind not in _NOT_ABOUT_WHAT_STAYS:
-        found.append("Its run going now is not stopped.")
-        after_it = {job.key for job in said.followers(after.jobs, key)}
+        if job is not None and rules.schedule_off(going, job):
+            found.append("Its run going now is not stopped, but it gets no more tries.")
+        else:
+            found.append("Its run going now is not stopped.")
+        after_it = {j.key for j in said.followers(after.jobs, key)}
         planned = sorted(
             {name(item.job_key) for item in will_be if not _ends(item) and item.job_key in after_it}
         )
-        if planned and rules.followers_follow(going):
+        if planned and rules.reaches_followers(going, job):
             found.append(f"Still planned after it: {', '.join(planned)}.")
-    job = after.jobs.get(key)
     if request.kind in _NAME_A_RUN and job is not None and not job.on:
         found.append(f"{name(key)} is off, so this only matters if it is turned on before then.")
     return found
