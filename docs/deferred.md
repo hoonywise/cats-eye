@@ -134,9 +134,10 @@ These are the minor findings that each stage 1 pull request's CrossCheck review 
 
 The list was kept only in the plan's scratch folder, and branch clean-up cleared it. It was recovered on 2026-12-17 from the record of the session that built stage 1.
 
-### PR #1: base and keep-alive (19)
+### PR #1: base and keep-alive (20)
 
 - #8 `docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:1902`: The plan commits schedule state before recording or carrying out its effects, so effects can be lost permanently.
+- #9 (the Mac half) `src/cats_eye/proc.py:332-347`, `src/cats_eye/rules.py:184`: On a Mac, a runner that is killed leaves its command running, since a process group has no kill-on-close. The run is marked interrupted and its shared things freed while the command goes on. Programs a command leaves running also outlive a normal end on a Mac, while Windows now ends them. Fixed on Windows by kill-on-close (stage 5).
 - #25 `src/cats_eye/keeper.py:62`: Keeper reports 'running but not responding' when it meets a scheduler that has just started [same root cause also at: docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:2269]
 - #28 `src/cats_eye/doctor.py:241`: The Windows keep-alive check decodes schtasks /XML output using the OEM codepage, but the XML declares its own encoding. [same root cause also at: docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:786]
 - #32 `src/cats_eye/logs.py:21`: setup() compares the new handler's file with `handler.baseFilename` using Path(...) == target, and the logger name is global per part, not per home. [same root cause also at: src/cats_eye/logs.py:24]
