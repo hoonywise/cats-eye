@@ -712,6 +712,8 @@ def _skip(
         return state, _no_such_job(req)
     if job.start is None:
         return state, "it only runs by hand"
+    if not job.on:
+        return state, "it is off"  # spec 6.7: turning it on, then skipping, does it on purpose
     if isinstance(job.start, After):
         slot = None
         expires = _end_of_day(now, tz)

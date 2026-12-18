@@ -311,6 +311,14 @@ def test_on_is_offered_for_a_job_that_is_off_and_off_for_one_that_is_on(home):
     assert shown("hand") == (False, True, False)
 
 
+def test_skip_says_it_is_off_for_a_job_that_is_off(home):
+    w = World(job("build", start=at("08:45"), on=False), start=local(8))
+    conn = saved(home, w)
+    doc = pane.document(conn, "build", local(8), LA, live=True)
+    assert doc is not None
+    assert doc["controls"]["skip"] == {"shown": True, "off": "it is off"}
+
+
 def test_recent_runs_show_exit_codes_and_link_to_their_output(home):
     w = World(job("build", start=at("08:45")), start=local(8))
     w.to(local(8, 50))

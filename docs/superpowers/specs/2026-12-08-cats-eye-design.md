@@ -219,7 +219,7 @@ A run keeps every try: start, end, exit code and where its output is.
 
 Three changes apply to one day only and then expire:
 
-- **Skip the next run.**
+- **Skip the next run.** Refused for a job that is off.
 - **Move today's run** to another time.
 - **Run now.** The job runs outside its schedule. It still waits its turn for anything it shares. It does not start the jobs after it unless the owner ticks "then run the jobs that start after it". Turning the job off does not drop it.
 

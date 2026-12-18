@@ -326,8 +326,8 @@ def _stays(
     request: Request, after: State, will_be: Iterable[forecast.PlanItem], name: _Names
 ) -> list[str]:
     """What goes on as it is: the request's job's run going now, and the jobs still planned
-    after it when they follow that run (`rules.reaches_followers`); and, for a skip or a move of a
-    job that is off, when it would matter. Turning off a job whose run going now is the
+    after it when they follow that run (`rules.reaches_followers`); and, for a move of a job that
+    is off (a skip is refused), when it would matter. Turning off a job whose run going now is the
     schedule's gives that run no more tries (spec 6.2), which the rules say, not the plan."""
     key = request.job_key or ""
     job = after.jobs.get(key)

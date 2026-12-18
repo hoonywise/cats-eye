@@ -28,13 +28,11 @@ def test_turning_off_a_job_while_it_runs(home):
     assert "B's 9:00 AM run is no longer planned." in said
 
 
-def test_skipping_a_job_that_is_off(home):
+def test_skipping_a_job_that_is_off_is_refused(home):
     w = World(job("a", start=at("08:00"), on=False), start=local(7))
     conn = saved(home, w)
-    assert lines(conn, "skip", "a", local(7)) == (
-        "The next run of A will be skipped (Tue Dec 8, 8:00 AM).",
-        "A is off, so this only matters if it is turned on before then.",
-    )
+    found = whatif.preview(conn, Request("skip", "a", {}), local(7), LA, live=True)
+    assert found.refusal == "it is off"
 
 
 def test_turning_off_a_job_whose_run_was_asked_for_by_hand(home):
