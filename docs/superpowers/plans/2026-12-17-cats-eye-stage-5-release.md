@@ -23,6 +23,7 @@
 - After each task: superpowers:requesting-code-review against this plan; fix Critical and Important before the next task.
 - Deferred items go in `docs/deferred.md` in the pull request that defers them.
 - Steps that change things outside the PC (push of a release tag, deleting branches, going public, uploading) happen only on the owner's word at that moment.
+- **Fix tasks (4a to 4aa)** fix stage 1 review findings the owner chose to fix ("fix all if they are valid", 2026-12-17). Each finding's full sort line, with the evidence as `file:line` and the situation in plain words, is in `.superpowers/sdd/2026-12-17-cats-eye-stage-5-release/stage-5-recheck-sort.md` (search for its id, such as `PR#1 #18`); the original wording is in `docs/deferred.md`'s stage 1 section. Shape: write the failing tests first, with made-up jobs; run them and see them fail for the reason the finding gives; make the smallest fix; run them and see them pass; the four checks; commit `fix: <the finding in plain words> (stage 1 PR#<n> #<k>)`. **A finding no honest test can reproduce is not valid:** stop and report it as NOT_VALID with the test you tried and why it passes, instead of changing code. Each fix task also removes its findings from `docs/deferred.md`'s stage 1 section in the same commit.
 
 ## Review Focus
 
@@ -54,9 +55,278 @@
 - [ ] **Step 1:** Show the owner the `real-user` pile as a list: what goes wrong in plain words, which anti-goal it breaks (if any), and the proposed handling: fix now (anti-goal, or a small fix) or stays listed.
 - [ ] **Step 2:** Wait for the owner's go-ahead. Then add one fix task per finding, or per group touching one function, as Task 4a, 4b, … to this plan, each in the test-first shape below.
 
-### Task 4: The fixes (one task each, added after Task 3)
+### Task 4a: The keep-alive's alert is tried again until it is sent
 
-Each fix task: a failing test with made-up jobs that shows the finding, the smallest fix, the four checks, a commit `fix: <finding in plain words> (stage 1 PR#<n> #<k>)`, then the per-task review.
+**Findings:** PR#1 #18, PR#4 #16. **Files:** `src/cats_eye/keeper.py`; test `tests/test_keeper.py`.
+
+- [ ] **Step 1: Failing tests.** `test_a_keeper_alert_that_could_not_be_sent_is_tried_on_the_next_pass`: pass 1 finds the scheduler unable to start and the mail send raises; no alert is recorded as sent. Pass 2 finds the same problem with mail working: exactly one email goes out. Pass 3 sends nothing more. `test_a_different_keeper_problem_is_emailed_again`: "did not start" is emailed, then a later pass finds "running but not responding", which is emailed too.
+- [ ] **Step 2:** Run. Expected: FAIL (today `keeper.alerted` is set even when the send failed).
+- [ ] **Step 3: Fix.** `keeper.alerted` is set only after a send succeeded, and holds which problem it was for; a pass that finds a different problem emails again. A healthy pass still clears it.
+- [ ] **Step 4:** Run, PASS; four checks; commit; `docs/deferred.md` loses both findings.
+
+### Task 4b: Heartbeats dated in the future, and one keep-alive limit
+
+**Findings:** PR#4 #4, PR#2 #6, PR#4 #21. **Files:** `src/cats_eye/cli.py` (`_keep_alive_works`), `src/cats_eye/scheduler.py` (keep-alive quiet check), `src/cats_eye/doctor.py` (`_keeper`), `src/cats_eye/rules.py` (`_interrupted`), `src/cats_eye/runner.py` (its beat); tests in `tests/test_cli.py`, `tests/test_scheduler.py`, `tests/test_doctor.py`, `tests/test_rules_waiting.py` (or the rules test file that holds `_interrupted`'s tests), `tests/test_runner.py`.
+
+- [ ] **Step 1: Failing tests.**
+  - `test_a_keepalive_beat_dated_ahead_counts_as_silent`: a keeper beat 3 h ahead of now. `restart` is refused as for a silent keep-alive; the scheduler records the keep-alive problem after the quiet limit; doctor fails the keep-alive line and says the beat is in the future.
+  - `test_a_run_beat_dated_ahead_is_interrupted`: a running run whose last beat is 30 min ahead of now becomes interrupted once the heartbeat limit has passed, as one with an old beat does.
+  - `test_a_runner_beats_after_the_clock_is_set_back`: a live runner whose clock now reads earlier than its last beat still writes a beat, so it is not taken for dead.
+  - `test_restart_and_doctor_agree_on_a_quiet_keep_alive`: a keeper beat 12 min old: `restart` is allowed and doctor's line is ok. 25 min old: `restart` is refused and doctor fails.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.** Every keep-alive and run heartbeat test is two-sided, as `scheduler.heartbeat_is_fresh` already is (`abs`). The runner writes its beat whatever its last beat's time. One limit for keep-alive silence, 20 minutes (the main design, section 7), defined once and used by `cli`, `doctor` and `scheduler`.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4c: A move to the moment a job was turned on is not lost
+
+**Findings:** PR#2 #8. **Files:** `src/cats_eye/rules.py` (`_move`, `_counts`); test `tests/test_rules_drag.py` (or the file holding `_move`'s tests).
+
+- [ ] **Step 1: Failing test** `test_a_move_to_the_moment_the_job_was_turned_on_makes_its_run`: the job "report" (daily 10:00) is turned on and its 10:00 run moved to 09:00 in one tick that reads 09:00:00. The 09:00 run is made, or the move is refused with a reason; never "done" with no run.
+- [ ] **Step 2:** Run. Expected: FAIL (the move is "done" and no run is made).
+- [ ] **Step 3: Fix.** `_move` accepts only a time `_counts` would count, and refuses any other with a reason the dashboard shows. Ruling for the builder: refuse, with "that is before the job was turned on".
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4d: The failure email counts only the jobs that were skipped
+
+**Findings:** PR#2 #9. **Files:** `src/cats_eye/rules.py` (`_after_ended`, `not_run_after`); test `tests/test_rules_after.py`.
+
+- [ ] **Step 1: Failing test** `test_the_failure_email_counts_only_skipped_followers`: "load" starts after "extract", "report" after "load"; "load" is still running when "extract" fails. The alert says 1 job after it did not run, and only "load" has a skipped run.
+- [ ] **Step 2:** Run. Expected: FAIL (it says 2).
+- [ ] **Step 3: Fix.** The count is taken from the runs actually skipped.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4e: Turns at the same moment go alphabetically, ignoring case
+
+**Findings:** PR#2 #15. **Files:** `src/cats_eye/rules.py:547`, `src/cats_eye/forecast.py:316`, `src/cats_eye/alerts.py:114`; tests `tests/test_rules_waiting.py`, `tests/test_forecast.py`.
+
+- [ ] **Step 1: Failing tests.** `test_turns_at_the_same_moment_go_alphabetically_ignoring_case`: "Refresh dashboards" and "build extract", both at 06:00 and sharing "warehouse": "build extract" gets the turn first. `test_the_plan_orders_ties_the_same_way`: the forecast shows the same order.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.** Ties sort by the name's `casefold()`, then the key, in all three places.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4f: A long chain of jobs settles
+
+**Findings:** PR#2 #7. **Files:** `src/cats_eye/rules.py` (`_MAX_PASSES`, the pass loop); test `tests/test_rules_after.py`.
+
+- [ ] **Step 1: Failing test** `test_a_chain_of_150_jobs_settles_when_its_first_fails`: 150 jobs, each starting after the one before; the first fails. `rules.tick` settles, and the 149 jobs after it each have a skipped run.
+- [ ] **Step 2:** Run. Expected: FAIL with `DidNotSettle`.
+- [ ] **Step 3: Fix.** The pass limit grows with the number of jobs, or a skip travels down a chain within one pass; the builder picks, and `DidNotSettle` stays for a real loop.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4g: A check is judged by when it finished, not when it was read
+
+**Findings:** PR#3 #8, PR#2 #14. **Files:** `src/cats_eye/scheduler.py` (`_settle_check`, the order of a tick), `src/cats_eye/rules.py` (`check_result`, the deadline at :497); tests `tests/test_scheduler.py`, `tests/test_rules_waiting.py`.
+
+- [ ] **Step 1: Failing tests.**
+  - `test_a_check_that_passed_before_its_deadline_runs_the_job`: `then = "skip"`, and the check exits 0 a moment before the deadline but is read on the tick after it. The run starts, and no "skipped" alert is sent.
+  - `test_a_check_that_passed_after_its_deadline_does_not_run_a_skip_job`: `then = "skip"`, and the check exits 0 30 s after the deadline. The run is skipped.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.** A finished check's result carries the moment it ended. The tick settles finished checks before it applies deadlines, and `check_result` compares that moment with `check_deadline`.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4h: The plan ends a new job at its time limit
+
+**Findings:** PR#3 #27. **Files:** `src/cats_eye/forecast.py` (`_try_length`); test `tests/test_forecast.py`.
+
+- [ ] **Step 1: Failing test** `test_a_job_with_no_usual_length_is_planned_to_end_by_its_time_limit`: new job A, with no usual length and a 1 h limit, starts at 8:00; B shares "warehouse" and repeats every 30 min. The plan has A ending by 9:00, and B's 9:00 and later runs planned, not "skipped: its earlier run had not finished".
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.** With no usual length and no estimate, a try's planned length is its time limit when it has one. The timeline still says "no estimate yet" for its length.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4i: A job that repeats every minute does not slow the page
+
+**Findings:** PR#2 #16. **Files:** `src/cats_eye/times.py` (`slots`, lines 46-64); test `tests/test_times.py`.
+
+- [ ] **Step 1: Failing test** `test_slots_convert_a_day_with_few_zone_lookups`: count calls to `local_to_utc` (monkeypatch a counting wrapper) while finding a one-minute job's slots for one ordinary day. At most 10 calls, against today's thousands. The existing daylight-saving tests in `tests/test_times.py` must pass unchanged.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.** Convert wall times to UTC by the day's offset, consulting the zone only around a change of offset; the results are identical.
+- [ ] **Step 4:** Run, PASS. Then time `forecast.plan` from midnight for a one-minute job on the Mac: expected under 1 s (it was 22 s); note the figure in the commit message. Four checks; commit.
+
+### Task 4j: A run from another day says its day
+
+**Findings:** PR#3 #10. **Files:** `src/cats_eye/today.py` (:212-216, :322-325); tests `tests/test_today.py`, `tests/test_dashboard_day.py`.
+
+- [ ] **Step 1: Failing test** `test_a_run_missed_yesterday_says_yesterday`: the scheduler was down since 22:00 yesterday; today's plan marks yesterday's 23:00 "Nightly export" missed. Its row says "yesterday, 11:00 PM" (or the date when older), never "11:00 PM" alone.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.** A row whose time falls on another local day shows that day, wherever rows are shown.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4k: Today's eye sees a failure that ended today
+
+**Findings:** PR#3 #19. **Files:** `src/cats_eye/dashboard/day.py` (`_eye`), `src/cats_eye/today.py` (the header's notices); tests `tests/test_dashboard_day.py`, `tests/test_today.py`.
+
+- [ ] **Step 1: Failing test** `test_a_run_due_yesterday_that_failed_today_turns_todays_eye_red`: "Nightly build" is due 23:30 yesterday and fails at 00:40 today. At 08:00, today's eye is `bad`, and a notice names it: "Nightly build (due yesterday) failed at 12:40 AM". Yesterday's page still shows the run.
+- [ ] **Step 2:** Run. Expected: FAIL (the eye is `good`).
+- [ ] **Step 3: Fix.** Ruling: runs stay on the day they are due (stage 2's rule), but the eye and the notices for today also weigh runs that ended today, due on an earlier day. The tray's `glance` (Task 6) then agrees by construction.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4l: A length is never negative
+
+**Findings:** PR#3 #25, PR#3 #26. **Files:** `src/cats_eye/store.py:489-492`, `src/cats_eye/today.py:471-473`; tests `tests/test_forecast.py`, `tests/test_today.py`.
+
+- [ ] **Step 1: Failing tests.** `test_a_try_that_ended_before_it_began_counts_as_zero`: a try with end 90 s before its start, on a new job with one other successful run. The usual length is never negative, and the list shows no "-". `test_runs_never_prints_a_negative_length`: `runs` prints `0s` for that run.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.** Lengths are clamped at 0 where they are made, so every reader agrees.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4m: Mail says which recipient was refused, and which sign-in part is wrong
+
+**Findings:** PR#3 #11, PR#3 #24. **Files:** `src/cats_eye/mail.py` (:118-119, :142, :145, `read` :54-69); test `tests/test_mail.py`.
+
+- [ ] **Step 1: Failing tests.** `test_a_refused_recipient_is_an_error_that_names_it`: the fake server accepts the first of two addresses and refuses the second. The send reports a failure naming the refused address, and `mail test` says so. `test_a_non_ascii_sign_in_name_is_not_blamed_on_the_password`: a sign-in name with "é" gives a message naming the sign-in name, not the password.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.** The dict of refused recipients that `send_message` returns is checked, and the alert's failure names them. `mail set` refuses a non-ASCII sign-in name with that sentence, and the sign-in error tells the name from the password.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4n: Alerts show the latest error, and an alert is never sent twice in a row
+
+**Findings:** PR#3 #21, PR#3 #13. **Files:** `src/cats_eye/alerts.py` (:224-229, :237-240), `src/cats_eye/scheduler.py:279`; test `tests/test_alerts.py`.
+
+- [ ] **Step 1: Failing tests.**
+  - `test_the_unsent_notice_shows_the_latest_error`: alert #6 fails at 8:35 with "could not connect", then alert #5 fails at 8:40 with "refused the sign-in". The notice says "refused the sign-in".
+  - `test_an_alert_whose_sent_mark_failed_is_not_sent_again`: the send succeeds, marking it sent raises `sqlite3.OperationalError`, and the next two passes run with the database fine. The fake server got the email once, and the alert ends marked sent.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.**
+  - Each alert's last error carries when it happened, and the notice picks the newest.
+  - An alert sent but not yet marked is remembered by the sending process, so the next pass retries only the mark. A scheduler that dies in between may send it once more, which is acceptable: a duplicate is better than a lost alert.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4o: `mail set` saves the password last
+
+**Findings:** PR#3 #12 (also listed in `docs/deferred.md`'s stage 2 "Left for later", which loses it too). **Files:** `src/cats_eye/cli.py:147-153`, `src/cats_eye/dashboard/app.py:765-780`; tests `tests/test_cli.py`, `tests/test_dashboard_settings.py`.
+
+- [ ] **Step 1: Failing tests** `test_mail_set_that_fails_to_save_keeps_the_old_password` (command line) and `test_the_mail_form_that_fails_to_save_keeps_the_old_password` (page). Saving the settings raises, and the password store still holds the old password.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.** Save the settings, then the password. If the password save then fails, put the old settings back, or say plainly that the password was not changed.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4p: Mail is sent outside the tick, and a long tick is not downtime
+
+**Findings:** PR#1 #15, PR#4 #7, PR#4 #14. **Files:** `src/cats_eye/scheduler.py` (:241-247, :277-279, :388-392), `src/cats_eye/alerts.py` (`send_pending`); tests `tests/test_scheduler.py`, `tests/test_watching.py`.
+
+- [ ] **Step 1: Failing tests.**
+  - `test_a_slow_mail_server_does_not_delay_a_start`: the fake SMTP takes 40 s for a step, and a job is due 2 s later. The job starts on time, and the heartbeat stays fresh.
+  - `test_a_slow_tick_is_not_reported_as_downtime`: one tick takes 70 s (a stand-in for a slow step), and a run due in it starts late. No "cats-eye was not running" alert is sent.
+  - `test_the_keeper_does_not_call_a_busy_scheduler_not_responding`: alerts take over 60 s to send. The keeper's pass in that time records no problem.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.**
+  - Pending alerts are sent by one mail thread in the scheduler process, with its own database connection. The tick only wakes it.
+  - Downtime is measured from the end of the last tick, not its start.
+  - The heartbeat is written at the end of each tick as well as at its start.
+  - Shutdown waits for the thread at most a few seconds.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4q: Downtime that has not been told survives a restart
+
+**Findings:** PR#4 #1, PR#4 #3. **Files:** `src/cats_eye/scheduler.py` (:215-219, :259-264, :341-351, :388-390), `src/cats_eye/alerts.py:124`; test `tests/test_watching.py`.
+
+- [ ] **Step 1: Failing tests.**
+  - `test_untold_downtime_survives_a_scheduler_restart`: the PC is off 22:00 to 07:00. At 07:00 the rules raise, and the scheduler restarts at 07:20 before they work. When they work, the email says cats-eye was not running from 22:00 to 07:00.
+  - `test_a_second_gap_while_rules_fail_is_in_the_email`: rules failing since 07:00, then a gap from 07:30 to 09:00. The email states both periods, and lists 08:00's missed run under the second.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.** The untold downtime, every gap still to tell, is kept in a setting, not only in memory. The heartbeat no longer stands for "alive since" while it is untold. The email lists each gap.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4r: `restart` while a scheduler is starting is carried out
+
+**Findings:** PR#4 #12. **Files:** `src/cats_eye/scheduler.py:230-236`, `src/cats_eye/ask.py:79-89`; tests `tests/test_scheduler.py`, `tests/test_cli.py`.
+
+- [ ] **Step 1: Failing test** `test_a_restart_sent_while_a_scheduler_starts_is_carried_out`: a shutdown request is made after a new scheduler took its lock and before its first read of requests. The command reports the restart done, and that scheduler stops.
+- [ ] **Step 2:** Run. Expected: FAIL ("did not answer").
+- [ ] **Step 3: Fix.** A starting scheduler cancels only shutdown requests made before it took its lock; later ones it carries out.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4s: doctor's password-store line says how old its answer is
+
+**Findings:** PR#1 #27, PR#1 #26. **Files:** `src/cats_eye/doctor.py` (:326-339), `src/cats_eye/scheduler.py` (:833-841); test `tests/test_doctor.py`.
+
+- [ ] **Step 1: Failing tests.**
+  - `test_doctor_does_not_pass_off_an_old_probe_result_as_new`: the scheduler checked the old probe an hour ago, and doctor writes a new one. The line says the scheduler has not yet read the new probe and gives the old result's age; it does not say "ok".
+  - `test_a_probe_and_its_hash_are_written_together`: the scheduler's check run between doctor's two writes cannot record "cannot read the probe". Write both in one transaction, and test that the check sees both or neither.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.** Probe and hash are written in one transaction. The scheduler's result records which probe it read and when. Doctor compares the two and words the line to match.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4t: doctor matches the keep-alive task's data folder exactly
+
+**Findings:** PR#1 #19. **Files:** `src/cats_eye/doctor.py:171-175`; test `tests/test_doctor.py`.
+
+- [ ] **Step 1: Failing test** `test_a_task_for_a_folder_that_starts_with_this_one_is_not_this_folder`: the data folder is `C:\cats-eye` and the task's arguments name `C:\cats-eye-test`. The line warns that the task keeps another data folder.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.** Read the `--home` value out of the task's arguments, the way the task's command line is parsed, and compare whole paths, ignoring case.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4u: The setup text survives a drive root, a curly apostrophe and a Mac
+
+**Findings:** PR#1 #10, PR#1 #45, PR#1 #20. **Files:** `src/cats_eye/setup_cmd.py`; test `tests/test_setup_cmd.py`.
+
+- [ ] **Step 1: Failing tests.**
+  - `test_a_drive_root_data_folder_keeps_its_closing_quote`: with home `E:\`, the task's argument string parses, by the Windows command-line rules (`subprocess.list2cmdline` round trip), to `--home`, `E:\`, `keeper`.
+  - `test_a_curly_apostrophe_is_escaped_for_powershell`: a folder `C:\Users\Kim\Kim’s jobs` appears in the block with `’` doubled inside each single-quoted string. The same goes for `‘`, `‚` and `‛`, which PowerShell also takes as quotes.
+  - `test_the_mac_hint_names_the_data_folder_and_quotes_paths`: on a Mac, the hint is `<python> -m cats_eye --home <folder> scheduler`, each path quoted with `shlex.quote`.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix** in `_q` and `text`, and in the Mac branch of `command`.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4v: `secrets forget` checks the password is really gone
+
+**Findings:** PR#1 #41. **Files:** `src/cats_eye/secrets.py:61-67`; tests `tests/test_secrets.py`, `tests/test_cli_secrets.py`.
+
+- [ ] **Step 1: Failing test** `test_a_delete_that_failed_is_not_reported_as_forgotten`: the fake keyring raises `PasswordDeleteError` but still holds the password. The command reports that it could not be forgotten, and the row is unchanged.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.** After `PasswordDeleteError`, read the entry back. Only a missing entry counts as forgotten.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4w: A new process with an old process id gets its own start time
+
+**Findings:** PR#1 #42. **Files:** `src/cats_eye/store.py:65-75`; test `tests/test_store_basics.py`.
+
+- [ ] **Step 1: Failing test** `test_a_new_process_with_the_same_pid_gets_a_new_start_time`: a heartbeat row left by process 4242, which started at 06:00, and then a new process 4242 that starts at 09:00 beats. `started_at` reads 09:00.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.** A part passes its own start moment with each beat, and the row keeps `started_at` only when both pid and start moment match.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4x: A try cats-eye stopped has no exit code of its own
+
+**Findings:** PR#3 #22. **Files:** `src/cats_eye/runner.py:342-346`, `src/cats_eye/alerts.py:59-60`, the run page's try line; tests `tests/test_runner.py`, `tests/test_alerts.py`.
+
+- [ ] **Step 1: Failing tests.**
+  - `test_a_timed_out_try_records_no_exit_code`: a command that sleeps past its limit gets an exit code of None, on Mac and Windows.
+  - `test_the_timed_out_email_has_no_exit_code_line`: the email says it was stopped at its time limit, with no "Exit code: 1".
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.** A try ended by cats-eye (its time limit, or Stop) records no exit code. The email and the run page say who ended it.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4y: Time limits count time asleep, on every system
+
+**Findings:** PR#4 #15. **Files:** `src/cats_eye/runner.py` (:4-5, :119, :344); test `tests/test_runner.py`.
+
+- [ ] **Step 1: Failing test** `test_the_runner_measures_its_limit_with_a_clock_that_counts_sleep`. The runner's clock function is `time.monotonic` on Windows, `time.clock_gettime(time.CLOCK_MONOTONIC)` on macOS (Apple's `CLOCK_MONOTONIC` keeps counting while asleep; `time.monotonic` there does not) and `time.clock_gettime(time.CLOCK_BOOTTIME)` on Linux. Assert the choice by platform. Sleep itself cannot be simulated in a test.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.** One `_awake_clock()` chosen by platform, used for the limit. Before relying on it, confirm Apple's behaviour from the `clock_gettime` man page on this Mac (`man clock_gettime`) and quote it in the commit message.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4z: The runner runs the job as it was when its run took its turn
+
+**Findings:** PR#3 #2. **Files:** `src/cats_eye/db.py` (a new upgrade step), `src/cats_eye/store.py`, `src/cats_eye/rules.py` (where a run takes its turn, :566), `src/cats_eye/runner.py:61`; tests `tests/test_runner.py`, `tests/test_db.py`, `tests/test_scheduler.py`.
+
+- [ ] **Step 1: Failing test** `test_a_job_changed_as_its_runner_starts_runs_as_it_was_given_its_turn`. The run takes its turn with command A and shares `warehouse`; the job is then saved with command B, sharing `warehouse` and `token`, before the runner reads it. The runner runs A, and the scheduler's holds match what ran. `test_db.py` checks the new upgrade step on a database of the previous version.
+- [ ] **Step 2:** Run. Expected: FAIL.
+- [ ] **Step 3: Fix.** When a run takes its turn, the job as it is then (command, folder, environment, secrets named, time limit, "not yet" codes) is saved on the run as JSON in a new column, through a new `db` upgrade step. The runner runs that. A run made before the upgrade, with no saved job, falls back to reading the job as today.
+- [ ] **Step 4:** Run, PASS; four checks; commit.
+
+### Task 4aa: On Windows, a command dies with its runner and starts inside its job
+
+**Findings:** PR#1 #9, PR#1 #30, PR#4 #17. **Files:** `src/cats_eye/proc.py` (:104-129, :159-161); test `tests/test_proc.py` (Windows-only tests, run on hoonypc over SSH; they need no desktop).
+
+- [ ] **Step 1: Failing tests** (`skipif(sys.platform != "win32")`).
+  - `test_a_command_ends_when_its_runner_dies`: a runner-like parent starts a long command through `proc`, then is killed. The command is gone within 5 s.
+  - `test_a_program_a_batch_file_starts_at_once_is_inside_the_job`: a `.bat` that starts `tests/scripts/sleep_then_exit.py` on its first line. Stopping the try ends that program too; repeat 20 times in a loop to cover the race.
+- [ ] **Step 2:** Run on hoonypc. Expected: FAIL.
+- [ ] **Step 3: Fix.**
+  - The job object gets `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Ruling: this also ends, when a run ends normally, any program its command left running. That is accepted, since a run's processes belong to the run. Write down in the report what happened to such programs before, so the pull request can say what changed.
+  - The command is started with `CREATE_SUSPENDED`, assigned to the job, then resumed through `ctypes`, with no helper program: the process's first thread is found with `CreateToolhelp32Snapshot` and resumed with `ResumeThread`.
+- [ ] **Step 4:** Run on hoonypc, PASS; four checks on the Mac; commit.
 
 ### Task 5: Rewrite the stage 1 section and open pull request 1
 
