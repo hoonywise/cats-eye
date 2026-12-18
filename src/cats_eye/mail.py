@@ -113,6 +113,26 @@ def save(conn: sqlite3.Connection, settings: Settings) -> None:
         store.set_setting(conn, REFUSED_AT, None)
 
 
+_KEPT = ("mail.server", "mail.port", "mail.user", "mail.sender", "mail.to", REFUSED, REFUSED_AT)
+
+
+def save_with_password(conn: sqlite3.Connection, settings: Settings, password: str | None) -> None:
+    """Save the settings, then the password (none: the stored one stays). The settings go first so
+    a failed database write leaves the old password with the old settings. If the password store
+    then fails, the old settings are put back and secrets.Unavailable is raised."""
+    old = {key: store.get_setting(conn, key) for key in _KEPT}
+    save(conn, settings)
+    if not password:
+        return
+    try:
+        secrets.put(PASSWORD_NAME, password)
+    except secrets.Unavailable:
+        with db.transaction(conn):
+            for key, value in old.items():
+                store.set_setting(conn, key, value)
+        raise
+
+
 def _code(error: BaseException) -> str:
     """` (code 535)` for an SMTP reply that carries a number, else nothing."""
     code = getattr(error, "smtp_code", None)

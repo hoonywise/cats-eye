@@ -616,3 +616,50 @@ def test_a_failed_note_of_a_refusal_does_not_undo_a_sent_alert(
     mail.send_now(conn, "s", "b", smtp=server.factory)  # does not raise
     assert server.sent is not None
     assert "secret-text" not in caplog.text
+
+
+def _failing_settings_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The database refuses the settings write (locked past its wait, a full disk)."""
+    real = store.set_setting
+
+    def refuse(conn: sqlite3.Connection, key: str, value: str | None) -> None:
+        if key == "mail.to":
+            raise sqlite3.OperationalError("database is locked")
+        real(conn, key, value)
+
+    monkeypatch.setattr(store, "set_setting", refuse)
+
+
+def test_mail_set_that_fails_to_save_keeps_the_old_password(
+    home: Path, fake_keyring: FakeKeyring, monkeypatch: pytest.MonkeyPatch
+):
+    conn = set_up_mail(home, monkeypatch)
+    _failing_settings_write(monkeypatch)
+    monkeypatch.setattr("sys.stdin", io.StringIO("new-password\n"))
+    other = ["mail", "set", "--server", "other.example.com", "--from", "x@example.com"]
+    with pytest.raises(sqlite3.OperationalError):
+        cli.main(["--home", str(home), *other, "--to", "y@example.com", "--password-stdin"])
+    monkeypatch.undo()
+    assert mail.load(conn) == GMAIL and secrets.get("mail") == "app-password"
+
+
+def test_a_password_that_cannot_be_saved_puts_the_old_settings_back(
+    home: Path,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    conn = set_up_mail(home, monkeypatch)
+    store.set_setting(conn, mail.REFUSED, "gone@example.com")
+    conn.commit()
+
+    def refuse(name: str, value: str) -> None:
+        raise secrets.Unavailable("the password store failed: KeyringError")
+
+    monkeypatch.setattr(secrets, "put", refuse)
+    monkeypatch.setattr("sys.stdin", io.StringIO("new-password\n"))
+    other = ["mail", "set", "--server", "other.example.com", "--from", "x@example.com"]
+    code = cli.main(["--home", str(home), *other, "--to", "y@example.com", "--password-stdin"])
+    assert code == 1 and "password" in capsys.readouterr().err
+    assert mail.load(conn) == GMAIL
+    assert store.get_setting(conn, mail.REFUSED) == "gone@example.com"

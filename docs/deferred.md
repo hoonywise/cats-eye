@@ -101,7 +101,6 @@ The newest work comes first. The stage 1 list at the end was not checked against
 ### Left for later
 
 - `jobs load` replaces the shared things with the file's `[shared]` table. A name or an unused thing set on the settings page is replaced without a word. Only names and unused things can be lost, and `jobs save` writes the names.
-- The mail password is stored a moment before the settings, as `mail set` does (also stage 1, PR #3 #12).
 - A failed refresh after a successful mail save.
 - `jobs list`'s "last" looks at the newest ten runs.
 - After "Do it" on an unchanged shared table, the outcome says "The shared things are saved." "Nothing was changed." is judged before the send.
@@ -173,10 +172,9 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #10 `src/cats_eye/jobsfile.py:470`: job_to_dict omits if_fails.wait when tries > 0 and retry_wait_s == 0, which from_dict rejects
 - #17 `src/cats_eye/rules.py:954`: HH:MM parsing re-implemented: _HHMM regex and _clock_time duplicate jobsfile's _TIME regex and clock_time
 
-### PR #3: running jobs (30)
+### PR #3: running jobs (29)
 
 - #2 `src/cats_eye/runner.py:55`: A runner can execute a reloaded job specification while holding the shared resources from the previous specification.
-- #12 `src/cats_eye/cli.py:105`: `mail set` writes the password to the password store before the settings are saved, so a later database failure leaves the new password with the old settings. [same root cause also at: src/cats_eye/cli.py:95]
 - #14 `src/cats_eye/today.py:105`: forecast.plan can raise RuntimeError (the _MAX_STEPS guard) or a rules error, and today.rows does not catch it, so `today` crashes with a traceback and shows no plan.
 - #15 `src/cats_eye/runner.py:217`: _finish counts only its own 3 s sleeps toward GIVE_UP_AFTER_S, not sqlite's 30 s busy wait inside each attempt, so a database that is really locked is retried for about 55 minutes rather than 5
 - #16 `src/cats_eye/runner.py:213`: The `_finish` retry loop catches every sqlite3.OperationalError, not just 'database is locked', and uses a `now` taken once before the loop.

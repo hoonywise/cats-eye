@@ -143,14 +143,12 @@ def _mail_set(args: argparse.Namespace) -> int:
     if not password:
         print(mail.NO_PASSWORD, file=sys.stderr)
         return 1
+    conn = db.connect(home)
     try:
-        secrets.put(mail.PASSWORD_NAME, password)
+        mail.save_with_password(conn, settings, password)
     except secrets.Unavailable as error:
         print(mail.password_not_saved(error), file=sys.stderr)
         return 1
-    conn = db.connect(home)
-    try:
-        mail.save(conn, settings)
     finally:
         conn.close()
     print(mail.set_up_words(settings.sender))
