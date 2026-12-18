@@ -12,8 +12,9 @@ when a run starts, so the plan is the one the scheduler follows when the day goe
   ends at its job's time limit, the latest it can end, as any run ends in the plan (not timed
   out); with no time limit either, it never ends. So that a job's later runs are not called
   skipped only because the job has no length to go on, a run the rules drop while an earlier run
-  of its job runs with no expected end is planned at its due time, with no estimate (note 6.3);
-  not a run the owner asked to skip, which stays as the rules dropped it.
+  of its job runs with no usual length is planned at its due time, with no estimate (note 6.3);
+  not a run the owner asked to skip, which stays as the rules dropped it. The time-limit end
+  still counts for the jobs after it and those it shares things with.
 - A run asked to stop while it runs ends the moment the plan is made, stopped, as its runner
   ends it at once; the rules then do to the jobs after it what they do after a stop. A run of a
   removed job is the exception: with no job to end it with, the plan leaves it as it was.
@@ -150,8 +151,8 @@ class _Day:
         self.waited: set[int] = set()  # runs seen waiting their turn once a tick had settled
         self.timing_out: set[int] = set()  # runs stopped at their job's time limit
         self.stopping: set[int] = set()  # runs asked to stop while they ran: they end at `now`
-        # Runs the rules dropped as still busy while an earlier run of their job ran with no
-        # expected end: they are planned, not skipped (note 6.3), unless the owner asked to skip.
+        # Runs the rules dropped as still busy while an earlier run of their job ran with no usual
+        # length: they are planned, not skipped (note 6.3), unless the owner asked to skip.
         self.planned_anyway: set[int] = set()
         # The owner's skips that a dropped run kept from being planned anyway: each is for one run.
         self.skip_kept: set[int] = set()
@@ -223,15 +224,17 @@ class _Day:
         self.ticks += 1
         if self.ticks > _MAX_STEPS:
             raise PlanTooLong(f"the plan did not end within {_MAX_STEPS} steps, at {moment}")
-        # The jobs running with no expected end before the tick. `rules._turns` gives no turn while
-        # an ended run is still unhandled, and once a turn is given nothing new ends within that
-        # tick (the plan's runs end only in `play`). So a run that is running at the end of the
-        # tick but was waiting before it started after every drop of the tick, and is not counted.
+        # The jobs running with no length to go on before the tick: no expected end, or only the
+        # time limit to end by (note 6.3). `rules._turns` gives no turn while an ended run is
+        # still unhandled, and once a turn is given nothing new ends within that tick (the plan's
+        # runs end only in `play`). So a run that is running at the end of the tick but was
+        # waiting before it started after every drop of the tick, and is not counted.
         known = {r.id for r in self.state.runs}
         endless = {
             r.job_key
             for r in self.state.runs
-            if r.state is RunState.RUNNING and r.id not in self.ends
+            if r.state is RunState.RUNNING
+            and (r.id not in self.ends or self._length(r.job_key) is None)
         }
         skips = [c for c in self.state.changes if c.kind == "skip" and not c.used]
         self.state, effects = rules.tick(self._kept_alive(self.state, moment), moment, self.tz)
@@ -368,8 +371,8 @@ class _Day:
         length, or its time limit when the usual length is longer, since the runner stops it
         there. With no usual length, its time limit, the latest it can end: it ends there as a
         run ends in the plan, not timed out, since nothing says it will run that long, and the
-        jobs after it show the latest time they can start. None when it has neither (or the job
-        is gone)."""
+        jobs after it show the latest time they can start (its own later runs are planned
+        anyway, `_tick`). None when it has neither (or the job is gone)."""
         job = self.given.jobs.get(job_key)
         if job is None:
             return None

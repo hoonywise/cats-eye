@@ -304,6 +304,19 @@ def test_the_jobs_after_a_job_with_only_a_time_limit_are_not_planned_as_skipped(
     ]
 
 
+@pytest.mark.parametrize("now", [local(7), local(8, 1)], ids=["before it starts", "while it runs"])
+def test_a_job_with_only_a_time_limit_has_its_own_later_runs_planned(now):
+    """Note 6.3: the plan does not skip a later run of a job only because an earlier run of the
+    same job has no length to go on, even when that run is planned to end at its time limit."""
+    w = World(job("vendor", start=every("15m", start="08:00"), too_long_s=3600), start=local(7))
+    w.to(now)
+    items = forecast.plan(w.state, now, local(10), LA, {"vendor": None})
+    assert [i for i in items if i.state == "skipped"] == []
+    planned = {i.due: (i.state, i.start, i.note) for i in items if i.due and i.due > local(8)}
+    for due in (local(8, 15), local(8, 30), local(8, 45), local(9, 15)):
+        assert planned[due] == ("planned", due, "no estimate yet")
+
+
 def test_a_real_try_with_no_usual_length_past_its_limit_is_not_longer_than_usual():
     w = World(job("a", start=at("08:00"), too_long_s=3600), start=local(7))
     w.to(local(9, 30))
