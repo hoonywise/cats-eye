@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from cats_eye import cli, db, keeper, paths, proc, store
+from cats_eye import cli, db, keeper, mail, paths, proc, store
 from cats_eye.clock import FakeClock, utc
 
 NOW = utc(2026, 12, 8, 16)
@@ -579,3 +579,60 @@ def _close_logs():
     for handler in list(logging.getLogger("cats_eye.keeper").handlers):
         handler.close()
         logging.getLogger("cats_eye.keeper").removeHandler(handler)
+
+
+# ------------------------------------------------ an alert that could not be sent is tried again
+
+
+def advance(clk: FakeClock):
+    return lambda seconds: clk.advance(seconds=int(seconds))
+
+
+def test_a_keeper_alert_that_could_not_be_sent_is_tried_on_the_next_pass(home: Path):
+    clk = FakeClock(NOW)
+    sent: list[str] = []
+    mail_is_up = False
+
+    def send(conn: sqlite3.Connection, subject: str, body: str) -> None:
+        if not mail_is_up:  # the network is not up yet, just after the restart
+            raise mail.SendFailed("could not connect to the mail server (OSError)")
+        sent.append(subject)
+
+    def a_pass() -> None:
+        dashboard_running(home, clk.now())
+        keeper.run(home, clk, spawn=started(home, clk, beats=False), sleep=advance(clk), send=send)
+
+    a_pass()
+    with closing(db.connect(home)) as conn:
+        assert store.get_setting(conn, keeper.ALERTED) is None
+    assert sent == []
+    mail_is_up = True
+    clk.advance(minutes=5)
+    a_pass()
+    assert sent == ["cats-eye: the scheduler did not start"]
+    clk.advance(minutes=5)
+    a_pass()
+    assert sent == ["cats-eye: the scheduler did not start"]
+
+
+def test_a_different_keeper_problem_is_emailed_again(home: Path):
+    clk = FakeClock(NOW)
+    sent: list[str] = []
+
+    def send(conn: sqlite3.Connection, subject: str, body: str) -> None:
+        sent.append(subject)
+
+    dashboard_running(home, clk.now())
+    keeper.run(home, clk, spawn=started(home, clk, beats=False), sleep=advance(clk), send=send)
+    clk.advance(minutes=5)
+    dashboard_running(home, clk.now())
+    held = proc.Lock.acquire(paths.lock_file(home))
+    assert held is not None
+    try:  # now a scheduler holds the lock and does not answer
+        keeper.run(home, clk, spawn=started(home, clk), sleep=advance(clk), send=send)
+    finally:
+        held.release()
+    assert sent == [
+        "cats-eye: the scheduler did not start",
+        "cats-eye: the scheduler is running but not responding",
+    ]

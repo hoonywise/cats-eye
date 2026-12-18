@@ -135,13 +135,12 @@ These are the minor findings that each stage 1 pull request's CrossCheck review 
 
 The list was kept only in the plan's scratch folder, and branch clean-up cleared it. It was recovered on 2026-12-17 from the record of the session that built stage 1.
 
-### PR #1: base and keep-alive (31)
+### PR #1: base and keep-alive (30)
 
 - #8 `docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:1902`: The plan commits schedule state before recording or carrying out its effects, so effects can be lost permanently.
 - #9 `docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:1306`: A run is declared interrupted from the runner's stale heartbeat alone. Nothing ends the job's process tree, and the runner keeps no kill-on-close handle. When a runner dies or stalls while the job lives, the job keeps running after cats-eye has released its shared things or started it again.
 - #10 `src/cats_eye/setup_cmd.py:20`: Data folder is wrapped in plain double quotes inside the task's -Argument string. A folder ending in a backslash, such as a drive root, breaks the command line.
 - #15 `docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:1907`: The scheduler sends pending mail synchronously in its scheduling loop.
-- #18 `docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:2263`: A failed keeper alert is discarded instead of being retained for retry.
 - #19 `src/cats_eye/doctor.py:143`: The data-folder check is a substring test, so a task that points at a different folder whose name starts with this one is reported as using this data folder
 - #20 `src/cats_eye/setup_cmd.py:43`: On non-Windows, `setup` drops the chosen data folder (and does not quote the Python path), so the command it tells you to run uses a different folder
 - #25 `src/cats_eye/keeper.py:62`: Keeper reports 'running but not responding' when it meets a scheduler that has just started [same root cause also at: docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:2269]
@@ -224,7 +223,7 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #51 `tests/test_runner.py:89`: Opening a connection, get_run and closing is repeated inline; the `stored` helper is defined later and not used here
 - #52 `tests/test_scheduler.py:336`: The keyring-null env dict is built twice; test_two_schedulers_at_once repeats scheduler_process's env
 
-### PR #4: watching itself (13)
+### PR #4: watching itself (12)
 
 - #1 `src/cats_eye/scheduler.py:316`: A start whose first tick cannot decide saves its own heartbeat before the downtime is told, so a restart or crash before the rules recover loses the earlier outage for good [same root cause also at: src/cats_eye/scheduler.py:471]
 - #3 `src/cats_eye/scheduler.py:355`: `_lived_through_gap` leaves `self._back_at` stale when a gap occurs while an earlier downtime has not yet been reported.
@@ -233,7 +232,6 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #12 `src/cats_eye/scheduler.py:893`: Scheduler.__init__ cancels every pending shutdown request, including one made for the scheduler that is just starting. [same root cause also at: src/cats_eye/scheduler.py:256]
 - #14 `src/cats_eye/keeper.py:86`: The keeper judges the scheduler 'not responding' from a heartbeat that the scheduler's slow mail step can leave stale, and then emails it.
 - #15 `src/cats_eye/runner.py:195`: Time limit moved from wall clock to time.monotonic, which on macOS/Linux stops while the PC sleeps
-- #16 `src/cats_eye/keeper.py:574`: The keeper emails only once per episode, so a problem that changes kind is never emailed and the first email may be the only one. [same root cause also at: src/cats_eye/keeper.py:144]
 - #17 `src/cats_eye/proc.py:120`: A Windows command can spawn descendants before it is assigned to its job object.
 - #21 `src/cats_eye/cli.py:226`: _keep_alive_works re-implements a freshness test of the keeper heartbeat with its own KEEPER_SEEN_WITHIN, separate from doctor's KEEPER_SILENT_S and scheduler's KEEPALIVE_QUIET_S
 - #22 `src/cats_eye/keeper.py:584`: keeper._note re-implements alerts._reason's safe-error test (isinstance NotSetUp|SendFailed|Unavailable) instead of sharing it

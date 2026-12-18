@@ -774,7 +774,7 @@ def test_a_healthy_keeper_pass_clears_both_settings(home):
     conn.close()
 
 
-def test_the_keepers_email_failing_does_not_raise_and_is_not_retried(home):
+def test_the_keepers_email_failing_does_not_raise_and_is_tried_again_next_pass(home):
     clk = FakeClock(local(8))
     tried: list[str] = []
 
@@ -788,9 +788,9 @@ def test_the_keepers_email_failing_does_not_raise_and_is_not_retried(home):
             home, clk, spawn=started(home, clk, beats=False), sleep=advance(clk), send=failing
         )
         assert code == 0
-    assert tried == ["cats-eye: the scheduler did not start"]
+    assert tried == ["cats-eye: the scheduler did not start"] * 2
     log = log_of(home, "keeper")
-    assert log.count("could not connect to the mail server (OSError)") == 1
+    assert log.count("could not connect to the mail server (OSError)") == 2
     assert "Traceback" not in log
 
 
