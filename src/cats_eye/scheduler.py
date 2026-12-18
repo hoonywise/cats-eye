@@ -92,7 +92,7 @@ LOCK_TRY_EVERY_S = 0.2
 # the end of the last tick, so a tick that is slow is never told as downtime.
 AWAKE_GAP = timedelta(seconds=10)
 MAIL_EVERY_S = 5  # the mail thread looks for alerts to send this often, besides each tick's wake
-MAIL_STOP_WAIT_S = 3  # how long stopping waits for the mail thread; a step in progress is left
+MAIL_STOP_WAIT_S = 3  # stopping waits this long for the mail thread's last pass and end
 REQUEST_FAILED = "cats-eye ran into an error while carrying it out; the scheduler log has details"
 NO_ZONE = (
     "The PC's time zone could not be read, so nothing can be scheduled. "
@@ -270,9 +270,14 @@ class _Mailer:
             return self._passes.wait_for(lambda: self._ended >= wanted, within_s)
 
     def stop(self, within_s: float) -> None:
-        """End the thread, waiting for it up to `within_s` seconds. A pass in progress is left
-        to finish or die with the process: its alert stays unsent, or sent but not marked, and
-        the next start sends it (one sent but not marked may then go out twice)."""
+        """End the thread after one last pass, so an alert the last tick recorded goes out now;
+        the pass and the end together wait up to `within_s` seconds. A pass still in progress
+        then is left to finish or die with the process: its alert stays unsent, or sent but not
+        marked, and the next start sends it (one sent but not marked may then go out twice)."""
+        if self._thread.is_alive() and not self._stopping.is_set():
+            began = time.monotonic()
+            self.wait(within_s)
+            within_s = max(0.0, within_s - (time.monotonic() - began))
         self._stopping.set()
         self._woken.set()
         self._thread.join(within_s)
@@ -369,9 +374,10 @@ class Scheduler:
         self._stopped_on_purpose = stopped is not None and stopped == self._last_alive
         try:
             self._gaps = _gaps_from(store.get_setting(self.conn, DOWNTIME))
-        except (ValueError, TypeError) as error:  # it must not stop the scheduler from starting
-            # Its text is not logged. The tick that tells the downtime clears it; one whose rules
-            # fail writes it again.
+        except (ValueError, TypeError, RecursionError) as error:
+            # It must not stop the scheduler from starting, nor must a value nested too deep for
+            # the JSON reader (RecursionError). Its text is not logged. The tick that tells the
+            # downtime clears it; one whose rules fail writes it again.
             self.log.warning(
                 "%s could not be read (%s): the downtime it kept is not told",
                 DOWNTIME,
@@ -1076,8 +1082,8 @@ class Scheduler:
         return "cannot read the probe", expected
 
     def close(self) -> None:
-        """Stop the mail thread, waiting for it at most MAIL_STOP_WAIT_S; end every check still
-        going; and close the database.
+        """Stop the mail thread after its last pass, waiting for both at most MAIL_STOP_WAIT_S;
+        end every check still going; and close the database.
 
         A scheduler that stops for a shutdown request removes its heartbeat, so the keep-alive's
         next pass sees no scheduler and starts one; it keeps the moment it stopped in
@@ -1085,7 +1091,10 @@ class Scheduler:
         by a signal keeps its heartbeat."""
         self._mailer.stop(MAIL_STOP_WAIT_S)
         for going in self._checks.values():
-            going.child.kill_tree()
+            # One that ended was collected by the thread watching it (`proc.Child`), so its number
+            # may be another process's by now: as when a tick reads it, it is left alone.
+            if going.child.ended() is None:
+                going.child.kill_tree()
         self._checks.clear()
         if self.shutdown_asked:
             with self._step("remove the heartbeat"), db.transaction(self.conn):

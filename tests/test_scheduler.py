@@ -27,6 +27,7 @@ from tests.builders import LA, WED, after, at, job, local
 from tests.conftest import FakeKeyring
 from tests.helpers import (
     OWN_PASSWORD_VALUE,
+    FakeSMTP,
     SlowSMTP,
     WatchedClock,
     at_now,
@@ -126,16 +127,19 @@ def recording_spawn(started: list[int]):
 
 class PretendCheck:
     """A pretend clock's stand-in for a check's process (`proc.Child`), which the test ends:
-    `end` is its exit code and the moment it ended, None while it is going."""
+    `end` is its exit code and the moment it ended, None while it is going; `killed` counts the
+    calls to end it."""
 
     def __init__(self) -> None:
         self.end: tuple[int, datetime] | None = None
+        self.killed = 0
 
     def ended(self) -> tuple[int, datetime] | None:
         return self.end
 
     def kill_tree(self) -> None:
-        """There is no process to end."""
+        """There is no process to end: it is only counted."""
+        self.killed += 1
 
 
 def pretend_checks(monkeypatch: pytest.MonkeyPatch) -> list[PretendCheck]:
@@ -594,6 +598,24 @@ def test_closing_the_scheduler_ends_its_checks(home, tmp_path):
     ticking(s, pidfile.exists, seconds=10)
     s.close()
     wait_until(lambda: not is_alive(int(pidfile.read_text())), seconds=2)
+
+
+@pytest.mark.parametrize("ended", [False, True], ids=["going", "ended"])
+def test_closing_the_scheduler_ends_only_the_checks_still_going(home, monkeypatch, ended):
+    """A check that has ended was collected by the thread that watched it, so on a Mac its
+    process group's number may already be another process's: closing leaves it alone."""
+    clk = FakeClock(local(8))
+    checks = pretend_checks(monkeypatch)
+    ready = Check("ready", every_s=60, up_to_s=600)
+    s = scheduler_with(
+        home, job("a", command="x", start=at("08:00"), waits_for=ready), clock=clk, spawn=fake_spawn
+    )
+    s.tick()  # 8:00:00: asks the check
+    [check] = checks
+    if ended:
+        check.end = (1, local(8, 0, 1))  # ended, not yet read by a tick
+    s.close()
+    assert check.killed == (0 if ended else 1)
 
 
 def test_a_runner_that_cannot_be_started_fails_the_run(home):
@@ -1529,6 +1551,47 @@ def test_a_slow_mail_server_does_not_delay_a_start(home, fake_keyring, monkeypat
     assert server.calls == ["starttls", "login alerts@example.com", "send_message", "quit"]
     assert alerts.waiting(conn) == (0, None)
     conn.close()
+
+
+def test_an_alert_recorded_just_before_closing_is_sent_by_that_scheduler(
+    home, fake_keyring, monkeypatch
+):
+    """The last tick before a restart recorded an alert, and the mail thread had not looked yet
+    when the scheduler closed: closing lets it make one last pass, so the alert goes out now and
+    does not wait for the next scheduler."""
+    server = FakeSMTP()
+    monkeypatch.setattr("smtplib.SMTP", server.factory)
+    clk = FakeClock(local(8))
+    s = scheduler_with(home, clock=clk, spawn=fake_spawn)
+    save_mail_settings(home)
+    s.tick()
+    assert s.wait_for_mail(10)  # the thread has looked, and waits to be woken
+    conn = db.connect(home)
+    alerts.record(conn, "failed", None, "a", "cats-eye: A failed", "body", clk.now())
+    s.close()
+    assert server.calls == ["starttls", "login alerts@example.com", "send_message", "quit"]
+    assert alerts.waiting(conn) == (0, None)
+    conn.close()
+
+
+def test_closing_waits_no_longer_for_a_mail_server_that_does_not_answer(
+    home, fake_keyring, monkeypatch
+):
+    clk = WatchedClock(local(8))
+    server = SlowSMTP(clk, seconds=40)  # nobody moves the clock: it does not answer
+    monkeypatch.setattr("smtplib.SMTP", server.factory)
+    monkeypatch.setattr(scheduler, "MAIL_STOP_WAIT_S", 1)
+    s = scheduler_with(home, clock=clk, spawn=fake_spawn)
+    save_mail_settings(home)
+    conn = db.connect(home)
+    alerts.record(conn, "failed", None, "a", "cats-eye: A failed", "body", clk.now())
+    conn.close()
+    began = time.monotonic()
+    s.close()
+    assert time.monotonic() - began < 2  # the one bound, not one wait after another
+    assert server.began.is_set()
+    clk.advance(seconds=40)  # the server answers, so the thread it holds ends
+    wait_until(lambda: "quit" in server.calls)
 
 
 def test_a_request_that_breaks_the_rules_is_refused_and_the_others_go_on(home, monkeypatch):

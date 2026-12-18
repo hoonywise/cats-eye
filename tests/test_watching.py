@@ -542,6 +542,7 @@ def test_untold_downtime_survives_a_restart_after_a_tick_that_was_undone(home, m
         "7",
         '{"from": 1}',
         "null",
+        pytest.param("[" * 100_000 + "]" * 100_000, id="nested too deep"),  # RecursionError
     ],
 )
 def test_a_downtime_setting_that_cannot_be_read_does_not_stop_the_scheduler(home, kept):

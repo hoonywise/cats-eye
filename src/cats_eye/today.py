@@ -131,7 +131,7 @@ def header(
     refused = store.get_setting(conn, mail.REFUSED)
     if refused is not None:
         at = store.get_setting(conn, mail.REFUSED_AT)
-        when = f" at {show_time(from_text(at), tz)}" if at else ""
+        when = f" at {_moment(from_text(at), now, tz)}" if at else ""  # it may be days old
         lines.append(
             f"The mail server refused alerts to {refused}{when}. "
             "Check the address: python -m cats_eye mail set"
