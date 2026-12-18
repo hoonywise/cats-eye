@@ -2,11 +2,14 @@
 stop request and record the result, even if the scheduler has died meanwhile.
 
 The time limit is measured on a monotonic clock: the clock the moments are stored on moves in
-whole seconds and can be stepped by a time sync, and neither may cut a run short."""
+whole seconds and can be stepped by a time sync, and neither may cut a run short. That clock must
+also count time asleep, as a wall-clock limit does, so `_awake_clock` picks one that does on each
+system (Python's own `time.monotonic` stops while a Mac or Linux PC sleeps)."""
 
 import logging
 import os
 import sqlite3
+import sys
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime
@@ -21,6 +24,17 @@ RETRY_EVERY_S = 3.0
 GIVE_UP_AFTER_S = 300.0
 
 
+def _awake_clock() -> Callable[[], float]:
+    """A monotonic clock that keeps counting while the PC sleeps. Windows' `time.monotonic` does;
+    on macOS it stops, so `CLOCK_MONOTONIC` is read directly (it counts sleep there); on Linux
+    `CLOCK_BOOTTIME` counts it."""
+    if sys.platform == "darwin":
+        return lambda: time.clock_gettime(time.CLOCK_MONOTONIC)
+    if sys.platform == "linux":
+        return lambda: time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic
+
+
 def run(
     home: Path,
     run_id: int,
@@ -29,15 +43,16 @@ def run(
     poll_every: float = 1.0,
     beat_every: float = 5.0,
     sleep: Callable[[float], None] = time.sleep,
-    monotonic: Callable[[], float] = time.monotonic,
+    monotonic: Callable[[], float] | None = None,
 ) -> int:
     """Run the try the run is on. 0 when the result was recorded; 1 when there was nothing to
     run (no such run, not running, or a runner already took this try). `monotonic` gives the
-    seconds the time limit is measured in."""
+    seconds the time limit is measured in (default: a clock that counts time asleep)."""
     log = logs.setup(home, "runner")
     conn = db.connect(home)
+    watch = monotonic or _awake_clock()
     try:
-        return _run(home, conn, run_id, clock, poll_every, beat_every, sleep, monotonic, log)
+        return _run(home, conn, run_id, clock, poll_every, beat_every, sleep, watch, log)
     finally:
         conn.close()
 

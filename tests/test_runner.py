@@ -1,4 +1,5 @@
 import sqlite3
+import sys
 import threading
 import time
 from dataclasses import replace
@@ -488,6 +489,21 @@ def test_a_time_limit_is_measured_on_the_monotonic_clock_it_is_given(home):
     (one,) = tries_of(home, run_id)
     assert code == 0 and stored(home, run_id).state == "timed_out"
     assert one.result == "timed_out"
+
+
+def test_the_runner_measures_its_limit_with_a_clock_that_counts_sleep():
+    # Sleep cannot be simulated, so check which clock it reads on this system.
+    if sys.platform == "win32":
+        assert runner._awake_clock() is time.monotonic  # QueryPerformanceCounter counts sleep
+        return
+    if sys.platform == "darwin":  # time.monotonic stops while asleep there, CLOCK_MONOTONIC not
+        same = time.clock_gettime(time.CLOCK_MONOTONIC)
+    elif sys.platform == "linux":
+        same = time.clock_gettime(time.CLOCK_BOOTTIME)
+    else:
+        assert runner._awake_clock() is time.monotonic
+        return
+    assert abs(runner._awake_clock()() - same) < 1.0
 
 
 def test_a_timed_out_try_records_no_exit_code(home):
