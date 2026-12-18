@@ -2,6 +2,7 @@ import re
 import smtplib
 import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -21,7 +22,7 @@ from cats_eye import (
     store,
     stored_secrets,
 )
-from cats_eye.clock import FakeClock, utc
+from cats_eye.clock import FakeClock, to_text, utc
 from cats_eye.model import Check, SqlExport
 from tests.builders import World, after, job, local
 from tests.cli_helpers import saved
@@ -113,10 +114,20 @@ def test_the_first_run_on_a_fresh_folder(home: Path, fake_keyring) -> None:  # t
     assert fake_keyring.stored[("cats-eye", "probe")]  # it left a probe for the scheduler to read
 
 
+def saw_probe(conn, state: str, at) -> None:  # type: ignore[no-untyped-def]
+    """What the scheduler records after reading the probe that is saved now."""
+    store.set_setting(conn, "selfcheck.password_store", state)
+    store.set_setting(
+        conn, "selfcheck.password_store_probe", store.get_setting(conn, "probe.sha256")
+    )
+    store.set_setting(conn, "selfcheck.password_store_at", to_text(at))
+
+
 def test_it_reports_what_the_scheduler_recorded(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    doctor.checks(home, FakeClock(NOW))  # leaves a probe
     conn = db.connect(home)
     store.beat(conn, "scheduler", 7, utc(2026, 12, 8, 16))
-    store.set_setting(conn, "selfcheck.password_store", "ok")
+    saw_probe(conn, "ok", utc(2026, 12, 8, 15, 20))
     store.beat(conn, "keeper", 8, utc(2026, 12, 8, 15, 58))
     store.set_setting(conn, "keeper.mode", "stays")
     results = doctor.checks(
@@ -124,7 +135,7 @@ def test_it_reports_what_the_scheduler_recorded(home: Path, fake_keyring) -> Non
     )
     text = "\n".join(r.text for r in results)
     assert "Scheduler: running since Tue Dec 8, 8:00 AM" in text
-    assert "read by the scheduler: ok" in text
+    assert "read by the scheduler: ok, checked 40m ago" in text
     assert "Keep-alive: checked in 2m ago, and it stays running" in text
 
 
@@ -284,18 +295,21 @@ def test_a_password_store_that_cannot_be_used_is_a_plain_failure(
 def test_a_scheduler_that_could_not_read_the_password_store_is_not_reported_as_ok(
     home: Path, raising_keyring: RaisingKeyring
 ) -> None:
+    usable = FakeKeyring()
+    keyring.set_keyring(usable)
+    doctor.checks(home, FakeClock(NOW))  # leaves a probe, while the store can be used
+    keyring.set_keyring(raising_keyring)
     conn = db.connect(home)
-    store.set_setting(conn, "probe.sha256", "0" * 64)
     store.set_setting(conn, "selfcheck.password_store", "ok")  # from an earlier start by hand
     conn.close()
     sched = scheduler.Scheduler(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
     sched.tick()  # under Task Scheduler, where the store refuses it
     sched.close()
-    keyring.set_keyring(FakeKeyring())  # the owner runs doctor, where it can be read
+    keyring.set_keyring(usable)  # the owner runs doctor, where it can be read
     results = doctor.checks(home, FakeClock(NOW))
     (store_result,) = [r for r in results if r.text.startswith("Password store:")]
     assert store_result.level == "fail"
-    assert store_result.text.endswith("read by the scheduler: unavailable")
+    assert store_result.text.endswith("read by the scheduler: unavailable, checked 0s ago")
 
 
 def test_the_password_store_names_its_backend_and_waits_for_the_scheduler(  # type: ignore[no-untyped-def]
@@ -810,3 +824,64 @@ def test_doctor_warns_of_a_connection_whose_password_secret_gives_no_value(
             f"the file {missing} is not there",
         )
     ]
+
+
+def test_doctor_does_not_pass_off_an_old_probe_result_as_new(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    doctor.checks(home, FakeClock(NOW))
+    conn = db.connect(home)
+    saw_probe(conn, "ok", NOW - timedelta(hours=1))  # an hour ago, for the probe of that time
+    conn.close()
+    fake_keyring.stored.pop(("cats-eye", "probe"))  # the store lost it, so doctor writes a new one
+    (line,) = [
+        r for r in doctor.checks(home, FakeClock(NOW)) if r.text.startswith("Password store:")
+    ]
+    assert line.level == "warn"
+    assert "not yet for the probe left now" in line.text
+    assert "ok, was 1h ago" in line.text
+    assert "read by the scheduler: ok" not in line.text
+
+
+def test_a_probe_that_is_still_in_place_keeps_the_scheduler_answer_with_its_age(
+    home: Path, fake_keyring
+) -> None:  # type: ignore[no-untyped-def]
+    doctor.checks(home, FakeClock(NOW))
+    probe = fake_keyring.stored[("cats-eye", "probe")]
+    conn = db.connect(home)
+    saw_probe(conn, "ok", NOW - timedelta(minutes=25))
+    conn.close()
+    (line,) = [
+        r for r in doctor.checks(home, FakeClock(NOW)) if r.text.startswith("Password store:")
+    ]
+    assert fake_keyring.stored[("cats-eye", "probe")] == probe  # not replaced
+    assert line.level == "ok" and line.text.endswith("read by the scheduler: ok, checked 25m ago")
+
+
+def test_a_probe_and_its_hash_are_written_together(
+    home: Path, fake_keyring: FakeKeyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scheduler's check that falls after the new probe is in the password store but before
+    its hash is saved must not record "cannot read the probe"."""
+    doctor.checks(home, FakeClock(NOW))  # an earlier probe, with its hash
+    conn = db.connect(home)
+    store.set_setting(conn, "probe.sha256", "1" * 64)  # forces doctor to write a new probe
+    conn.close()
+    recorded: list[str | None] = []
+    real_set = fake_keyring.set_password
+
+    def set_password(service: str, username: str, password: str) -> None:
+        real_set(service, username, password)  # the new value is in, its hash is not yet
+        sched = scheduler.Scheduler(home, FakeClock(NOW), tz=ZoneInfo("America/Los_Angeles"))
+        sched.tick()  # its first tick runs the self-check
+        sched.close()
+        other = db.connect(home)
+        recorded.append(store.get_setting(other, "selfcheck.password_store"))
+        other.close()
+
+    monkeypatch.setattr(fake_keyring, "set_password", set_password)
+    doctor.checks(home, FakeClock(NOW))
+    assert recorded == [None]  # undecided: nothing recorded, so no false "cannot read the probe"
+    later = db.connect(home)
+    sched = scheduler.Scheduler(home, FakeClock(NOW + timedelta(hours=1)), tz=ZoneInfo("UTC"))
+    sched.tick()
+    sched.close()
+    assert store.get_setting(later, "selfcheck.password_store") == "ok"

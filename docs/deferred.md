@@ -134,7 +134,7 @@ These are the minor findings that each stage 1 pull request's CrossCheck review 
 
 The list was kept only in the plan's scratch folder, and branch clean-up cleared it. It was recovered on 2026-12-17 from the record of the session that built stage 1.
 
-### PR #1: base and keep-alive (29)
+### PR #1: base and keep-alive (27)
 
 - #8 `docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:1902`: The plan commits schedule state before recording or carrying out its effects, so effects can be lost permanently.
 - #9 `docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:1306`: A run is declared interrupted from the runner's stale heartbeat alone. Nothing ends the job's process tree, and the runner keeps no kill-on-close handle. When a runner dies or stalls while the job lives, the job keeps running after cats-eye has released its shared things or started it again.
@@ -142,8 +142,6 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #19 `src/cats_eye/doctor.py:143`: The data-folder check is a substring test, so a task that points at a different folder whose name starts with this one is reported as using this data folder
 - #20 `src/cats_eye/setup_cmd.py:43`: On non-Windows, `setup` drops the chosen data folder (and does not quote the Python path), so the command it tells you to run uses a different folder
 - #25 `src/cats_eye/keeper.py:62`: Keeper reports 'running but not responding' when it meets a scheduler that has just started [same root cause also at: docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:2269]
-- #26 `src/cats_eye/doctor.py:293`: doctor writes a new probe to the keyring and then stores its hash, with no ordering protection against the scheduler's self-check. [same root cause also at: src/cats_eye/doctor.py:252, src/cats_eye/doctor.py:235]
-- #27 `src/cats_eye/doctor.py:249`: Doctor reports an old scheduler password-store result as confirmation of a newly written probe.
 - #28 `src/cats_eye/doctor.py:241`: The Windows keep-alive check decodes schtasks /XML output using the OEM codepage, but the XML declares its own encoding. [same root cause also at: docs/superpowers/plans/2026-12-08-cats-eye-stage-1-engine.md:786]
 - #30 `src/cats_eye/proc.py:110`: The Windows command can start descendants before it is assigned to its job object.
 - #32 `src/cats_eye/logs.py:21`: setup() compares the new handler's file with `handler.baseFilename` using Path(...) == target, and the logger name is global per part, not per home. [same root cause also at: src/cats_eye/logs.py:24]

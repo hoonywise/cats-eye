@@ -306,6 +306,16 @@ class _CheckGoing:
     started_at: datetime
 
 
+PROBE_REPLACING = "probe.replacing"
+PROBE_REPLACING_STALE = timedelta(minutes=5)  # a mark `doctor` left when it died is ignored
+
+
+def _replacing(conn: sqlite3.Connection, now: datetime) -> bool:
+    """Whether `doctor` is replacing the probe right now."""
+    marked = store.get_setting(conn, PROBE_REPLACING)
+    return marked is not None and now - from_text(marked) < PROBE_REPLACING_STALE
+
+
 class Scheduler:
     def __init__(
         self,
@@ -1015,21 +1025,38 @@ class Scheduler:
         store.set_setting(self.conn, "selfcheck.at", to_text(now))
         key = getattr(self.tz, "key", None) or str(self.tz)
         store.set_setting(self.conn, "selfcheck.time_zone", key)
-        store.set_setting(self.conn, "selfcheck.password_store", self._password_store_state())
+        answer = self._password_store_state()
+        if answer is not None:  # None: `doctor` was in the middle of replacing the probe
+            state, probe = answer
+            with db.transaction(self.conn):
+                store.set_setting(self.conn, "selfcheck.password_store", state)
+                store.set_setting(self.conn, "selfcheck.password_store_probe", probe)
+                store.set_setting(self.conn, "selfcheck.password_store_at", to_text(now))
 
-    def _password_store_state(self) -> str:
-        """ok, no probe yet, cannot read the probe, or unavailable (any failure of the store:
-        `secrets.Unavailable`), so a store that fails never leaves an earlier "ok" standing."""
+    def _password_store_state(self) -> tuple[str, str] | None:
+        """(ok, no probe yet, cannot read the probe, or unavailable (any failure of the store:
+        `secrets.Unavailable`), so a store that fails never leaves an earlier "ok" standing;
+        and the hash of the probe it looked at). None when `doctor` was replacing the probe.
+
+        `doctor` marks the probe as being replaced, puts the new value in the password store,
+        then saves its hash and clears the mark in one write. The password store cannot be
+        used inside a database transaction, so the order is what keeps the two together: a
+        mismatch counts only when no mark was up and the hash stayed the same around the read."""
+        now = self.clock.now()
         expected = store.get_setting(self.conn, "probe.sha256")
+        if _replacing(self.conn, now):
+            return None
         if expected is None:
-            return "no probe yet"
+            return "no probe yet", ""
         try:
             value = secrets.get("probe")
         except secrets.Unavailable:
-            return "unavailable"
-        if value is None or hashlib.sha256(value.encode()).hexdigest() != expected:
-            return "cannot read the probe"
-        return "ok"
+            return "unavailable", expected
+        if value is not None and hashlib.sha256(value.encode()).hexdigest() == expected:
+            return "ok", expected
+        if _replacing(self.conn, now) or store.get_setting(self.conn, "probe.sha256") != expected:
+            return None
+        return "cannot read the probe", expected
 
     def close(self) -> None:
         """Stop the mail thread, waiting for it at most MAIL_STOP_WAIT_S; end every check still
