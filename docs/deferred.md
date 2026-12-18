@@ -173,10 +173,9 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #10 `src/cats_eye/jobsfile.py:470`: job_to_dict omits if_fails.wait when tries > 0 and retry_wait_s == 0, which from_dict rejects
 - #17 `src/cats_eye/rules.py:954`: HH:MM parsing re-implemented: _HHMM regex and _clock_time duplicate jobsfile's _TIME regex and clock_time
 
-### PR #3: running jobs (38)
+### PR #3: running jobs (37)
 
 - #2 `src/cats_eye/runner.py:55`: A runner can execute a reloaded job specification while holding the shared resources from the previous specification.
-- #10 `src/cats_eye/today.py:109`: `today` adds every plan item without keeping to the local day. When the scheduler has been down since an earlier day, the catch-up 'missed' runs from those days are listed as today's rows, showing only a time of day.
 - #11 `src/cats_eye/mail.py:112`: Partially refused SMTP deliveries are treated as fully successful.
 - #12 `src/cats_eye/cli.py:105`: `mail set` writes the password to the password store before the settings are saved, so a later database failure leaves the new password with the old settings. [same root cause also at: src/cats_eye/cli.py:95]
 - #13 `src/cats_eye/alerts.py:156`: A DB failure while marking an alert sent is not caught, so send_pending can raise after the mail was already sent

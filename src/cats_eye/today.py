@@ -211,7 +211,7 @@ def _shown(
     runs = {run.id: run for run in state.runs}
     for item in plan:
         job = name(item.job_key)
-        moment, row = _plan_row(item, job, tz)
+        moment, row = _plan_row(item, job, tz, day)
         run = None if item.run_id is None else runs.get(item.run_id)
         found.append(Entry(item.job_key, job, moment, row, run, item))
     return Shown(_in_order(found, now), plan_failed=False)
@@ -296,7 +296,9 @@ def _ended_row(run: Run, job: str, tz: tzinfo) -> tuple[datetime | None, Row]:
     return run.started_at, Row(span, job, run_words(run))
 
 
-def _plan_row(item: forecast.PlanItem, job: str, tz: tzinfo) -> tuple[datetime | None, Row]:
+def _plan_row(
+    item: forecast.PlanItem, job: str, tz: tzinfo, day: date
+) -> tuple[datetime | None, Row]:
     ends = f"ends about {show_time(item.end, tz)}" if item.end else ""
     match item.state:
         case RunState.RUNNING.value:
@@ -322,7 +324,18 @@ def _plan_row(item: forecast.PlanItem, job: str, tz: tzinfo) -> tuple[datetime |
         case _:  # it ends in the plan without starting
             words = WORDS[RunState(item.state)]
             what, moment = (f"{words}: {item.note}" if item.note else words), item.due
-    return moment, Row("" if moment is None else show_time(moment, tz), job, what)
+    return moment, Row("" if moment is None else _time_on(moment, day, tz), job, what)
+
+
+def _time_on(moment: datetime, day: date, tz: tzinfo) -> str:
+    """The time of day when `moment` falls on `day`; else with its day: "yesterday, 11:00 PM",
+    or the date as `show` writes it when it is older (or later)."""
+    local = times.local_day(moment, tz)
+    if local == day:
+        return show_time(moment, tz)
+    if local == day - timedelta(days=1):
+        return f"yesterday, {show_time(moment, tz)}"
+    return show(moment, tz)
 
 
 # ---------------------------------------------------------------- jobs list

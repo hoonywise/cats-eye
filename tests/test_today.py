@@ -1,4 +1,5 @@
 from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 
@@ -417,3 +418,22 @@ def test_a_connections_password_not_given_is_named_by_its_connection(home):
             f"when it last started (Tue Dec 8, 8:45 AM): {reason}.",
         )
     ]
+
+
+def _down_since_evening(home, *, days_down: int = 1):
+    """A nightly job at 11:00 PM, the scheduler last ticking at 10:00 PM, then down for a while."""
+    w = World(job("export", start=at("23:00")), start=local(22))
+    return saved(home, w), local(7, day=TUE + timedelta(days=days_down))
+
+
+def test_a_run_missed_yesterday_says_yesterday(home):
+    conn, morning_after = _down_since_evening(home)
+    rows = today.rows(conn, morning_after, LA)
+    assert today.Row("yesterday, 11:00 PM", "Export", "missed: cats-eye was not running") in rows
+    assert today.Row("11:00 PM", "Export", "planned, no estimate yet") in rows  # tonight's own run
+
+
+def test_a_run_missed_days_ago_says_its_date(home):
+    conn, later = _down_since_evening(home, days_down=3)
+    rows = today.rows(conn, later, LA)
+    assert today.Row("Tue Dec 8, 11:00 PM", "Export", "missed: cats-eye was not running") in rows

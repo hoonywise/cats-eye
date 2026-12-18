@@ -962,3 +962,12 @@ def test_the_secret_notice_is_on_the_home_page(home):
         "Report refresh did not get the kept copy of report-token when it last started "
         "(Tue Dec 8, 8:45 AM); it used the file."
     ) in doc["notices"]
+
+
+def test_a_run_missed_yesterday_says_yesterday_on_the_dashboard(home):
+    world = World(job("export", start=at("23:00")), start=local(22))
+    conn = saved(home, world)
+    doc = day.document(conn, local(7, day=WED), LA, boot="test")
+    (row,) = [r for r in doc["rows"] if r["key"] == "export"]
+    tips = [piece["tip"] for piece in row["pieces"]]
+    assert "Export, yesterday, 11:00 PM: missed: cats-eye was not running" in tips, tips
