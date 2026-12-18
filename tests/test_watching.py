@@ -615,6 +615,64 @@ def test_a_slow_tick_is_not_reported_as_downtime(home):
     assert beat is not None and beat.beat_at == local(8, 1, 5)  # it beat as the slow tick ended
 
 
+def test_runs_missed_while_the_pc_slept_inside_a_tick_are_told(home, monkeypatch):
+    clk = FakeClock(local(22, 59, 59))
+    s = scheduler_with(
+        home,
+        job("export", name="Nightly export", command="x", start=at("02:00"), if_missed_s=600),
+        clock=clk,
+        spawn=fake_spawn,
+    )
+    s.tick()
+    real = s._watch_clock
+    slept: list[datetime] = []
+
+    def falls_asleep(now: datetime) -> None:
+        real(now)
+        if not slept:  # the PC sleeps in the middle of this tick, not between two ticks
+            slept.append(now)
+            clk.set(local(7, day=WED))
+
+    monkeypatch.setattr(s, "_watch_clock", falls_asleep)
+    clk.advance(seconds=1)
+    s.tick()  # 11:00 PM, and it ends at 7:00 AM
+    clk.advance(seconds=1)
+    s.tick()  # 7:00:01: one second after the last tick ended, and the 2:00 run is missed
+    assert latest(home, "export").state is RunState.MISSED
+    assert alert_texts(home, "was_down") == [
+        (
+            "cats-eye was not running for 8h",
+            "cats-eye was not running from Tue Dec 8, 11:00 PM to Wed Dec 9, 7:00 AM.\n"
+            "Missed: Nightly export (due 2:00 AM)\n",
+        )
+    ]
+
+
+def test_the_tick_that_accepts_a_shutdown_does_not_beat_as_it_ends(home):
+    """`restart` takes a beat after the tick that accepted it for a scheduler still running
+    (`cli._still_running`), so that tick beats no more, however long its slow steps take."""
+    clk = FakeClock(local(7, 59, 57))
+    conn = db.connect(home)
+    answered: list[store.Heartbeat | None] = []
+
+    def slow_start(args, log) -> proc.Spawned:  # after the shutdown was saved as done
+        answered.append(store.heartbeat(conn, "scheduler"))  # what `restart` reads then
+        clk.advance(seconds=6)
+        return proc.Spawned(1, True)
+
+    s = scheduler_with(
+        home, job("build", command="x", start=at("08:00")), clock=clk, spawn=slow_start
+    )
+    s.tick()  # 7:59:57: it beats
+    asked = store.add_request(conn, Request("shutdown"), clk.now())
+    clk.set(local(8))  # 3 s later: no beat is due as the tick starts, and one is as it ends
+    s.tick()
+    assert s.shutdown_asked and store.request_result(conn, asked) == ("done", None)
+    beat = store.heartbeat(conn, "scheduler")
+    conn.close()
+    assert answered == [beat] and beat is not None and beat.beat_at == local(7, 59, 57)
+
+
 # ---------------------------------------------------------------- the keep-alive is watched
 
 

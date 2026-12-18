@@ -603,9 +603,11 @@ def _still_running(conn: sqlite3.Connection, before: store.Heartbeat | None) -> 
     a new scheduler starting at once cannot hide the stop. It is still running when the same
     process beats again after it answered, since one that stops never beats after the tick that
     accepted, or when it has done neither within STOP_WAIT_S: a scheduler that is stopping may
-    still be finishing that tick, whose mail alone can take 30 seconds a step. No lock is taken:
-    a new scheduler may be waiting for it. A wait longer than SAY_WAITING_AFTER_S is said, once,
-    so the command is not silent while it waits."""
+    still be finishing that tick, whose slow steps (starting runners, looking up a check's stored
+    secrets, ending a check's process tree) can each take seconds, and then closing, which waits
+    a few seconds for its mail thread. No lock is taken: a new scheduler may be waiting for it.
+    A wait longer than SAY_WAITING_AFTER_S is said, once, so the command is not silent while it
+    waits."""
     answered = store.heartbeat(conn, "scheduler")
     watched = before or answered
     if watched is None or answered is None or not _same_process(answered, watched):

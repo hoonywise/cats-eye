@@ -88,8 +88,9 @@ DOWNTIME = "scheduler.downtime"
 LOCK_WAIT_S = 5  # how long a starting scheduler, or the keeper, waits for a command's lock
 LOCK_TRY_EVERY_S = 0.2
 # A clock further than this from the start of the last tick means the PC slept or the clock was
-# set: runners get time to check in again before any is judged gone. Downtime is told only from
-# the end of the last tick, so a tick that is slow is never told as downtime.
+# set: runners get time to check in again before any is judged gone. Downtime is told from the
+# end of the last tick, so a tick that is slow is not told as downtime unless a run was missed
+# meanwhile (`Scheduler._decide`).
 AWAKE_GAP = timedelta(seconds=10)
 MAIL_EVERY_S = 5  # the mail thread looks for alerts to send this often, besides each tick's wake
 MAIL_STOP_WAIT_S = 3  # stopping waits this long for the mail thread's last pass and end
@@ -325,9 +326,11 @@ PROBE_REPLACING_STALE = timedelta(minutes=5)  # a mark `doctor` left when it die
 
 
 def _replacing(conn: sqlite3.Connection, now: datetime) -> bool:
-    """Whether `doctor` is replacing the probe right now."""
+    """Whether `doctor` is replacing the probe right now: its mark is less than
+    PROBE_REPLACING_STALE from now, before or after. One further ahead was left before the clock
+    was set back, so it says nothing about now."""
     marked = store.get_setting(conn, PROBE_REPLACING)
-    return marked is not None and now - from_text(marked) < PROBE_REPLACING_STALE
+    return marked is not None and abs(now - from_text(marked)) < PROBE_REPLACING_STALE
 
 
 class Scheduler:
@@ -407,9 +410,13 @@ class Scheduler:
 
         A sleep or a clock change is looked for from the start of the last tick, so one that came
         in the middle of a tick is still seen: runners get their time to check in again, and the
-        clean-up waits after a jump. Downtime is told only from the end of the last tick, so a
-        tick that is slow (a check's stored secrets looked up, a runner slow to start) is not
-        told as downtime. The heartbeat is written as the tick ends too, when one is due."""
+        clean-up waits after a jump. Downtime is told from the end of the last tick, so a tick
+        that is slow (a check's stored secrets looked up, a runner slow to start) is not told as
+        downtime; but a tick whose rules make runs missed with no downtime to tell them under
+        tells the time from the start of the last tick (`_decide`), so the runs missed in a sleep
+        that began inside a tick are told. The heartbeat is written as the tick ends too, when
+        one is due, but not by a tick that accepted a shutdown: `restart` takes a beat after it
+        for a scheduler that is still running (`cli._still_running`)."""
         now = self.clock.now()
         began, ended = self._last_tick_began, self._last_tick_ended
         if began is None or abs(now - began) > AWAKE_GAP:
@@ -438,7 +445,7 @@ class Scheduler:
         work: list[StartTry | AskCheck] = []
         failure: Exception | None = None
         try:
-            work, failure = self._decide(now)
+            work, failure = self._decide(now, began)
         except Exception as error:  # rolled back: nothing of this tick is carried out
             failure = error
         with self._step("write the heartbeat"):
@@ -468,7 +475,7 @@ class Scheduler:
             self._clean_up(now)
         ended = self.clock.now()
         with self._step("write the heartbeat as the tick ends"):
-            if self._beat_due(ended):
+            if not self.shutdown_asked and self._beat_due(ended):
                 self._beat(ended)
         self._last_tick_ended = ended
 
@@ -500,7 +507,9 @@ class Scheduler:
 
     # ------------------------------------------------------------ the rules and the requests
 
-    def _decide(self, now: datetime) -> tuple[list[StartTry | AskCheck], Exception | None]:
+    def _decide(
+        self, now: datetime, last_began: datetime | None = None
+    ) -> tuple[list[StartTry | AskCheck], Exception | None]:
         """In one transaction: the rules, then each pending request, oldest first, each read
         against the state the rules settled after the one before; the state saved, with the job
         each run given its turn took it with (`_turns_taken`), so no runner reads a running run
@@ -511,7 +520,9 @@ class Scheduler:
         it at a tick whose rules did not fail (`_record_downtime`), clearing `scheduler.downtime`
         with the alert, so no later start tells it again. At a tick whose rules fail, the gaps
         not saved yet are saved in that setting. An accepted shutdown request ends the loop once
-        this is saved.
+        this is saved. A run missed is one cats-eye was not running for: when this tick makes
+        one with no downtime to tell, the time from `last_began`, the start of the last tick, to
+        now is downtime too (the PC slept, or the clock jumped, inside that tick).
 
         The scheduler's heartbeat is saved in the same transaction, every BEAT_EVERY_S and always
         at the tick that tells the downtime and clears `stopped_at`. The next start learns when
@@ -541,6 +552,15 @@ class Scheduler:
                     turns |= _turns_taken(state, made)
                     failure = failure or failed
             ids = store.save_state(self.conn, before, state, now)
+            if (
+                not self._gaps
+                and last_began is not None
+                and last_began < now
+                and any(run.state is RunState.MISSED for run in state.runs if run.id in ids)
+            ):
+                # Kept even if this transaction rolls back: `_beat` saves it with the heartbeat.
+                self._gaps.append(_Gap(last_began, now, False))
+                self._gaps_saved = False
             unsaved = self._unsaved(state, ids)
             for run_id, job in turns.items():
                 if run_id not in unsaved:

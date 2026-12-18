@@ -959,3 +959,18 @@ def test_a_probe_and_its_hash_are_written_together(
     sched.tick()
     sched.close()
     assert store.get_setting(later, "selfcheck.password_store") == "ok"
+
+
+def test_a_probe_mark_dated_ahead_does_not_hold_the_scheduler_back(
+    home: Path, fake_keyring: FakeKeyring
+) -> None:
+    """A mark left by a doctor that died, dated ahead once the clock was set back, is as stale
+    as one left 5 minutes ago: the scheduler still answers for the password store."""
+    doctor.checks(home, FakeClock(NOW))  # a probe, with its hash
+    conn = db.connect(home)
+    store.set_setting(conn, scheduler.PROBE_REPLACING, to_text(NOW + timedelta(hours=2)))
+    sched = scheduler.Scheduler(home, FakeClock(NOW), tz=ZoneInfo("UTC"))
+    sched.tick()  # its first tick runs the self-check
+    sched.close()
+    assert store.get_setting(conn, "selfcheck.password_store") == "ok"
+    conn.close()
