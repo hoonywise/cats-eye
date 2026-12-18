@@ -32,6 +32,8 @@ Found while fixing the stage 1 findings: by the review of each fix, by the final
 - A starting scheduler cancels only the shutdown requests made before it took its lock (`src/cats_eye/scheduler.py:401`, `src/cats_eye/store.py:571-580`). A stale request made in the same second, or one dated ahead because the clock was set back since, is kept and stops the new scheduler at its first tick. (From CrossCheck on PR #20, #10.)
 - `keeper.alerted` now holds the problem that was emailed, where the older version kept a time (`src/cats_eye/keeper.py:224`, `:238`). A value the older version wrote matches no problem, so a problem standing across the upgrade is emailed once more. (From CrossCheck on PR #20, #13.)
 - `keeper.alerted` is set only once the email is sent (`src/cats_eye/keeper.py:230-238`), so an email that keeps failing is tried again at every 5-minute pass, and each try can wait on a mail server that does not answer. (From CrossCheck on PR #20, #15.)
+- When a tick's rules mark a run missed and no downtime is waiting to be told, the time since the last tick began is told as "cats-eye was not running" (`src/cats_eye/scheduler.py:554-565`). When nothing slept, that makes up a short period: a tick slower than a job's catch-up window, the first tick after the rules recover from failing, or the first tick after rolled-back ticks. The missed run is still told. Also, if the tick right after a sleep inside a tick rolls back before that point (for example the state cannot be read from a locked database), the long period is lost and the next tick tells about a one-second one. (From the review of the fix for CrossCheck #2 on PR #20.)
+- The tick that slept still writes its closing heartbeat at the wake moment, before the gap inside it is known (`src/cats_eye/scheduler.py:476-480`). If the scheduler dies in the second before the next tick, the restart tells the miss under the wrong period (it is still told). Fix idea: skip that beat when the tick itself took longer than `AWAKE_GAP`. (From the same review.)
 
 ### The plan, the timeline and `today`
 
@@ -40,6 +42,7 @@ Found while fixing the stage 1 findings: by the review of each fix, by the final
 - `today`'s "ends about 1:10 AM" gives no day for an end after midnight, so it can read as earlier today (`src/cats_eye/today.py:359`). (Review of the fix for stage 1 PR#3 #10.)
 - On the dashboard, a run missed yesterday is drawn at the left edge of today's timeline, and its label says only "missed: cats-eye was not running". Its day is in its tooltip alone (`src/cats_eye/dashboard/day.py:229-244`). (Review of the fix for stage 1 PR#3 #10.)
 - `store.runs_ended_between` filters on `runs.ended_at`, which has no index (`src/cats_eye/store.py:459-465`). The dashboard's today page and `today` run it at each refresh, over every run kept (90 days). (From CrossCheck on PR #20, #37.)
+- Carried runs are ordered by `ended_at` (whole seconds), then id (`src/cats_eye/today.py:164-165`, `src/cats_eye/store.py:462`), so a "still busy" skip and the busy run's failure ending in the same second can hide the failure from today's eye and notices. Rare. (From the review of the fix for CrossCheck #4 on PR #20.)
 
 ### Mail and alerts
 
@@ -67,6 +70,7 @@ Found while fixing the stage 1 findings: by the review of each fix, by the final
 
 - If the thread that watches a check cannot be started (`src/cats_eye/proc.py:454-455`), the error goes up after the check has started, and nothing holds the check: on a Mac it runs on with no time limit. On Windows, letting it go ends it through its job. It needs a process that cannot start one more thread. (Review of the fix for stage 1 PR#3 #8.)
 - If Windows refuses the kill-on-close limit (`SetInformationJobObject`, `src/cats_eye/proc.py:227-233`), the job object is kept without it and nothing is logged. Stop and the time limit still end the whole tree, but programs left at a normal end, and a command whose runner dies, are not ended. (Review of the fix for stage 1 PR#1 #9.)
+- A thread that something else had also suspended counts as resumed after one `ResumeThread` (its count was 2 or more), though it is still suspended (`src/cats_eye/proc.py:263-266`, `:272-282`). Unlikely. (From the same review.)
 - On a Mac, `Child.poll()` asks the process again while the thread `_note_end` waits in `popen.wait()` (`src/cats_eye/proc.py:462-464`, `:471-473`), so it can say None for a command that has ended until that thread has collected it. (From CrossCheck on PR #20, #24.)
 - A SQL export or check whose kept job copy cannot be read says "run N is not a SQL export" or "run N has no query to ask", not that its job cannot be read as the runner's log does (`src/cats_eye/sql.py:228-230`, `:275-278`, `:320`). `tests/test_sql.py:323` pins the export's sentence. Nearly unreachable: the scheduler writes the copy itself. (Review of the fix for stage 1 PR#3 #2; CrossCheck on PR #20, #22.)
 
@@ -102,6 +106,7 @@ Found while fixing the stage 1 findings: by the review of each fix, by the final
 - No test checks the start moment the dashboard writes with its heartbeats (`src/cats_eye/dashboard/process.py:151`, `:230`). The scheduler's and the keep-alive's are tested. (Review of the fix for stage 1 PR#1 #42.)
 - No test for a job turned off between its run's turn and the end of its try. The try is judged by the job it started with, while off, tries and the wait come from the job as it is now (`src/cats_eye/runner.py:411-415`). (Review of the fix for stage 1 PR#3 #2.)
 - No test for `CreateToolhelp32Snapshot` or `OpenThread` failing while a command is let run (`src/cats_eye/proc.py:245-247`, `:275-277`). The `Thread32First` and `ResumeThread` failures are tested. (Review of the fix for stage 1 PR#1 #30.)
+- `test_kill_tree_ends_the_grandchild_too` (every platform) waits for its pidfile outside `try`/`finally`, so a failure there can leave a grandchild running (`tests/test_proc.py:75-87`). (From the same review.)
 
 ## PR #18: the Off switch (2026-12-17)
 
