@@ -72,9 +72,9 @@
   - `test_a_keepalive_beat_dated_ahead_counts_as_silent`: a keeper beat 3 h ahead of now. `restart` is refused as for a silent keep-alive; the scheduler records the keep-alive problem after the quiet limit; doctor fails the keep-alive line and says the beat is in the future.
   - `test_a_run_beat_dated_ahead_is_interrupted`: a running run whose last beat is 30 min ahead of now becomes interrupted once the heartbeat limit has passed, as one with an old beat does.
   - `test_a_runner_beats_after_the_clock_is_set_back`: a live runner whose clock now reads earlier than its last beat still writes a beat, so it is not taken for dead.
-  - `test_restart_and_doctor_agree_on_a_quiet_keep_alive`: a keeper beat 12 min old: `restart` is allowed and doctor's line is ok. 25 min old: `restart` is refused and doctor fails.
+  - `test_restart_and_doctor_agree_on_a_quiet_keep_alive` (revised by ruling R6b): a keeper beat 5 min old: `restart` is allowed and doctor's line is ok. 12 min old: `restart` is refused, and doctor's line is a warning that says `restart` will be refused until the keep-alive checks in again. 25 min old: `restart` is refused and doctor fails.
 - [ ] **Step 2:** Run. Expected: FAIL.
-- [ ] **Step 3: Fix.** Every keep-alive and run heartbeat test is two-sided, as `scheduler.heartbeat_is_fresh` already is (`abs`). The runner writes its beat whatever its last beat's time. One limit for keep-alive silence, 20 minutes (the main design, section 7), defined once and used by `cli`, `doctor` and `scheduler`.
+- [ ] **Step 3: Fix.** Every keep-alive and run heartbeat test is two-sided, as `scheduler.heartbeat_is_fresh` already is (`abs`). The runner writes its beat whatever its last beat's time. Two limits, each defined once in `scheduler.py` and used everywhere it applies: keep-alive silence that is alerted and fails doctor, 20 minutes (the main design, section 7); and the silence after which `restart` is refused (two missed keep-alive passes) and doctor warns, 10 minutes.
 - [ ] **Step 4:** Run, PASS; four checks; commit.
 
 ### Task 4c: A move to the moment a job was turned on is not lost
