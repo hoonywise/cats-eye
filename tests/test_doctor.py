@@ -89,6 +89,47 @@ def test_what_is_wrong_with_the_task(change: dict[str, str], level: str, words: 
     assert any(r.level == level and words in r.text for r in results)
 
 
+def test_a_task_for_a_folder_that_starts_with_this_one_is_not_this_folder() -> None:
+    xml = task_xml(arguments=r'-m cats_eye --home "C:\cats-eye-test" keeper')
+    results = doctor.check_task(xml, r"C:\cats\.venv\Scripts\python.exe", Path(r"C:\cats-eye"))
+    assert any(r.level == "warn" and "C:\\cats-eye" in r.text for r in results)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        r'-m cats_eye --home "C:\My Data\cats-eye" keeper',
+        r"-m cats_eye --home C:\My-Data\cats-eye keeper",
+        r'-m cats_eye --home "c:/my-data/CATS-EYE\\" keeper',
+        r'-m cats_eye --home="C:\My-Data\cats-eye" keeper',
+    ],
+)
+def test_the_task_folder_is_read_the_way_windows_splits_a_command_line(arguments: str) -> None:
+    home = Path(r"C:\My Data\cats-eye" if "My Data" in arguments else r"C:\My-Data\cats-eye")
+    results = doctor.check_task(task_xml(arguments=arguments), ARGS[0], home)
+    assert set(levels(results)) == {"ok"}
+
+
+@pytest.mark.parametrize("arguments", [r'--home "E:\\" keeper', r'--home "E:\" keeper'])
+def test_a_drive_root_is_matched_in_the_old_and_the_correct_quoting(arguments: str) -> None:
+    results = doctor.check_task(task_xml(arguments=arguments), ARGS[0], Path("E:\\"))
+    assert set(levels(results)) == {"ok"}
+
+
+@pytest.mark.parametrize(
+    "line, expected",
+    [
+        (r'a "b c" d', ["a", "b c", "d"]),
+        (r'"C:\x y\\" z', ["C:\\x y\\", "z"]),
+        (r'"C:\x y\" z', ['C:\\x y" z']),
+        (r"C:\x\y  z", [r"C:\x\y", "z"]),
+        (r'a""b', ["ab"]),
+    ],
+)
+def test_the_splitter_follows_the_windows_rules(line: str, expected: list[str]) -> None:
+    assert doctor.split_windows_command_line(line) == expected
+
+
 def test_the_command_is_compared_without_regard_to_letter_case() -> None:
     results = doctor.check_task(task_xml(command=r"c:\CATS\.venv\scripts\PYTHON.exe"), *ARGS)
     assert set(levels(results)) == {"ok"}

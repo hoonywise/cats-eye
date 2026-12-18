@@ -168,11 +168,78 @@ def check_task(xml: str | None, python: str, home: Path) -> list[Result]:
         )
 
     arguments = text_of("Actions/Exec/Arguments") or ""
-    if str(home).casefold() in arguments.casefold():
+    if _same_folder(_home_argument(arguments), str(home)):
         results.append(_ok(f"{label}: the task uses this data folder"))
     else:
         results.append(_warn(f"{label}: the task's arguments do not name the data folder {home}"))
     return results
+
+
+def split_windows_command_line(line: str) -> list[str]:
+    """Split a command line the way Windows (CommandLineToArgvW) does: double quotes group,
+    2n backslashes before a quote are n backslashes and the quote groups, 2n+1 are n backslashes
+    and a literal quote, backslashes elsewhere are literal."""
+    args: list[str] = []
+    current: list[str] = []
+    started = in_quotes = False
+    i = 0
+    while i < len(line):
+        char = line[i]
+        if char == "\\":
+            count = 0
+            while i < len(line) and line[i] == "\\":
+                count += 1
+                i += 1
+            started = True
+            if i < len(line) and line[i] == '"':
+                current.append("\\" * (count // 2))
+                if count % 2:
+                    current.append('"')
+                    i += 1
+            else:
+                current.append("\\" * count)
+            continue
+        if char == '"':
+            in_quotes = not in_quotes
+            started = True
+        elif char in " \t" and not in_quotes:
+            if started:
+                args.append("".join(current))
+                current, started = [], False
+        else:
+            current.append(char)
+            started = True
+        i += 1
+    if started:
+        args.append("".join(current))
+    return args
+
+
+def _home_argument(arguments: str) -> str | None:
+    """The value of --home in the task's arguments, or None when there is none."""
+    parts = split_windows_command_line(arguments)
+    for index, part in enumerate(parts):
+        if part == "--home" and index + 1 < len(parts):
+            value = parts[index + 1]
+        elif part.startswith("--home="):
+            value = part[len("--home=") :]
+        else:
+            continue
+        # A folder ending in a backslash, quoted as "E:\", swallows the closing quote and the
+        # words after it; what comes before the first quote is the folder.
+        return value.split('"')[0]
+    return None
+
+
+def _same_folder(found: str | None, home: str) -> bool:
+    """Whole paths, ignoring case, slash direction and a trailing backslash."""
+    if found is None:
+        return False
+
+    def normal(path: str) -> str:
+        return path.replace("/", "\\").rstrip("\\").casefold()
+
+    return normal(found) == normal(home)
 
 
 def _python() -> list[Result]:
