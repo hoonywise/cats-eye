@@ -65,6 +65,8 @@ CREATE TABLE secret_uses (job_key TEXT NOT NULL, env_name TEXT NOT NULL, secret 
     # 5: the database connections. `spec` is the definition as JSON; a password is never in it,
     # only the name of a stored secret.
     "CREATE TABLE connections (name TEXT PRIMARY KEY, spec TEXT NOT NULL);",
+    # 6: when an alert's last error happened, so the newest error can be told.
+    "ALTER TABLE alerts ADD COLUMN error_at TEXT;",
 )
 SCHEMA_VERSION = len(_STEPS)
 

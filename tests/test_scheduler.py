@@ -1015,11 +1015,11 @@ def test_alerts_are_sent_outside_the_ticks_transaction(home, monkeypatch):
     asked = ask(home, Request("on", "a"), clk.now())
     in_transaction: list[bool] = []
 
-    def failing(conn, now, **kwargs):
+    def failing(self, conn, now, **kwargs):
         in_transaction.append(conn.in_transaction)
         raise RuntimeError("sending broke")
 
-    monkeypatch.setattr(alerts, "send_pending", failing)
+    monkeypatch.setattr(alerts.Outbox, "send_pending", failing)
     s.tick()
     assert in_transaction == [False]
     assert state_of(home, "a") == "running" and answer(home, asked) == ("done", None)
@@ -1439,9 +1439,11 @@ def test_mail_that_fails_slowly_costs_one_try_every_five_minutes(home, monkeypat
         clk.advance(seconds=30)  # a mail server whose packets are dropped: the 30 s timeout
         raise TimeoutError("timed out")
 
-    real = alerts.send_pending
+    real = alerts.Outbox.send_pending
     monkeypatch.setattr(
-        alerts, "send_pending", lambda c, now, **kw: real(c, now, send=dropped, **kw)
+        alerts.Outbox,
+        "send_pending",
+        lambda self, c, now, **kw: real(self, c, now, send=dropped, **kw),
     )
     s.tick()
     assert tried == ["subject 0"]

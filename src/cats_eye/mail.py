@@ -1,6 +1,7 @@
 """Mail settings and sending. The password lives only in the password store, under the name
 `mail`: it is never in the database, a log line, an error text or anything printed."""
 
+import logging
 import re
 import smtplib
 import sqlite3
@@ -13,6 +14,8 @@ from typing import Any
 
 from cats_eye import db, secrets, store
 from cats_eye.clock import to_text
+
+_log = logging.getLogger("cats_eye.scheduler")  # sending is done by the scheduler
 
 PASSWORD_NAME = "mail"
 REFUSED = "mail.refused"  # the addresses a server refused while taking others; unset when none
@@ -244,9 +247,14 @@ def _send_saved(
     if settings is None or not password:
         raise NotSetUp("mail is not set up")
     refused = send(settings, password, subject, body, smtp=smtp)
-    with db.transaction(conn):
-        store.set_setting(conn, REFUSED, refused_words(refused) if refused else None)
-        store.set_setting(conn, REFUSED_AT, to_text(datetime.now(UTC)) if refused else None)
+    try:
+        with db.transaction(conn):
+            store.set_setting(conn, REFUSED, refused_words(refused) if refused else None)
+            store.set_setting(conn, REFUSED_AT, to_text(datetime.now(UTC)) if refused else None)
+    except Exception as error:  # the mail has gone: failing now would send it again
+        _log.error(
+            "could not record which addresses the mail server refused (%s)", type(error).__name__
+        )
     return refused
 
 

@@ -1519,13 +1519,13 @@ def test_the_heartbeat_is_saved_before_any_mail_is_sent(home, monkeypatch):
     s = scheduler_with(home, clock=clk, spawn=fake_spawn)
     seen: list[store.Heartbeat | None] = []
 
-    def sending(conn: sqlite3.Connection, now: datetime, **kwargs: object) -> int:
+    def sending(self: object, conn: sqlite3.Connection, now: datetime, **kwargs: object) -> int:
         other = db.connect(home)  # what the keeper, `today` and `doctor` would read
         seen.append(store.heartbeat(other, "scheduler"))
         other.close()
         return 0
 
-    monkeypatch.setattr(alerts, "send_pending", sending)
+    monkeypatch.setattr(alerts.Outbox, "send_pending", sending)
     s.tick()
     (beat,) = seen
     assert beat is not None and beat.beat_at == local(5)

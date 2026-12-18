@@ -1,6 +1,7 @@
 """What an alert says, and the store of alerts waiting to be sent. An alert carries the job's
 name, what happened, when and the exit code, and never a job's output or data."""
 
+import logging
 import sqlite3
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, tzinfo
@@ -9,6 +10,7 @@ from cats_eye import db, durations, mail, secrets
 from cats_eye.clock import Clock, from_text, show, show_time, to_text
 from cats_eye.model import WORDS, Job, Run, RunState, Try
 
+_log = logging.getLogger("cats_eye.scheduler")  # alerts are sent by the scheduler
 RETRY_S = 300
 KINDS = frozenset({"failed", "interrupted", "rerun", "late", "check"})
 _WITH_JOBS_AFTER = frozenset({"failed", "interrupted", "check"})
@@ -187,6 +189,86 @@ def _reason(error: Exception) -> str:
     return f"the email could not be sent ({type(error).__name__})"
 
 
+class Outbox:
+    """Sends the waiting alerts, and remembers an alert it sent but could not mark sent (the
+    database was locked or the disk failed), so the next pass retries only the mark and the email
+    does not go out again. The memory is this object's, so whoever sends owns one. A process that
+    dies in between may send that alert once more: a duplicate is better than a lost alert."""
+
+    def __init__(self) -> None:
+        self._unmarked: dict[int, datetime] = {}  # alert id -> when it was sent
+
+    def _mark(self, conn: sqlite3.Connection, alert_id: int, sent_at: datetime) -> bool:
+        """Mark one alert sent; False (kept to retry) when the database cannot take it."""
+        try:
+            with db.transaction(conn):
+                conn.execute(
+                    "UPDATE alerts SET sent_at = ?, last_error = NULL, error_at = NULL, "
+                    "next_try_at = NULL WHERE id = ? AND sent_at IS NULL",
+                    (to_text(sent_at), alert_id),
+                )
+        except Exception as error:  # only its kind is logged: its text could quote a password
+            self._unmarked[alert_id] = sent_at
+            _log.error(
+                "alert %d was sent but could not be marked sent (%s); the mark is tried again",
+                alert_id,
+                type(error).__name__,
+            )
+            return False
+        self._unmarked.pop(alert_id, None)
+        return True
+
+    def send_pending(
+        self,
+        conn: sqlite3.Connection,
+        now: datetime,
+        *,
+        send: Callable[[sqlite3.Connection, str, str], None] = mail.send_now,
+        clock: Clock | None = None,
+    ) -> int:
+        """Send each alert that is waiting, fewest tries first, then oldest. Returns how many were
+        sent.
+
+        The first failure ends the pass and is kept on that alert, with when it happened. Every
+        alert still waiting gets its next try RETRY_S after the moment of the failure (the clock's
+        time when one is given, else `now`). Until then no alert is tried, one recorded since
+        included, so a mail server that does not answer costs at most one slow failure per
+        RETRY_S. A wait whose failure is later than `now` is over: the clock was set back. An
+        alert the server keeps refusing drops behind newer ones instead of holding them back. An
+        alert that was sent but could not be marked sent is not sent again: only its mark is
+        retried. A failure to send never raises."""
+        for alert_id, sent_at in list(self._unmarked.items()):
+            if not self._mark(conn, alert_id, sent_at):
+                return 0
+        due = conn.execute(
+            "SELECT * FROM alerts WHERE sent_at IS NULL ORDER BY attempts, id"
+        ).fetchall()
+        waits = {from_text(row["next_try_at"]) for row in due if row["next_try_at"] is not None}
+        if any(wait - timedelta(seconds=RETRY_S) <= now < wait for wait in waits):
+            return 0
+        sent = 0
+        for row in due:
+            try:
+                send(conn, row["subject"], row["body"])
+            except Exception as error:
+                failed_at = clock.now() if clock is not None else now
+                next_try = to_text(failed_at + timedelta(seconds=RETRY_S))
+                with db.transaction(conn):
+                    conn.execute(
+                        "UPDATE alerts SET attempts = attempts + 1, last_error = ?, error_at = ? "
+                        "WHERE id = ?",
+                        (_reason(error), to_text(failed_at), row["id"]),
+                    )
+                    conn.execute(
+                        "UPDATE alerts SET next_try_at = ? WHERE sent_at IS NULL", (next_try,)
+                    )
+                return sent
+            sent += 1
+            if not self._mark(conn, row["id"], now):
+                break  # the database is not taking writes: the rest waits for the next pass
+        return sent
+
+
 def send_pending(
     conn: sqlite3.Connection,
     now: datetime,
@@ -194,44 +276,8 @@ def send_pending(
     send: Callable[[sqlite3.Connection, str, str], None] = mail.send_now,
     clock: Clock | None = None,
 ) -> int:
-    """Send each alert that is waiting, fewest tries first, then oldest. Returns how many were
-    sent.
-
-    The first failure ends the pass and is kept on that alert. Every alert still waiting gets
-    its next try RETRY_S after the moment of the failure (the clock's time when one is given,
-    else `now`). Until then no alert is tried, one recorded since included, so a mail server
-    that does not answer costs at most one slow failure per RETRY_S. A wait whose failure is
-    later than `now` is over: the clock was set back. An alert the server keeps refusing drops
-    behind newer ones instead of holding them back. A failure to send never raises."""
-    due = conn.execute(
-        "SELECT * FROM alerts WHERE sent_at IS NULL ORDER BY attempts, id"
-    ).fetchall()
-    waits = {from_text(row["next_try_at"]) for row in due if row["next_try_at"] is not None}
-    if any(wait - timedelta(seconds=RETRY_S) <= now < wait for wait in waits):
-        return 0
-    sent = 0
-    for row in due:
-        try:
-            send(conn, row["subject"], row["body"])
-        except Exception as error:
-            failed_at = clock.now() if clock is not None else now
-            next_try = to_text(failed_at + timedelta(seconds=RETRY_S))
-            with db.transaction(conn):
-                conn.execute(
-                    "UPDATE alerts SET attempts = attempts + 1, last_error = ? WHERE id = ?",
-                    (_reason(error), row["id"]),
-                )
-                conn.execute("UPDATE alerts SET next_try_at = ? WHERE sent_at IS NULL", (next_try,))
-            return sent
-        else:
-            with db.transaction(conn):
-                conn.execute(
-                    "UPDATE alerts SET sent_at = ?, last_error = NULL, next_try_at = NULL "
-                    "WHERE id = ? AND sent_at IS NULL",
-                    (to_text(now), row["id"]),
-                )
-            sent += 1
-    return sent
+    """`Outbox.send_pending` with an outbox that forgets: for a caller that sends once."""
+    return Outbox().send_pending(conn, now, send=send, clock=clock)
 
 
 def waiting(conn: sqlite3.Connection) -> tuple[int, str | None]:
@@ -239,7 +285,7 @@ def waiting(conn: sqlite3.Connection) -> tuple[int, str | None]:
     count = conn.execute("SELECT COUNT(*) FROM alerts WHERE sent_at IS NULL").fetchone()[0]
     error = conn.execute(
         "SELECT last_error FROM alerts WHERE sent_at IS NULL AND last_error IS NOT NULL "
-        "ORDER BY id DESC LIMIT 1"
+        "ORDER BY error_at DESC, id DESC LIMIT 1"
     ).fetchone()
     return count, None if error is None else error["last_error"]
 

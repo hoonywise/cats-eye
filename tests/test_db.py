@@ -11,7 +11,7 @@ from cats_eye import db, paths
 def test_creates_the_tables_once(home):
     a = db.connect(home)
     b = db.connect(home)
-    assert a.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert a.execute("PRAGMA user_version").fetchone()[0] == 6
     assert a.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert b.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     tables = {r[0] for r in a.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -190,8 +190,8 @@ def test_version_1_is_the_schema_part_1_shipped():
 
 def test_a_new_database_is_at_the_latest_version_with_every_column(home):
     conn = db.connect(home)
-    assert db.SCHEMA_VERSION == 5
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert db.SCHEMA_VERSION == 6
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
     assert _columns(conn, "runs")[-1] == "holds"
     assert _columns(conn, "jobs")[-1] == "changed_on_page"
     assert _columns(conn, "stored_secrets") == ["name", "keep", "file", "file_key"]
@@ -201,7 +201,7 @@ def test_a_new_database_is_at_the_latest_version_with_every_column(home):
 def test_a_version_1_database_is_brought_up_to_date_and_keeps_its_runs(home):
     _part_1_database(home)
     conn = db.connect(home)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
     rows = conn.execute("SELECT job_key, state, tries_used, holds FROM runs").fetchall()
     assert [tuple(row) for row in rows] == [("j", "succeeded", 1, "[]")]
 
@@ -219,7 +219,7 @@ def test_connecting_again_changes_nothing(home):
     _part_1_database(home)
     db.connect(home).close()
     conn = db.connect(home)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
     assert _columns(conn, "runs").count("holds") == 1
     assert _columns(conn, "jobs").count("changed_on_page") == 1
     assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
@@ -228,20 +228,20 @@ def test_connecting_again_changes_nothing(home):
 def test_a_step_that_fails_leaves_the_database_at_its_old_version(home, monkeypatch):
     _part_1_database(home)
     monkeypatch.setattr(db, "_STEPS", (*db._STEPS, "ALTER TABLE nowhere ADD COLUMN x TEXT"))
-    monkeypatch.setattr(db, "SCHEMA_VERSION", 6)
+    monkeypatch.setattr(db, "SCHEMA_VERSION", 7)
     with pytest.raises(sqlite3.OperationalError):
         db.connect(home)
     conn = sqlite3.connect(paths.db_file(home))
-    # The steps to 2, 3, 4 and 5 were taken and kept; the failed step to 6 left nothing behind.
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    # The steps to 2 to 6 were taken and kept; the failed step to 7 left nothing behind.
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
     assert "holds" in _columns(conn, "runs")
     assert "changed_on_page" in _columns(conn, "jobs")
     assert _columns(conn, "stored_secrets")
 
 
-def test_a_version_6_database_is_refused(home):
-    db.connect(home).execute("PRAGMA user_version = 6")
-    with pytest.raises(db.NewerDatabase, match="version 6"):
+def test_a_version_7_database_is_refused(home):
+    db.connect(home).execute("PRAGMA user_version = 7")
+    with pytest.raises(db.NewerDatabase, match="version 7"):
         db.connect(home)
 
 
@@ -260,7 +260,7 @@ def test_a_version_2_database_gains_the_column(home):
     conn.commit()
     conn.close()
     upgraded = db.connect(home)
-    assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 6
     rows = upgraded.execute("SELECT key, name, changed_on_page FROM jobs").fetchall()
     assert [tuple(row) for row in rows] == [("build", "Build", 0)]
 
@@ -280,7 +280,7 @@ def test_a_version_3_database_gains_the_secrets_tables(home):
     conn.commit()
     conn.close()
     upgraded = db.connect(home)
-    assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 6
     assert _columns(upgraded, "stored_secrets") == ["name", "keep", "file", "file_key"]
     assert _columns(upgraded, "secret_uses") == [
         "job_key",
@@ -308,8 +308,28 @@ def test_a_version_4_database_gains_the_connections_table(home):
     conn.commit()
     conn.close()
     upgraded = db.connect(home)
-    assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 6
     assert _columns(upgraded, "connections") == ["name", "spec"]
     assert upgraded.execute("SELECT count(*) FROM connections").fetchone()[0] == 0
     rows = upgraded.execute("SELECT name, keep FROM stored_secrets").fetchall()
     assert [tuple(row) for row in rows] == [("report-token", 1)]
+
+
+def test_a_version_5_database_gains_the_alert_error_time(home):
+    """A database as the fourth stage left it: version 5, one alert that failed. Opening it adds
+    the column, empty, and the alert is kept."""
+    conn = sqlite3.connect(paths.db_file(home))
+    for step in db._STEPS[:5]:
+        conn.executescript(step)
+    assert "error_at" not in _columns(conn, "alerts")
+    conn.execute(
+        "INSERT INTO alerts (kind, run_id, job_key, created_at, subject, body, last_error) "
+        "VALUES ('failed', 1, 'j', 't', 's', 'b', 'could not connect')"
+    )
+    conn.execute("PRAGMA user_version = 5")
+    conn.commit()
+    conn.close()
+    upgraded = db.connect(home)
+    assert upgraded.execute("PRAGMA user_version").fetchone()[0] == 6
+    row = upgraded.execute("SELECT last_error, error_at FROM alerts").fetchone()
+    assert tuple(row) == ("could not connect", None)

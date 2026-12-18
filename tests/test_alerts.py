@@ -1,6 +1,8 @@
+import sqlite3
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -328,3 +330,54 @@ def test_with_no_mail_settings_the_alert_is_kept(home: Path, fake_keyring: FakeK
     alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 2))
     assert alerts.send_pending(conn, local(10, 2)) == 0
     assert alerts.waiting(conn) == (1, "mail is not set up")
+
+
+def test_the_unsent_notice_shows_the_latest_error(home: Path):
+    conn = db.connect(home)
+    alerts.record(conn, "failed", 5, "refresh", "five", "b", local(8, 30))
+    alerts.record(conn, "failed", 6, "refresh", "six", "b", local(8, 31))
+
+    def fail_with(reason: str, only: str):
+        def send(c: object, subject: str, body: str) -> None:
+            if subject == only:
+                raise mail.SendFailed(reason)
+
+        return send
+
+    # alert #6 (id 2) fails first, at 8:35; then #5 (id 1) fails at 8:40
+    conn.execute("UPDATE alerts SET attempts = 1 WHERE id = 1")  # so #6 is tried first
+    alerts.send_pending(conn, local(8, 35), send=fail_with("could not connect", "six"))
+    conn.execute("UPDATE alerts SET attempts = 0, next_try_at = NULL WHERE id = 1")
+    conn.execute("UPDATE alerts SET attempts = 5 WHERE id = 2")
+    alerts.send_pending(conn, local(8, 40), send=fail_with("refused the sign-in", "five"))
+    assert alerts.waiting(conn) == (2, "refused the sign-in")
+
+
+def test_an_alert_whose_sent_mark_failed_is_not_sent_again(home: Path):
+    conn = db.connect(home)
+    alerts.record(conn, "failed", 7, "refresh", "s", "b", local(10, 2))
+    alerts.record(conn, "failed", 8, "refresh", "t", "b", local(10, 2))
+    sent: list[str] = []
+    outbox = alerts.Outbox()
+
+    class Locked:
+        """The connection, but its writes fail until `works` is set."""
+
+        works = False
+
+        def __getattr__(self, name: str):
+            return getattr(conn, name)
+
+        def execute(self, sql: str, *args: Any):
+            if not self.works and sql.startswith("UPDATE alerts SET sent_at"):
+                raise sqlite3.OperationalError("database is locked")
+            return conn.execute(sql, *args)
+
+    held = Locked()
+    send = lambda c, s, b: sent.append(s)  # noqa: E731
+    assert outbox.send_pending(held, local(10, 3), send=send) == 1  # type: ignore[arg-type]
+    held.works = True
+    assert outbox.send_pending(held, local(10, 4), send=send) == 1  # type: ignore[arg-type]
+    assert outbox.send_pending(held, local(10, 5), send=send) == 0  # type: ignore[arg-type]
+    assert sent == ["s", "t"]
+    assert alerts.waiting(conn) == (0, None)

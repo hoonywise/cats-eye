@@ -220,6 +220,7 @@ class Scheduler:
         self._last_beat: datetime | None = None
         self._last_selfcheck: datetime | None = None
         self._checks: dict[int, _CheckGoing] = {}  # by run id
+        self._outbox = alerts.Outbox()  # remembers an alert sent but not yet marked sent
         self._problem_logged_at: datetime | None = None  # while the scheduler cannot decide
         # The downtime to tell (`_record_downtime`). `_last_alive`: when the scheduler before
         # this one was last alive, read before this one beats: its last heartbeat or, when it
@@ -297,7 +298,7 @@ class Scheduler:
             self._watch_clock(now)
         with self._step("send the alerts"):
             # Outside any transaction: a rollback would make an alert that was sent look unsent.
-            alerts.send_pending(self.conn, now, clock=self.clock)
+            self._outbox.send_pending(self.conn, now, clock=self.clock)
         with self._step("check itself"):
             if _due(now, self._last_selfcheck, SELFCHECK_EVERY):
                 self._last_selfcheck = now  # first: a check that fails waits its hour like the rest

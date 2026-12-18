@@ -595,3 +595,24 @@ def test_mail_set_refuses_a_non_ascii_sign_in_name():
     assert "sign-in name" in str(failure.value) and "nothing was changed" in str(failure.value)
     with pytest.raises(ValueError):
         mail.read("s", 25, "me@example.com\u200b", "me@example.com", "a@example.com")
+
+
+def test_a_failed_note_of_a_refusal_does_not_undo_a_sent_alert(
+    home: Path,
+    fake_keyring: FakeKeyring,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    conn = db.connect(home)
+    mail.save(conn, TWO)
+    secrets.put("mail", "pw")
+    server = FakeSMTP()
+    server.refused = {"b@example.com": (550, b"relay denied secret-text")}
+
+    def locked(*args: object, **kwargs: object) -> None:
+        raise sqlite3.OperationalError("database is locked: secret-text")
+
+    monkeypatch.setattr(store, "set_setting", locked)
+    mail.send_now(conn, "s", "b", smtp=server.factory)  # does not raise
+    assert server.sent is not None
+    assert "secret-text" not in caplog.text
