@@ -225,6 +225,14 @@ def test_a_job_after_one_that_is_off_or_runs_by_hand_has_no_item():
     assert forecast.plan(w.state, local(7), local(23, 59), LA, {}) == []
 
 
+def test_a_job_after_a_run_whose_job_was_turned_off_has_no_item():
+    w = World(job("a", start=at("08:00")), job("next", start=after("a")), start=local(7))
+    w.to(local(8))
+    w.request("off", "a")
+    plan = forecast.plan(w.state, local(8), local(23, 59), LA, {})  # a has no estimate
+    assert [i.job_key for i in plan] == ["a"]
+
+
 def test_after_items_go_down_the_chain():
     w = World(
         job("a", start=at("08:00")),

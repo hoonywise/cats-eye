@@ -166,6 +166,8 @@ Jobs that start after another job form chains. A chain may not loop back on itse
 
 **Turned back on.** A job that is turned on again first runs at its next due time.
 
+**Turned off.** Off turns off the job's schedule, not what the owner starts by hand; Stop ends what is going (owner's decision, 2026-12-17). The job's runs waiting for a check or a turn are skipped. A run going finishes its try and gets no more tries: it ends failed if that try fails, or at once if it was waiting to try again, and it is not run again if interrupted. The jobs after it do not start. A run started with Run now is left alone.
+
 ### 6.3 Shared things
 
 A shared thing is a name, such as "BI token", for something only one job may use at a time. Jobs that list the same shared thing never overlap. A job that is due while the thing is in use waits its turn. Turns are given in order of due time; ties go to the job name.
@@ -219,7 +221,7 @@ Three changes apply to one day only and then expire:
 
 - **Skip the next run.**
 - **Move today's run** to another time.
-- **Run now.** The job runs outside its schedule. It still waits its turn for anything it shares. It does not start the jobs after it unless the owner ticks "then run the jobs that start after it".
+- **Run now.** The job runs outside its schedule. It still waits its turn for anything it shares. It does not start the jobs after it unless the owner ticks "then run the jobs that start after it". Turning the job off does not drop it.
 
 "Run again after a failure, with the jobs that wait on it" is Run now with that box ticked, offered on a failed run.
 
@@ -247,7 +249,7 @@ When a job's run ends, each job set to start after it does one of three things: 
 - **"Either way" means the result does not matter.** It does not override the owner stopping a run, and it does not continue past a run whose result is unknown.
 - **A job skipped here gets a skipped run**, with the reason, so it shows in history and on the timeline. Its own following jobs are then handled by the "Skipped or missed" row.
 - **An alert about the earlier run** says how many jobs after it did not run.
-- **A job that follows a switched-off job** does not start by itself. The dashboard shows "waits for a job that is off", and warns when the owner switches off a job that others follow.
+- **A job that follows a switched-off job** does not start by itself. This holds too for a run that was going when its job was turned off. The dashboard shows "waits for a job that is off", and warns when the owner switches off a job that others follow.
 - **A run started with Run now** follows 6.7 instead. The jobs after it start only if the owner ticked the box. Otherwise they are left alone, not skipped.
 
 ## 7. How it runs

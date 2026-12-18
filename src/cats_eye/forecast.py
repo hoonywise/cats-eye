@@ -280,6 +280,7 @@ class _Day:
     def items(self) -> list[PlanItem]:
         given = {r.id: r for r in self.given.runs}
         found: list[PlanItem] = []
+        leads: set[str] = set()  # the jobs with a run in the plan that the jobs after it follow
         for run in self.state.runs:
             before = given.get(run.id)
             if before is not None and before.state not in ACTIVE:
@@ -293,6 +294,8 @@ class _Day:
             found.append(
                 PlanItem(run.job_key, state, start, end, note, run.due_at, run_id, run.slot)
             )
+            if rules.reaches_followers(run, self.given.jobs.get(run.job_key)):
+                leads.add(run.job_key)
         listed = {item.job_key for item in found}
         follows = {
             key: job.start.job
@@ -300,14 +303,15 @@ class _Day:
             if job.on and isinstance(job.start, After) and key not in listed
         }
         # A job that gets no run waits on the plan only if the job it follows is in the plan,
-        # with a run or, further down a chain, waiting the same way. A job after one that has
-        # run for the day, is off or runs by hand is not waiting on today's plan.
-        while ready := [key for key, earlier in follows.items() if earlier in listed]:
+        # with a run it follows (`rules.reaches_followers`) or, further down a chain, waiting the
+        # same way. A job after one that has run for the day, is off or runs by hand is not
+        # waiting on today's plan, nor one after a run of the schedule's whose job is off.
+        while ready := [key for key, earlier in follows.items() if earlier in leads]:
             for key in ready:
                 earlier = follows.pop(key)
                 note = NO_ESTIMATE if self._length(key) is None else f"after {self._name(earlier)}"
                 found.append(PlanItem(key, PLANNED, None, None, note))
-                listed.add(key)
+                leads.add(key)
         return sorted(
             found, key=lambda i: (i.start is None, i.start or self.now, self._name(i.job_key))
         )

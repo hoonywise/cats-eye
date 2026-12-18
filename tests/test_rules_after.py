@@ -401,7 +401,7 @@ def test_a_watcher_that_succeeds_just_before_its_next_time_runs_no_more(seen):  
     assert len(w.runs("download")) == 1 and len(w.runs("load")) == 1
 
 
-def test_a_watcher_that_switches_itself_off_skips_its_waiting_run_as_off_does():
+def test_a_watcher_that_switches_itself_off_leaves_a_run_now_alone_as_off_does():
     w = World(
         job("download", start=every("6h", until_success=True)),
         job("load", start=after("download")),
@@ -412,12 +412,7 @@ def test_a_watcher_that_switches_itself_off_skips_its_waiting_run_as_off_does():
     w._put(done)  # its runner records the success, and a Run now comes before the next tick
     assert w.request("run_now", "download", with_followers=False) is None
     manual = w.run("download")
-    assert (manual.origin, manual.state, manual.reason, manual.followers_done) == (
-        "manual",
-        "skipped",
-        "the job was turned off",
-        True,
-    )
+    assert (manual.origin, manual.state, manual.reason) == ("manual", "running", None)
     assert w.state.jobs["download"].on is False
     assert [r.parent_run_id for r in w.runs("load")] == [done.id]
 
@@ -785,7 +780,7 @@ def test_on_and_off_again_change_nothing():
     assert w.state == before and w.run("hand").state == "waiting_turn"
 
 
-def test_turning_a_job_off_skips_a_run_waiting_for_its_check_or_to_try_again():
+def test_turning_a_job_off_skips_a_run_waiting_for_its_check_and_fails_one_waiting_to_try_again():
     w = World(
         job("a", start=at("08:00"), waits_for=READY),
         job("b", start=at("08:00"), tries=1, retry_wait_s=600),
@@ -794,11 +789,19 @@ def test_turning_a_job_off_skips_a_run_waiting_for_its_check_or_to_try_again():
     w.to(local(8))
     w.finish("b", exit_code=1)
     assert w.request("off", "a") is None and w.request("off", "b") is None
-    assert [(r.state, r.reason, r.ended_at) for r in (w.run("a"), w.run("b"))] == [
-        ("skipped", "the job was turned off", local(8))
-    ] * 2
+    assert (w.run("a").state, w.run("a").reason, w.run("a").ended_at) == (
+        "skipped",
+        "the job was turned off",
+        local(8),
+    )
+    assert (w.run("b").state, w.run("b").reason, w.run("b").ended_at) == (
+        "failed",
+        "the job was turned off",
+        local(8),
+    )
     w.to(local(9))
-    assert w.states() == {"a": "skipped", "b": "skipped"} and alerts(w) == []
+    assert w.states() == {"a": "skipped", "b": "failed"}
+    assert alerts(w) == [Alert("failed", w.run("b").id, "b", not_run_after=0)]
 
 
 def _a_ended_at_8_30_while_cats_eye_was_down(ending: str, *, b_on_at: tuple[int, int] | None):
@@ -875,6 +878,108 @@ def test_turning_a_job_off_leaves_the_jobs_after_it_alone():  # spec 6.9: they w
     w.to(local(8))  # a runs, b waits its turn
     w.request("off", "b")
     assert w.run("b").state == "skipped" and w.runs("strict") == [] and w.runs("easy") == []
+
+
+# ------------------------------------ Off turns off the schedule, not what the owner starts by hand
+
+
+@pytest.mark.parametrize("off_while", ["trying", "waiting to try again"])
+def test_a_job_turned_off_ends_its_run_the_same_whichever_moment(off_while):
+    w = World(
+        job("a", start=at("08:00"), tries=1, retry_wait_s=600),
+        job("next", start=after("a", either_way=True)),
+        start=local(7),
+    )
+    w.to(local(8))
+    if off_while == "trying":
+        assert w.request("off", "a") is None
+        w.finish("a", exit_code=1)
+    else:
+        w.finish("a", exit_code=1)
+        assert w.request("off", "a") is None
+    w.to(local(9))
+    r = w.run("a")
+    assert (r.state, r.reason, r.tries_used) == ("failed", "the job was turned off", 1)
+    assert w.runs("next") == []
+    assert alerts(w) == [Alert("failed", r.id, "a", not_run_after=0)]
+
+
+def test_a_try_that_could_not_start_after_off_is_not_tried_again():
+    w = World(job("a", start=at("08:00"), tries=2, retry_wait_s=60), start=local(7))
+    w.to(local(8))
+    w.request("off", "a")
+    w.finish("a", exit_code=None)
+    assert (w.run("a").state, w.run("a").reason) == ("failed", "the job was turned off")
+
+
+def test_the_jobs_after_a_run_whose_job_was_turned_off_while_it_ran_do_not_start():
+    w = World(job("a", start=at("08:00")), job("next", start=after("a")), start=local(7))
+    w.to(local(8))
+    w.request("off", "a")
+    w.finish("a")
+    assert w.run("a").state == "succeeded" and w.runs("next") == []
+
+
+def test_a_job_turned_off_and_on_again_while_it_runs_ends_as_a_job_that_is_on():
+    w = World(
+        job("a", start=at("08:00"), tries=1, retry_wait_s=600),
+        job("next", start=after("a", either_way=True)),
+        start=local(7),
+    )
+    w.to(local(8))
+    w.request("off", "a")
+    w.request("on", "a")
+    w.finish("a", exit_code=1)
+    assert w.run("a").state == "retrying"
+    w.to(local(8, 10))
+    w.finish("a", exit_code=1)
+    assert w.run("a").state == "failed" and w.run("next").state == "running"
+
+
+def test_a_run_whose_job_was_turned_off_is_not_run_again_when_interrupted():
+    w = World(job("a", start=at("08:45"), if_interrupted="run_again"), start=local(8))
+    w.to(local(8, 45))
+    w.request("off", "a")
+    w.runner_dies("a")
+    w.to(local(8, 46))
+    r = w.run("a")
+    assert (r.state, r.tries_used) == ("interrupted", 1)
+    assert alerts(w) == [Alert("interrupted", r.id, "a", not_run_after=0)]
+
+
+def test_turning_a_job_off_leaves_a_run_now_alone():
+    w = World(
+        job("holder", start=at("08:00"), shares=("t",)),
+        job("a", start=at("10:00"), shares=("t",), tries=1, retry_wait_s=300),
+        job("next", start=after("a")),
+        start=local(7),
+    )
+    w.to(local(8))
+    assert w.request("run_now", "a", with_followers=True) is None  # waits behind holder
+    assert w.request("off", "a") is None
+    assert w.run("a").state == "waiting_turn"
+    w.finish("holder")
+    w.finish("a", exit_code=1)
+    assert w.run("a").state == "retrying"  # a run by hand keeps its tries
+    w.to(local(8, 5))
+    w.finish("a")
+    assert w.run("a").state == "succeeded" and w.run("next").state == "running"
+
+
+def test_a_reload_that_turns_a_job_off_fails_its_retry_and_leaves_a_run_now_alone():
+    jobs_on = (
+        job("holder", start=at("08:00"), shares=("t",)),
+        job("a", start=at("08:00"), tries=1, retry_wait_s=600),
+        job("h", shares=("t",)),
+    )
+    w = World(*jobs_on, start=local(7))
+    w.to(local(8))
+    w.finish("a", exit_code=1)  # a waits to try again
+    assert w.request("run_now", "h", with_followers=False) is None  # h waits behind holder
+    off = (jobs_on[0], replace(jobs_on[1], on=False), replace(jobs_on[2], on=False))
+    assert w.load(*off) is None
+    assert (w.run("a").state, w.run("a").reason) == ("failed", "the job was turned off")
+    assert w.run("h").state == "waiting_turn"
 
 
 # ---------------------------------------------------------------- loading jobs, beyond the brief
