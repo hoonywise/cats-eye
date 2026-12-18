@@ -168,10 +168,9 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #56 `tests/test_cli.py:22`: The version string "cats-eye 0.1.0" is hardcoded in two tests
 - #57 `tests/test_proc.py:187`: Fixed time.sleep(1) stands in for waiting until the command has ended
 
-### PR #2: the rules (8)
+### PR #2: the rules (7)
 
 - #7 `src/cats_eye/rules.py:82`: A valid long dependency chain can exhaust the fixed-point limit and crash the tick.
-- #8 `src/cats_eye/rules.py:1490`: _move accepts a move to the exact moment the job was turned on, but `_counts` needs the time to be later than on_since, so the moved run is never made [same root cause also at: src/cats_eye/rules.py:672]
 - #9 `src/cats_eye/rules.py:229`: A failure alert's not_run_after count includes the followers of a job that was still busy, but those followers are never skipped
 - #10 `src/cats_eye/jobsfile.py:470`: job_to_dict omits if_fails.wait when tries > 0 and retry_wait_s == 0, which from_dict rejects
 - #14 `src/cats_eye/rules.py:593`: A passing check result is accepted after the check deadline.

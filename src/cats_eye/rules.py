@@ -54,6 +54,7 @@ REMOVED = "the job was removed"
 NOT_LIVE = "the scheduler is not running"  # a request only a running scheduler can carry out
 _NO_RUN_LEFT = "it has no run left today"
 _TIME_PASSED = "that time has already passed"
+_BEFORE_ON = "that is before the job was turned on"
 _TIME_TAKEN = "it already has a run at that time"
 NOT_A_TIME = '"{text}" is not a time; use HH:MM'  # a clock time `move` cannot read
 NEW_TIME_STEP_MIN = 5  # a run dragged on the page's timeline goes to a whole 5 minutes
@@ -777,6 +778,8 @@ def _move(
     new_due = times.local_to_utc(today, to, tz)
     if new_due < now:
         return state, _TIME_PASSED
+    if not _counts(job, new_due):
+        return state, _BEFORE_ON  # a run at a time that does not count is never made
     end = _end_of_day(now, tz)
     to_come = runs_to_come_today(state, job.key, now, tz)
     if from_ is not None:
