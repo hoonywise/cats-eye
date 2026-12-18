@@ -4,7 +4,7 @@ name, what happened, when and the exit code, and never a job's output or data.""
 import logging
 import sqlite3
 from collections.abc import Callable, Sequence
-from datetime import datetime, timedelta, tzinfo
+from datetime import date, datetime, timedelta, tzinfo
 
 from cats_eye import db, durations, mail, secrets
 from cats_eye.clock import Clock, from_text, show, show_time, to_text
@@ -91,25 +91,37 @@ def scheduler_error(when: datetime, tz: tzinfo) -> tuple[str, str]:
     )
 
 
+def period_of(periods: Sequence[tuple[datetime, datetime]], due: datetime) -> int:
+    """Which of the periods cats-eye was not running, each (from, to) in order, a run missed or
+    starting late is told under: the last one that began at or before its due time, else the
+    first. A run that came due while cats-eye ran but could not work out what to start is told
+    under the period before it."""
+    found = 0
+    for index, (down_from, _) in enumerate(periods):
+        if down_from <= due:
+            found = index
+    return found
+
+
 def compose_downtime(
-    down_from: datetime,
-    back_at: datetime,
+    periods: Sequence[tuple[datetime, datetime]],
     missed: Sequence[tuple[Job, Run]],
     late: Sequence[tuple[Job, Run]],
     tz: tzinfo,
 ) -> tuple[str, str]:
-    """The subject and body of the one alert after the scheduler was not running: how long, then
-    what was missed and what is starting late, which may still wait for its check or its turn. A
-    list that is empty has no line. Each job is named once, in order of its earliest due time:
-    `<name> (due <time>)` for one run, `<name> (<N> runs, last due <time>)` for several. A time on
-    another day than the one the scheduler came back on shows its day."""
-    back_day = back_at.astimezone(tz).date()
+    """The subject and body of the one alert after the scheduler was not running, for each period
+    it was not, (from, to) in order: how long in all, then each period with what was missed and
+    what is starting late, which may still wait for its check or its turn; a run is told under
+    the period it came due in (`period_of`). A blank line comes between periods, and a list that
+    is empty has no line. Each job is named once in a list, in order of its earliest due time:
+    `<name> (due <time>)` for one run, `<name> (<N> runs, last due <time>)` for several. A time
+    on another day than the one its period ended on shows its day."""
 
-    def due(moment: datetime) -> str:
-        same_day = moment.astimezone(tz).date() == back_day
-        return show_time(moment, tz) if same_day else show(moment, tz)
+    def listed(pairs: Sequence[tuple[Job, Run]], back_day: date) -> str:
+        def due(moment: datetime) -> str:
+            same_day = moment.astimezone(tz).date() == back_day
+            return show_time(moment, tz) if same_day else show(moment, tz)
 
-    def listed(pairs: Sequence[tuple[Job, Run]]) -> str:
         by_job: dict[str, tuple[Job, list[datetime]]] = {}
         for job, run in pairs:
             by_job.setdefault(job.key, (job, []))[1].append(run.due_at)
@@ -126,13 +138,21 @@ def compose_downtime(
                 parts.append(f"{name} ({len(dues)} runs, last due {due(max(dues))})")
         return ", ".join(parts)
 
-    lines = [f"cats-eye was not running from {show(down_from, tz)} to {show(back_at, tz)}."]
-    if missed:
-        lines.append(f"Missed: {listed(missed)}")
-    if late:
-        lines.append(f"Starting late: {listed(late)}")
-    gap = durations.show(max(0, int((back_at - down_from).total_seconds())))
-    return f"cats-eye was not running for {gap}", "\n".join(lines) + "\n"
+    paragraphs = []
+    for index, (down_from, back_at) in enumerate(periods):
+        back_day = back_at.astimezone(tz).date()
+        missed_here = [p for p in missed if period_of(periods, p[1].due_at) == index]
+        late_here = [p for p in late if period_of(periods, p[1].due_at) == index]
+        lines = [f"cats-eye was not running from {show(down_from, tz)} to {show(back_at, tz)}."]
+        if missed_here:
+            lines.append(f"Missed: {listed(missed_here, back_day)}")
+        if late_here:
+            lines.append(f"Starting late: {listed(late_here, back_day)}")
+        paragraphs.append("\n".join(lines) + "\n")
+    seconds = sum(
+        max(0, int((back_at - down_from).total_seconds())) for down_from, back_at in periods
+    )
+    return f"cats-eye was not running for {durations.show(seconds)}", "\n".join(paragraphs)
 
 
 def keepalive_quiet(last: datetime, tz: tzinfo) -> tuple[str, str]:

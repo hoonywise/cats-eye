@@ -4,6 +4,7 @@ itself, watches the keep-alive and the clock, and cleans up once a day. A thread
 the alerts, so a slow mail server holds up no tick. After it was down, it tells what it missed."""
 
 import hashlib
+import json
 import logging
 import os
 import signal
@@ -81,6 +82,9 @@ TIME_JUMP = timedelta(days=1)
 CLEANUP_WAIT = timedelta(hours=24)
 CLEANUP_WAIT_AT_MOST = timedelta(days=2)
 STOPPED_AT = "scheduler.stopped_at"  # when a scheduler last stopped for a shutdown request
+# The gaps still to tell while ticks whose rules fail hold the email back, so a start after this
+# one tells them too: a JSON list of [from, to, stopped on purpose]. Unset once told.
+DOWNTIME = "scheduler.downtime"
 LOCK_WAIT_S = 5  # how long a starting scheduler, or the keeper, waits for a command's lock
 LOCK_TRY_EVERY_S = 0.2
 # A clock further than this from the start of the last tick means the PC slept or the clock was
@@ -131,6 +135,34 @@ def _safe_why(error: Exception) -> str:
 def _due(now: datetime, last: datetime | None, every: timedelta) -> bool:
     """True the first time, once `every` has passed, or when the clock stepped back."""
     return last is None or now < last or now - last >= every
+
+
+@dataclass(frozen=True)
+class _Gap:
+    """A time the scheduler was not running, still to tell: from when it was last alive to when
+    it was back, and whether it had stopped on purpose (`restart`)."""
+
+    down_from: datetime
+    back_at: datetime
+    on_purpose: bool
+
+    def is_long(self) -> bool:
+        """Told even with nothing missed: DOWN_AFTER_S or more, RESTART_DOWN_AFTER_S after a
+        restart the owner asked for."""
+        limit = RESTART_DOWN_AFTER_S if self.on_purpose else DOWN_AFTER_S
+        return self.back_at - self.down_from >= timedelta(seconds=limit)
+
+
+def _gaps_text(gaps: Sequence[_Gap]) -> str:
+    """The `scheduler.downtime` setting that keeps these gaps."""
+    return json.dumps([[to_text(g.down_from), to_text(g.back_at), g.on_purpose] for g in gaps])
+
+
+def _gaps_from(text: str | None) -> list[_Gap]:
+    """The gaps a `scheduler.downtime` setting keeps; none when it is unset."""
+    if text is None:
+        return []
+    return [_Gap(from_text(a), from_text(b), bool(on)) for a, b, on in json.loads(text)]
 
 
 def handle_requests(conn: sqlite3.Connection, now: datetime, tz: tzinfo, *, live: bool) -> int:
@@ -296,13 +328,14 @@ class Scheduler:
         self._last_selfcheck: datetime | None = None
         self._checks: dict[int, _CheckGoing] = {}  # by run id
         self._problem_logged_at: datetime | None = None  # while the scheduler cannot decide
-        # The downtime to tell (`_record_downtime`). `_last_alive`: when the scheduler before
-        # this one was last alive, read before this one beats: its last heartbeat or, when it
-        # stopped for a restart and removed it, the moment it stopped; None the first time
-        # cats-eye ever runs. `_back_at`: this process's first tick. A gap this process lives
-        # through sets both again (`_lived_through_gap`). Told at the first saved tick whose
-        # rules did not fail; the runs made missed or late by ticks before it wait in
-        # `_down_missed` and `_down_late`.
+        # The downtime to tell (`_record_downtime`): `_gaps`, in order. First those an earlier
+        # scheduler kept in `scheduler.downtime`, not yet told; `_gaps_saved` says whether that
+        # setting keeps them all. Then this start's own: from `_last_alive`, when the scheduler
+        # before this one was last alive, read before this one beats (its last heartbeat or,
+        # when it stopped for a restart and removed it, the moment it stopped; None the first
+        # time cats-eye ever runs), to this process's first tick. A gap this process lives
+        # through is added too. Told at the first saved tick whose rules did not fail; the runs
+        # made missed or late by ticks before it wait in `_down_missed` and `_down_late`.
         beat = store.heartbeat(self.conn, "scheduler")
         text = store.get_setting(self.conn, STOPPED_AT)
         stopped = None if text is None else from_text(text)
@@ -310,8 +343,8 @@ class Scheduler:
         self._last_alive = max(alive, default=None)
         # It stopped on purpose (`restart`) when the moment it stopped is the latest one.
         self._stopped_on_purpose = stopped is not None and stopped == self._last_alive
-        self._back_at: datetime | None = None
-        self._downtime_looked = False
+        self._gaps = _gaps_from(store.get_setting(self.conn, DOWNTIME))
+        self._gaps_saved = True
         self._down_missed: list[tuple[Job, Run]] = []
         self._down_late: list[tuple[Job, Run]] = []
         self._cleaned_day: str | None = None  # the local day this process last cleaned up for
@@ -340,10 +373,17 @@ class Scheduler:
         began, ended = self._last_tick_began, self._last_tick_ended
         if began is None or abs(now - began) > AWAKE_GAP:
             self.awake_since = now
+        gap = None
         if ended is None:
-            self._back_at = now
+            if self._last_alive is not None:
+                gap = _Gap(self._last_alive, now, self._stopped_on_purpose)
         elif now - ended > AWAKE_GAP:  # forward only: a clock set back arms nothing
-            self._lived_through_gap(ended, now)
+            # The PC slept or the clock jumped forward while this process lived (from the end
+            # of the last tick): downtime too, told as a stop that was not on purpose.
+            gap = _Gap(ended, now, False)
+        if gap is not None:
+            self._gaps.append(gap)
+            self._gaps_saved = False
         with self._step("note a jump in time"):
             self._note_jump(began if began is not None else self._last_alive, now)
         with self._step("save the clean-up's wait"):
@@ -364,8 +404,7 @@ class Scheduler:
             # A saved tick beat in its own transaction (`_decide`); this is for one that was rolled
             # back, so a scheduler that cannot decide still shows it is alive. Before any slow step.
             if self._beat_due(now):
-                store.beat(self.conn, "scheduler", os.getpid(), now)
-                self._last_beat = now
+                self._beat(now)
         with self._step("note whether the scheduler could decide"):
             self._note_problem(failure, now)
         for effect in work:
@@ -389,12 +428,21 @@ class Scheduler:
         ended = self.clock.now()
         with self._step("write the heartbeat as the tick ends"):
             if self._beat_due(ended):
-                store.beat(self.conn, "scheduler", os.getpid(), ended)
-                self._last_beat = ended
+                self._beat(ended)
         self._last_tick_ended = ended
 
     def _beat_due(self, now: datetime) -> bool:
         return _due(now, self._last_beat, timedelta(seconds=BEAT_EVERY_S))
+
+    def _beat(self, now: datetime) -> None:
+        """Write the heartbeat outside `_decide`'s transaction, in one transaction with the gaps
+        still to tell when they are not saved yet (`_decide` says why)."""
+        with db.transaction(self.conn):
+            if not self._gaps_saved:
+                store.set_setting(self.conn, DOWNTIME, _gaps_text(self._gaps))
+            store.beat(self.conn, "scheduler", os.getpid(), now)
+        self._gaps_saved = True
+        self._last_beat = now
 
     def wait_for_mail(self, within_s: float) -> bool:
         """Wait up to `within_s` seconds for the mail thread to have looked at every alert recorded
@@ -417,14 +465,18 @@ class Scheduler:
         alert recorded, so an event is never marked handled without its alert.
 
         While a downtime is still to be told, it also looks at the runs this tick made, and tells
-        it at a tick whose rules did not fail (`_record_downtime`). An accepted shutdown request
-        ends the loop once this is saved.
+        it at a tick whose rules did not fail (`_record_downtime`), clearing `scheduler.downtime`
+        with the alert, so no later start tells it again. At a tick whose rules fail, the gaps
+        not saved yet are saved in that setting. An accepted shutdown request ends the loop once
+        this is saved.
 
         The scheduler's heartbeat is saved in the same transaction, every BEAT_EVERY_S and always
         at the tick that tells the downtime and clears `stopped_at`. The next start learns when
         this one was last alive from the heartbeat or `stopped_at`, so no commit may leave the
         database with neither, and no slow step (runners, checks) may come between a saved
-        tick and its heartbeat.
+        tick and its heartbeat. A heartbeat says nothing of the time before it, so it is never
+        saved while a gap before it is untold and unsaved (`_beat`): a start after this one
+        finds that gap in `scheduler.downtime`.
 
         Returns the runners and checks to start, every run id a real one, and the first error
         the rules raised, if any (`_settled`)."""
@@ -453,22 +505,26 @@ class Scheduler:
             for effect in effects:
                 if isinstance(effect, Alert):
                     self._record_alert(effect, now)
-            if not self._downtime_looked:
+            if self._gaps:
                 down = self._missed_and_late(state, ids, now)
-                if failure is None:
+                looked = failure is None
+                if looked:
                     self._record_downtime(
                         self._down_missed + down[0], self._down_late + down[1], now
                     )
                     store.set_setting(self.conn, STOPPED_AT, None)  # used: a later start reads anew
-                    looked = True
+                    store.set_setting(self.conn, DOWNTIME, None)  # told
+                elif not self._gaps_saved:
+                    store.set_setting(self.conn, DOWNTIME, _gaps_text(self._gaps))
             beats = looked or self._beat_due(now)
             if beats:
                 store.beat(self.conn, "scheduler", os.getpid(), now)
+        self._gaps_saved = True
         if beats:
             self._last_beat = now
         # Only once saved: a tick that rolled back made no runs, and is looked at again.
-        if down is not None and failure is None:
-            self._downtime_looked = True
+        if looked:
+            self._gaps = []
             self._down_missed, self._down_late = [], []
         elif down is not None:  # the rules failed: told with the runs of the tick they recover
             self._down_missed += down[0]
@@ -495,17 +551,6 @@ class Scheduler:
                     "a run of %s was not saved: the run it follows was not saved", run.job_key
                 )
         return {run.id for run in unsaved}
-
-    def _lived_through_gap(self, previous: datetime, now: datetime) -> None:
-        """The PC slept or the clock jumped forward between two ticks while this process lived
-        (`previous` is when the last one ended): that is downtime too, told as a stop that was not
-        on purpose. A gap that comes while an earlier one is still to be told is told with it,
-        from the earlier one's start."""
-        if self._downtime_looked or self._last_alive is None:
-            self._last_alive = previous
-            self._back_at = now
-        self._stopped_on_purpose = False
-        self._downtime_looked = False
 
     def _missed_and_late(
         self, after: State, ids: dict[int, int], now: datetime
@@ -538,23 +583,25 @@ class Scheduler:
     def _record_downtime(
         self, missed: list[tuple[Job, Run]], late: list[tuple[Job, Run]], now: datetime
     ) -> None:
-        """Inside the tick's transaction: one alert when the scheduler was not running for
-        DOWN_AFTER_S or more (RESTART_DOWN_AFTER_S after a restart the owner asked for), or when
-        runs were missed or are starting late. Nothing the first time cats-eye ever runs."""
-        last_alive = self._last_alive
-        if last_alive is None:
-            return
-        back_at = self._back_at or now
-        gap = RESTART_DOWN_AFTER_S if self._stopped_on_purpose else DOWN_AFTER_S
-        if back_at - last_alive < timedelta(seconds=gap) and not missed and not late:
+        """Inside the tick's transaction: one alert for the gaps still to tell, naming each that
+        is long (`_Gap.is_long`) or has a run missed or starting late told under it
+        (`alerts.period_of`). Nothing when no gap is named."""
+        periods = [(gap.down_from, gap.back_at) for gap in self._gaps]
+        with_runs = {alerts.period_of(periods, run.due_at) for _, run in [*missed, *late]}
+        told = [
+            periods[index]
+            for index, gap in enumerate(self._gaps)
+            if gap.is_long() or index in with_runs
+        ]
+        if not told:
             return
         try:
-            subject, body = alerts.compose_downtime(last_alive, back_at, missed, late, self.tz)
+            subject, body = alerts.compose_downtime(told, missed, late, self.tz)
         except Exception:
             self.log.exception("the downtime alert is sent plainly")
             subject = "cats-eye was not running"
             body = (
-                f"cats-eye was not running until {show(back_at, self.tz)}, "
+                f"cats-eye was not running until {show(told[-1][1], self.tz)}, "
                 "but cats-eye could not describe what it missed.\n"
                 "Run: python -m cats_eye runs\n"
             )

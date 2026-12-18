@@ -325,7 +325,7 @@ def test_a_run_due_on_an_earlier_day_names_its_day():
     due = local(23)  # Tuesday 11:00 PM, and it is back on Wednesday
     missed = Run(1, "build", "schedule", due, RunState.MISSED, local(9, 10, day=WED))
     subject, body = alerts.compose_downtime(
-        due - timedelta(hours=1), local(9, 10, day=WED), [(build, missed)], [], LA
+        [(due - timedelta(hours=1), local(9, 10, day=WED))], [(build, missed)], [], LA
     )
     assert subject == "cats-eye was not running for 11h 10m"
     assert body == (
@@ -464,6 +464,102 @@ def test_runs_missed_while_the_rules_failed_after_a_start_are_told(home, monkeyp
     ((subject, body),) = alert_texts(home, "was_down")
     assert subject == "cats-eye was not running for 4h 10m"
     assert body.endswith("Missed: Warehouse build (due 5:30 AM)\n")
+
+
+OFF_OVERNIGHT = (
+    "cats-eye was not running for 9h",
+    "cats-eye was not running from Tue Dec 8, 10:00 PM to Wed Dec 9, 7:00 AM.\n"
+    "Missed: Warehouse build (due 5:30 AM)\n",
+)
+
+
+def off_overnight(home: Path, clk: FakeClock) -> None:
+    """A scheduler for the 5:30 build that runs at 10:00 PM, then the PC is turned off: its
+    heartbeat stays. The clock is set to 7:00 AM the next day, when the PC is back."""
+    s = scheduler_with(
+        home,
+        job("build", name="Warehouse build", command="x", start=at("05:30"), if_missed_s=600),
+        clock=clk,
+        spawn=fake_spawn,
+    )
+    s.tick()
+    s.close()
+    clk.set(local(7, day=WED))
+
+
+def test_untold_downtime_survives_a_scheduler_restart(home, monkeypatch):
+    clk = FakeClock(local(22))
+    off_overnight(home, clk)
+    broken = FailingRules(monkeypatch)
+    first = scheduler_again(home, clock=clk, spawn=fake_spawn)
+    awake_until(first, clk, local(7, 20, day=WED))  # the rules raise from 7:00
+    conn = db.connect(home)
+    store.add_request(conn, Request("shutdown"), clk.now())  # `restart`, after pulling a fix
+    conn.close()
+    first.tick()
+    assert first.shutdown_asked
+    first.close()
+    clk.set(local(7, 22, day=WED))  # the keep-alive starts it again
+    again = scheduler_again(home, clock=clk, spawn=fake_spawn)
+    again.tick()  # the rules still raise
+    broken.failing = False
+    clk.advance(seconds=5)
+    again.tick()
+    assert alert_texts(home, "was_down") == [OFF_OVERNIGHT]
+    again.close()  # killed: a start after a downtime it told does not tell it again
+    clk.advance(seconds=30)
+    scheduler_again(home, clock=clk, spawn=fake_spawn).tick()
+    assert alert_texts(home, "was_down") == [OFF_OVERNIGHT]
+
+
+def test_untold_downtime_survives_a_restart_after_a_tick_that_was_undone(home, monkeypatch):
+    clk = FakeClock(local(22))
+    off_overnight(home, clk)
+    real = store.save_state
+
+    def locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "save_state", locked)
+    dying = scheduler_again(home, clock=clk, spawn=fake_spawn)
+    dying.tick()  # 7:00: rolled back, yet it beats to show it is alive
+    dying.close()  # and then it dies
+    monkeypatch.setattr(store, "save_state", real)
+    clk.advance(minutes=1)
+    scheduler_again(home, clock=clk, spawn=fake_spawn).tick()
+    assert alert_texts(home, "was_down") == [OFF_OVERNIGHT]
+
+
+def test_a_second_gap_while_rules_fail_is_in_the_email(home, monkeypatch):
+    clk = FakeClock(local(22))
+    s = scheduler_with(
+        home,
+        job("build", name="Warehouse build", command="x", start=at("05:30"), if_missed_s=600),
+        job("report", name="Report", command="x", start=at("08:00"), if_missed_s=600),
+        clock=clk,
+        spawn=fake_spawn,
+    )
+    s.tick()
+    s.close()  # the PC is turned off
+    broken = FailingRules(monkeypatch)
+    clk.set(local(7, day=WED))
+    again = scheduler_again(home, clock=clk, spawn=fake_spawn)
+    awake_until(again, clk, local(7, 30, day=WED))  # the rules raise from 7:00
+    clk.set(local(9, day=WED))  # the PC slept from 7:30
+    again.tick()
+    broken.failing = False
+    clk.advance(seconds=5)
+    again.tick()
+    assert alert_texts(home, "was_down") == [
+        (
+            "cats-eye was not running for 10h 30m",
+            "cats-eye was not running from Tue Dec 8, 10:00 PM to Wed Dec 9, 7:00 AM.\n"
+            "Missed: Warehouse build (due 5:30 AM)\n"
+            "\n"
+            "cats-eye was not running from Wed Dec 9, 7:30 AM to Wed Dec 9, 9:00 AM.\n"
+            "Missed: Report (due 8:00 AM)\n",
+        )
+    ]
 
 
 def test_a_slow_tick_is_not_reported_as_downtime(home):
@@ -1545,7 +1641,7 @@ def test_a_start_that_dies_right_after_its_first_saved_tick_hides_nothing_missed
     )
     clk.advance(minutes=1)
     dying = scheduler_again(home, clock=clk, spawn=fake_spawn)
-    dying._decide(clk.now())  # the saved part of its first tick; then the process dies
+    dying.tick()  # its first tick; then the process dies
     clk.set(local(9, 10))
     scheduler_again(home, clock=clk, spawn=fake_spawn).tick()
     assert alert_texts(home, "was_down") == [
@@ -1569,7 +1665,7 @@ def test_a_downtime_told_by_a_start_that_dies_is_not_told_again_by_the_next(home
     s.close()  # killed: its heartbeat stays
     clk.set(local(9, 10))
     dying = scheduler_again(home, clock=clk, spawn=fake_spawn)
-    dying._decide(clk.now())  # it tells the downtime, then the process dies
+    dying.tick()  # it tells the downtime, then the process dies
     clk.advance(seconds=30)
     scheduler_again(home, clock=clk, spawn=fake_spawn).tick()
     assert [subject for subject, _ in alert_texts(home, "was_down")] == [
