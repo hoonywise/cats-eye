@@ -1,5 +1,6 @@
 import base64
 import io
+import logging
 import smtplib
 import sqlite3
 import ssl
@@ -615,6 +616,12 @@ def test_a_failed_note_of_a_refusal_does_not_undo_a_sent_alert(
     monkeypatch.setattr(store, "set_setting", locked)
     mail.send_now(conn, "s", "b", smtp=server.factory)  # does not raise
     assert server.sent is not None
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (
+            logging.ERROR,
+            "could not record which addresses the mail server refused (OperationalError)",
+        )
+    ]
     assert "secret-text" not in caplog.text
 
 

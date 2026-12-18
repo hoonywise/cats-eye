@@ -747,20 +747,25 @@ def _exit_code(j: Job) -> int:
     return 0
 
 
-def test_the_plan_orders_ties_the_same_way():
+def test_the_plan_orders_ties_by_name_as_the_scheduler_does():
+    """At one moment the rules give turns by job name, case ignored, and the plan lists ties
+    the same way. Each key sorts apart from its job's name, so an order by key would show."""
     w = World(
         replace(
             job("refresh", start=at("06:00"), shares=("warehouse",)), name="Refresh dashboards"
         ),
-        replace(job("build", start=at("06:00"), shares=("warehouse",)), name="build extract"),
-        replace(job("zeta", start=at("06:00")), name="Zeta load"),
+        replace(job("x_build", start=at("06:00"), shares=("warehouse",)), name="build extract"),
+        replace(job("a_zeta", start=at("06:00")), name="Zeta load"),
         replace(job("alpha", start=at("06:00")), name="alpha load"),
         start=local(5),
     )
-    items = forecast.plan(w.state, local(5), local(23, 59), LA, {"refresh": 600, "build": 600})
+    usual = {"refresh": 600, "x_build": 600, "a_zeta": 60, "alpha": 60}
+    items = forecast.plan(w.state, local(5), local(23, 59), LA, usual)
     starts = {i.job_key: i.start for i in items}
-    assert starts["build"] == local(6) and starts["refresh"] == local(6, 10)
-    assert [i.job_key for i in items if i.start == local(6)] == ["alpha", "build", "zeta"]
+    assert starts["x_build"] == local(6) and starts["refresh"] == local(6, 10)
+    assert [i.job_key for i in items if i.start == local(6)] == ["alpha", "x_build", "a_zeta"]
+    planned = [(i.job_key, i.start, i.end) for i in items if i.start]
+    assert sorted(planned) == sorted(live_the_day(w, usual, until=local(23, 59)))
 
 
 def test_a_try_that_ended_before_it_began_counts_as_zero(home):

@@ -20,7 +20,8 @@ def test_heartbeat_keeps_its_start_while_the_process_is_the_same(home: Path):
 
 def test_a_new_process_with_the_same_pid_gets_a_new_start_time(home: Path):
     conn = db.connect(home)
-    # Process 4242 started at 06:00 and left its beat; the PC restarted, and a new process got 4242.
+    # Process 4242 started at 14:00 UTC and left its beat; the PC restarted, and a new process
+    # got 4242 at 17:00.
     store.beat(conn, "scheduler", 4242, utc(2026, 12, 8, 14), started_at=utc(2026, 12, 8, 14))
     store.beat(conn, "scheduler", 4242, utc(2026, 12, 8, 17), started_at=utc(2026, 12, 8, 17))
     beat = store.heartbeat(conn, "scheduler")

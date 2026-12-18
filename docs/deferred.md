@@ -71,12 +71,11 @@ Found while fixing the stage 1 findings: by the review of each fix, and by the f
 
 ### Tests not written, or brittle
 
-- The test helper `_lived_end` (`tests/test_forecast.py:715-723`) treats a run with no usual length as never ending, while the plan now ends it at its time limit. So the tests that compare the plan with a lived day do not cover a job with only a time limit. (Review of the fix for stage 1 PR#3 #27.)
+- The test helper `_lived_end` (`tests/test_forecast.py:728-736`) treats a run with no usual length as never ending, while the plan now ends it at its time limit. So the tests that compare the plan with a lived day do not cover a job with only a time limit. (Review of the fix for stage 1 PR#3 #27.)
 - `today._time_on` has no test on a day the clocks change, nor for a moment on the next day (`src/cats_eye/today.py:387-395`). (Review of the fix for stage 1 PR#3 #10.)
 - No test for a carried-over run due two or more days before it ended (the date branch of `carried_notice`, `src/cats_eye/today.py:184`). (Review of the fix for stage 1 PR#3 #19.)
 - `_ask_check` reads a check that has ended before it asks the next one (`src/cats_eye/scheduler.py:751-752`). That branch lost its test when checks began to be read at the start of each tick. (Review of the fix for stage 1 PR#3 #8.)
 - The `SetBack` test clock sets itself back at its fourth reading, so its test depends on how often the runner reads the clock (`tests/test_runner.py:1144-1155`). (Review of the fix for stage 1 PR#2 #6.)
-- `test_a_failed_note_of_a_refusal_does_not_undo_a_sent_alert` does not check that the error line was written (`tests/test_mail.py:600-618`). (Review of the fix for stage 1 PR#3 #13.)
 - No test that an alert from before the upgrade, with no `error_at`, loses to a newer failure (`src/cats_eye/alerts.py:307-314`). (Review of the fix for stage 1 PR#3 #21.)
 - No test of a first `mail set`, with no settings before, whose password cannot be saved (`src/cats_eye/mail.py:119-133`). (Review of the fix for stage 1 PR#3 #12.)
 - The settings page's branch for a password store that fails on save has no test, and the page test does not check the reply's status (`src/cats_eye/dashboard/app.py:772-779`). (Review of the fix for stage 1 PR#3 #12.)

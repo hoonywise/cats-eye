@@ -381,9 +381,9 @@ def test_restart_and_doctor_agree_on_a_quiet_keep_alive(
     from cats_eye import doctor
 
     beat(home, "keeper", NINE - timedelta(minutes=minutes))
-    beat(home, "dashboard", NINE, DASHBOARD_PID)
-    code, out = restart(home, "dashboard")
-    assert (out != DASHBOARD_REFUSED) is allowed
+    with a_dashboard_that_ends_when_asked(home):  # when allowed, it ends at once
+        said = restart(home, "dashboard")
+    assert said == ((0, DASHBOARD_STOPPING) if allowed else (1, DASHBOARD_REFUSED))
     results = doctor.checks(home, clock.FakeClock(NINE))
     (keeper,) = [r for r in results if r.text.startswith("Keep-alive:")]
     assert keeper.level == level
