@@ -173,7 +173,7 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #10 `src/cats_eye/jobsfile.py:470`: job_to_dict omits if_fails.wait when tries > 0 and retry_wait_s == 0, which from_dict rejects
 - #17 `src/cats_eye/rules.py:954`: HH:MM parsing re-implemented: _HHMM regex and _clock_time duplicate jobsfile's _TIME regex and clock_time
 
-### PR #3: running jobs (37)
+### PR #3: running jobs (36)
 
 - #2 `src/cats_eye/runner.py:55`: A runner can execute a reloaded job specification while holding the shared resources from the previous specification.
 - #11 `src/cats_eye/mail.py:112`: Partially refused SMTP deliveries are treated as fully successful.
@@ -182,7 +182,6 @@ The list was kept only in the plan's scratch folder, and branch clean-up cleared
 - #14 `src/cats_eye/today.py:105`: forecast.plan can raise RuntimeError (the _MAX_STEPS guard) or a rules error, and today.rows does not catch it, so `today` crashes with a traceback and shows no plan.
 - #15 `src/cats_eye/runner.py:217`: _finish counts only its own 3 s sleeps toward GIVE_UP_AFTER_S, not sqlite's 30 s busy wait inside each attempt, so a database that is really locked is retried for about 55 minutes rather than 5
 - #16 `src/cats_eye/runner.py:213`: The `_finish` retry loop catches every sqlite3.OperationalError, not just 'database is locked', and uses a `now` taken once before the loop.
-- #19 `src/cats_eye/today.py:93`: Ended runs are picked by due_at within the local day, so a run due late yesterday that ended today appears nowhere on today's timeline
 - #20 `src/cats_eye/today.py:96`: `rows` reads the ended runs and the active state in separate statements with no read transaction. A run that ends between the two reads appears in neither list. [same root cause also at: src/cats_eye/today.py:93]
 - #21 `src/cats_eye/alerts.py:163`: `alerts.waiting` returns the error of the newest alert by id, not the newest error. The `today` header can name a stale failure reason.
 - #22 `src/cats_eye/runner.py:161`: On a stop request or timeout, Outcome(child.poll(), ...) may record exit_code None or a signal code. The stop-request and time-limit checks also run only when the child has not just exited.

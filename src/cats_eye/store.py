@@ -409,6 +409,15 @@ def runs_between(conn: sqlite3.Connection, start: datetime, end: datetime) -> li
     return [_run(row) for row in rows]
 
 
+def runs_ended_between(conn: sqlite3.Connection, start: datetime, end: datetime) -> list[Run]:
+    """The runs with start <= ended_at < end, by end time."""
+    rows = conn.execute(
+        "SELECT * FROM runs WHERE ended_at >= ? AND ended_at < ? ORDER BY ended_at, id",
+        (to_text(start), to_text(end)),
+    )
+    return [_run(row) for row in rows]
+
+
 def recent_runs(conn: sqlite3.Connection, job_key: str, limit: int) -> list[Run]:
     """The job's latest runs by due time, newest first."""
     rows = conn.execute(

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 
 from cats_eye import alerts, durations, forecast, rules, sql_launch, store, times
-from cats_eye.clock import show, show_time
+from cats_eye.clock import show, show_day, show_time
 from cats_eye.jobsfile import DAY_NAMES
 from cats_eye.keeper import PROBLEM as KEEPER_PROBLEM
 from cats_eye.model import (
@@ -29,6 +29,7 @@ from cats_eye.stored_secrets import FILE, NONE, UNKNOWN
 
 NO_ESTIMATE = "no estimate yet"
 NO_JOBS = "No jobs are loaded."
+CARRIED_STATES = frozenset({RunState.FAILED, RunState.TIMED_OUT, RunState.INTERRUPTED})
 PLAN_FAILED = "The plan for the rest of the day could not be worked out."
 
 _WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
@@ -108,8 +109,12 @@ def scheduler_is_running(conn: sqlite3.Connection, now: datetime) -> bool:
     return beat is not None and heartbeat_is_fresh(beat.beat_at, now)
 
 
-def header(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> list[str]:
-    """The date and the counts; then, only when true, what needs attention."""
+def header(
+    conn: sqlite3.Connection, now: datetime, tz: tzinfo, *, with_carried: bool = True
+) -> list[str]:
+    """The date and the counts; then, only when true, what needs attention. A run due on an
+    earlier day that ended today in a state that needs attention is named (`carried_over`)
+    unless `with_carried` is False, for the dashboard's page of an earlier day."""
     local = now.astimezone(tz)
     running, waiting = counts(store.load_state(conn, now).runs)
     day = f"{_WEEKDAYS[local.weekday()]}, {_MONTHS[local.month - 1]} {local.day}"
@@ -126,8 +131,38 @@ def header(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> list[str]:
     unsent, error = alerts.waiting(conn)
     if unsent:
         lines.append(_sentence(alerts.unsent_sentence(unsent, error)))
+    if with_carried:
+        lines.extend(carried_notice(run, name, tz) for run, name in carried_over(conn, now, tz))
     lines.extend(sentence for _, sentence in secret_notices(conn, tz))
     return lines
+
+
+def carried_over(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> list[tuple[Run, str]]:
+    """(run, job name) for each job whose run due on an earlier day ended today in a state that
+    needs attention (failed, timed out, interrupted; a missed run has no end). A run belongs to
+    the day it is due, so today's timeline does not list it; today's eye and notices still weigh
+    it. Only a job's latest such run counts, and not once a run due today has ended for the same
+    job. By job name."""
+    day_start, day_end = times.day_bounds(times.local_day(now, tz), tz)
+    ended = store.runs_ended_between(conn, day_start, day_end)
+    settled = {run.job_key for run in ended if run.due_at >= day_start}
+    latest: dict[str, Run] = {}
+    for run in ended:
+        if run.due_at < day_start and run.state in CARRIED_STATES and run.job_key not in settled:
+            known = latest.get(run.job_key)
+            if known is None or (run.due_at, run.id) > (known.due_at, known.id):
+                latest[run.job_key] = run
+    name = _Names(conn)
+    return sorted(((run, name(run.job_key)) for run in latest.values()), key=lambda p: p[1])
+
+
+def carried_notice(run: Run, job: str, tz: tzinfo) -> str:
+    """The notice for a carried run: "Nightly build (due yesterday) failed at 12:40 AM"."""
+    assert run.ended_at is not None
+    ended = run.ended_at.astimezone(tz).date()
+    due = run.due_at.astimezone(tz).date()
+    when = "yesterday" if due == ended - timedelta(days=1) else show_day(due)
+    return f"{job} (due {when}) {WORDS[run.state]} at {show_time(run.ended_at, tz)}"
 
 
 def secret_notices(conn: sqlite3.Connection, tz: tzinfo) -> list[tuple[str, str]]:

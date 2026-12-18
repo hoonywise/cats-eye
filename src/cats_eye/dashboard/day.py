@@ -147,8 +147,8 @@ def _document(
         if job.key not in by_job
     ]
 
-    eye = _eye(conn, now, shown, state, is_today, running + waiting)
-    notices = today.header(conn, now, tz)[1:]
+    eye = _eye(conn, now, shown, state, is_today, running + waiting, tz)
+    notices = today.header(conn, now, tz, with_carried=is_today)[1:]
     if shown.plan_failed:
         notices.append(today.PLAN_FAILED)
     return {
@@ -482,12 +482,17 @@ def _eye(
     state: State | None,
     is_today: bool,
     going: int,
+    tz: tzinfo,
 ) -> str:
     """bad: today, the scheduler is not running; or a job's latest ended run due that day failed,
-    timed out, was interrupted or missed; or a run is trying again. busy: today, a run is running
-    or waiting. Else good."""
-    if is_today and not today.scheduler_is_running(conn, now):
-        return "bad"
+    timed out, was interrupted or missed; or, today only, a run due on an earlier day ended today
+    failed, timed out or interrupted (`today.carried_over`: the run stays on its own day's page);
+    or a run is trying again. busy: today, a run is running or waiting. Else good."""
+    if is_today:
+        if not today.scheduler_is_running(conn, now):
+            return "bad"
+        if today.carried_over(conn, now, tz):
+            return "bad"
     latest: dict[str, Run] = {}
     for entry in shown.entries:
         run = entry.run

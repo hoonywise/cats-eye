@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import timedelta
+from datetime import date, timedelta
 
 import pytest
 
@@ -15,6 +15,8 @@ from tests.cli_helpers import (
     saved,
 )
 from tests.test_forecast import USUAL, morning
+
+MON = date(2026, 12, 7)
 
 
 def test_todays_rows(home):  # the morning from the forecast tests, saved to the database
@@ -437,3 +439,15 @@ def test_a_run_missed_days_ago_says_its_date(home):
     conn, later = _down_since_evening(home, days_down=3)
     rows = today.rows(conn, later, LA)
     assert today.Row("Tue Dec 8, 11:00 PM", "Export", "missed: cats-eye was not running") in rows
+
+
+def test_the_header_names_a_run_due_yesterday_that_failed_today(home):
+    w = World(job("nightly", name="Nightly build", start=at("23:30")), start=local(23, day=MON))
+    w.to(local(23, 31, day=MON))
+    w.to(local(0, 40))
+    w.finish("nightly", exit_code=3)
+    conn = saved(home, w)
+    store.beat(conn, "scheduler", 1, local(7, 59, 30))
+    assert "Nightly build (due yesterday) failed at 12:40 AM" in today.header(conn, local(8), LA)
+    earlier = today.header(conn, local(8, day=WED), LA)  # a day on, it is no longer today's
+    assert not [line for line in earlier if "Nightly build" in line]

@@ -158,6 +158,45 @@ def test_the_eye_is_red_after_a_failure_and_green_when_all_passed(home):
     assert doc["summary"] == "nothing running, nothing more today"
 
 
+def overnight_failure(home, *, exit_code=3):
+    """ "Nightly build" is due 11:30 PM on Monday and ends at 12:40 AM on Tuesday."""
+    w = World(job("nightly", name="Nightly build", start=at("23:30")), start=local(23, day=MON))
+    w.to(local(23, 31, day=MON))
+    w.to(local(0, 40))
+    w.finish("nightly", exit_code=exit_code)
+    conn = saved(home, w)
+    store.beat(conn, "scheduler", 1, local(7, 59, 30))
+    return conn
+
+
+def test_a_run_due_yesterday_that_failed_today_turns_todays_eye_red(home):
+    conn = overnight_failure(home)
+    doc = day.document(conn, local(8), LA)
+    assert (doc["eye"], doc["eye_words"]) == ("bad", "needs attention")
+    assert "Nightly build (due yesterday) failed at 12:40 AM" in doc["notices"]
+    # The run stays on the day it was due.
+    yesterday = day.document(conn, local(8), LA, MON)
+    assert [p["words"] for p in pieces_of(yesterday, "nightly")] == ["failed (1h 10m)"]
+    assert "Nightly build (due yesterday) failed at 12:40 AM" not in yesterday["notices"]
+    assert [p["state"] for p in pieces_of(doc, "nightly")] == ["planned"]  # only tonight's run
+
+
+def test_a_failure_from_yesterday_gives_way_to_a_run_that_ended_today(home):
+    w = World(
+        job("nightly", name="Nightly build", start=at("23:30", "07:00")), start=local(23, day=MON)
+    )
+    w.to(local(23, 31, day=MON))
+    w.to(local(0, 40))
+    w.finish("nightly", exit_code=3)
+    w.to(local(7, 1))
+    w.finish("nightly")
+    conn = saved(home, w)
+    store.beat(conn, "scheduler", 1, local(7, 59, 30))
+    doc = day.document(conn, local(8), LA)
+    assert doc["eye"] == "good"
+    assert not [n for n in doc["notices"] if "Nightly build" in n]
+
+
 def test_the_eye_is_red_while_a_run_tries_again(home):
     w = World(job("build", start=at("08:00"), tries=1, retry_wait_s=600), start=local(7))
     w.to(local(8, 10))
