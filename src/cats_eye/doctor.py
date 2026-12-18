@@ -168,7 +168,15 @@ def check_task(xml: str | None, python: str, home: Path) -> list[Result]:
         )
 
     arguments = text_of("Actions/Exec/Arguments") or ""
-    if _same_folder(_home_argument(arguments), str(home)):
+    found = _home_argument(arguments)
+    if found is not None and '"' in found:
+        results.append(
+            _warn(
+                f"{label}: the task's data folder cannot be read from its arguments; "
+                "run setup again"
+            )
+        )
+    elif _same_folder(found, str(home)):
         results.append(_ok(f"{label}: the task uses this data folder"))
     else:
         results.append(_warn(f"{label}: the task's arguments do not name the data folder {home}"))
@@ -225,9 +233,7 @@ def _home_argument(arguments: str) -> str | None:
             value = part[len("--home=") :]
         else:
             continue
-        # A folder ending in a backslash, quoted as "E:\", swallows the closing quote and the
-        # words after it; what comes before the first quote is the folder.
-        return value.split('"')[0]
+        return value
     return None
 
 

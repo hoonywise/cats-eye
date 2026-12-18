@@ -110,10 +110,14 @@ def test_the_task_folder_is_read_the_way_windows_splits_a_command_line(arguments
     assert set(levels(results)) == {"ok"}
 
 
-@pytest.mark.parametrize("arguments", [r'--home "E:\\" keeper', r'--home "E:\" keeper'])
-def test_a_drive_root_is_matched_in_the_old_and_the_correct_quoting(arguments: str) -> None:
-    results = doctor.check_task(task_xml(arguments=arguments), ARGS[0], Path("E:\\"))
+def test_a_drive_root_correctly_quoted_is_matched() -> None:
+    results = doctor.check_task(task_xml(arguments=r'--home "E:\\" keeper'), ARGS[0], Path("E:\\"))
     assert set(levels(results)) == {"ok"}
+
+
+def test_a_drive_root_in_the_old_quoting_cannot_be_read() -> None:
+    results = doctor.check_task(task_xml(arguments=r'--home "E:\" keeper'), ARGS[0], Path("E:\\"))
+    assert any(r.level == "warn" and "cannot be read" in r.text for r in results)
 
 
 @pytest.mark.parametrize(
