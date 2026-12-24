@@ -6,6 +6,7 @@ build-backend = "hatchling.build"
 name = "cats-eye"
 dynamic = ["version"]
 description = "A small job scheduler for one PC, with a forecast of the day."
+readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
