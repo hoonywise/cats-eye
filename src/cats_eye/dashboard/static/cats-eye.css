@@ -1044,7 +1044,7 @@ textarea.ce-field {
   border-style: dashed;
 }
 
-.ce-days {
+.ce-form .ce-days {
   display: inline-flex;
   flex-wrap: wrap;
   gap: 2px 8px;
