@@ -2,15 +2,17 @@
 fake."""
 
 import argparse
+import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable, Sequence
+from contextlib import closing
 from datetime import tzinfo
 from pathlib import Path, PurePath, PureWindowsPath
 
 import pytest
 
-from cats_eye import cli, doctor, paths, proc, tray, tray_win
+from cats_eye import cli, db, doctor, paths, proc, tray, tray_win
 from cats_eye.clock import Clock, SystemClock
 from tests.builders import LA
 from tests.cli_helpers import run_cli
@@ -598,6 +600,35 @@ def test_restart_all_restarts_the_icon_when_the_other_parts_were_refused(
     windows.icon = True
     code, out = run_cli(home, "restart", "all")
     assert code == 4 and out.endswith(RESTARTED)
+
+
+def test_restart_all_restarts_the_icon_when_the_database_cannot_be_opened(
+    home: Path, windows: Windows, capsys: pytest.CaptureFixture[str]
+):
+    """Another part's error comes out as it does with no icon showing."""
+    db.connect(home).close()
+    with closing(sqlite3.connect(paths.db_file(home))) as conn:
+        conn.execute(f"PRAGMA user_version = {db.SCHEMA_VERSION + 1}")
+    with pytest.raises(db.NewerDatabase):
+        cli.main(["--home", str(home), "restart", "all"])
+    assert (windows.done, capsys.readouterr().out) == ([], "")
+    windows.icon = True
+    with pytest.raises(db.NewerDatabase):
+        cli.main(["--home", str(home), "restart", "all"])
+    assert (windows.done, capsys.readouterr().out) == (["closed", "started"], RESTARTED)
+
+
+def test_restart_all_stopped_with_ctrl_c_leaves_the_icon_alone(
+    home: Path, windows: Windows, monkeypatch: pytest.MonkeyPatch
+):
+    def interrupted(args: argparse.Namespace) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_restart_scheduler", interrupted)
+    windows.icon = True
+    with pytest.raises(KeyboardInterrupt):
+        run_cli(home, "restart", "all")
+    assert windows.done == []
 
 
 def test_restart_all_says_nothing_of_the_tray_elsewhere(

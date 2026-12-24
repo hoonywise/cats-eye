@@ -776,16 +776,19 @@ def _still_running(conn: sqlite3.Connection, before: store.Heartbeat | None) -> 
 def _restart(args: argparse.Namespace) -> int:
     """`restart [scheduler|dashboard|tray|all]`; `restart` alone is the scheduler. `all` does the
     scheduler, then the dashboard, then the tray icon when one is showing, whatever became of the
-    ones before, and gives the largest exit code."""
+    ones before, and gives the largest exit code. An error in the first two, such as a
+    database they cannot open, comes out after the icon's part, which needs none."""
     if args.what == "dashboard":
         return _restart_dashboard(args)
     if args.what == "tray":
         return _restart_tray(args)
     if args.what == "all":
-        codes = [_restart_scheduler(args), _restart_dashboard(args)]
-        if tray.PLATFORM == "win32":
-            codes.append(_restart_showing_icon(args) or 0)
-        return max(codes)
+        try:
+            code = max(_restart_scheduler(args), _restart_dashboard(args))
+        except Exception:
+            _restart_any_icon(args)
+            raise
+        return max(code, _restart_any_icon(args))
     return _restart_scheduler(args)
 
 
@@ -901,6 +904,11 @@ def _restart_tray(args: argparse.Namespace) -> int:
         )
         return 1
     return code
+
+
+def _restart_any_icon(args: argparse.Namespace) -> int:
+    """`restart all`'s part for the tray icon: 0, with nothing said, when there is none."""
+    return (_restart_showing_icon(args) or 0) if tray.PLATFORM == "win32" else 0
 
 
 def _restart_showing_icon(args: argparse.Namespace) -> int | None:
