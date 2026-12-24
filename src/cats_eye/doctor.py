@@ -29,6 +29,7 @@ from cats_eye import (
     sql_launch,
     store,
     stored_secrets,
+    tray,
 )
 from cats_eye.clock import Clock, from_text, local_zone, show, to_text
 from cats_eye.model import After, Job
@@ -294,6 +295,62 @@ def _signature(run: Run, platform: str) -> list[Result]:
             "so the PC may block it; use the python.exe inside the virtual environment"
         )
     ]
+
+
+_NO_WINDOW_FOR_IT = "tray on will use python.exe, whose window shows for a moment at sign-in"
+
+
+def windows_run_key() -> tray.RunKey | None:
+    """The tray icon's value in this account's `Run` key; None off Windows, which has none."""
+    if sys.platform != "win32":
+        return None
+    # Imported here: `tray_win` is empty off Windows.
+    from cats_eye import tray_win
+
+    return tray_win.WindowsRunKey()
+
+
+def _tray_python(run: Run) -> list[Result]:
+    """Whether the icon can run with no console window: `tray.python_to_use` takes `pythonw.exe`
+    only when it is signed."""
+    label = "Tray Python"
+    windowless = tray.windowless_python(Path(sys.executable))
+    if not Path(windowless).is_file():
+        return [_warn(f"{label}: there is no pythonw.exe beside this Python; {_NO_WINDOW_FOR_IT}")]
+    status, why = _read_signature(run, windowless)
+    if status == "Valid":
+        return [_ok(f"{label}: pythonw.exe is signed")]
+    if status is None:
+        said = f"could not be checked ({why})"
+    else:
+        said = f"is not signed (status: {status})"
+    return [_warn(f"{label}: pythonw.exe {said}; {_NO_WINDOW_FOR_IT}")]
+
+
+def _tray_at_sign_in(home: Path, run_key: tray.RunKey | None) -> list[Result]:
+    """Whether the icon starts at each sign-in. No line where there is no `Run` key to read."""
+    label = "Tray at sign-in"
+    key = windows_run_key() if run_key is None else run_key
+    if key is None:
+        return []
+    if key.policy_off():
+        return [
+            _warn(
+                f"{label}: a policy stops programs from starting at sign-in; "
+                "start the icon with: python -m cats_eye tray"
+            )
+        ]
+    value = key.get()
+    if value is None:
+        return [_ok(f"{label}: off (optional; turn it on with: python -m cats_eye tray on)")]
+    if tray.python_named(value, Path(sys.executable), home) is None:
+        return [
+            _warn(
+                f"{label}: it starts another Python or data folder ({value}); "
+                "point it here with: python -m cats_eye tray on"
+            )
+        ]
+    return [_ok(f"{label}: the icon starts at each sign-in")]
 
 
 def _data_folder(home: Path, env: Mapping[str, str]) -> list[Result]:
@@ -599,11 +656,27 @@ def _problems(conn: sqlite3.Connection) -> list[Result]:
     return results
 
 
-def _safe(label: str, check: Callable[[], list[Result]]) -> list[Result]:
+def _safe(
+    label: str,
+    check: Callable[[], list[Result]],
+    could_not: Callable[[str], Result] = _fail,
+) -> list[Result]:
+    """The check's results, else one that says it could not run: a failure, or what `could_not`
+    makes of it."""
     try:
         return check()
     except Exception as error:  # noqa: BLE001 - a check must never take the others down
-        return [_fail(f"{label}: this check could not run ({type(error).__name__})")]
+        return [could_not(f"{label}: this check could not run ({type(error).__name__})")]
+
+
+def _tray(home: Path, run: Run, platform: str, run_key: tray.RunKey | None) -> list[Result]:
+    """The tray icon's two lines, on Windows. The icon is optional, so neither is ever worse
+    than a warning."""
+    if platform != "win32":
+        return []
+    results = _safe("Tray Python", lambda: _tray_python(run), _warn)
+    results += _safe("Tray at sign-in", lambda: _tray_at_sign_in(home, run_key), _warn)
+    return results
 
 
 def checks(
@@ -615,8 +688,10 @@ def checks(
     platform: str = sys.platform,
     env: Mapping[str, str] | None = None,
     smtp: Callable[..., Any] = smtplib.SMTP,
+    run_key: tray.RunKey | None = None,
 ) -> list[Result]:
-    """Every check, in order."""
+    """Every check, in order. `run_key` is where the tray icon's sign-in value is read, else
+    this account's `Run` key."""
     zone, zone_results = _time_zone(tz)
     results = _safe("Python", _python)
     results += _safe("Python signature", lambda: _signature(run, platform))
@@ -641,6 +716,7 @@ def checks(
     needs_db("Dashboard", lambda conn: _dashboard(conn, clock, zone))
     needs_db("Keep-alive", lambda conn: _keeper(conn, clock, platform))
     results += _safe("Keep-alive task", lambda: _task(home, run, platform))
+    results += _tray(home, run, platform, run_key)
     needs_db("Password store", lambda conn: _password_store(conn, clock))
     needs_db("Mail", lambda conn: _mail(conn, smtp))
     needs_db("Stored secrets", _stored_secrets)

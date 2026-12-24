@@ -7,6 +7,7 @@ import keyring.backend
 import keyring.errors
 import pytest
 
+from cats_eye import doctor
 from tests import helpers
 
 
@@ -16,6 +17,13 @@ def _close_schedulers() -> Iterator[None]:
     its database connection open."""
     yield
     helpers.close_schedulers()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_run_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On Windows doctor reads the tray's value in this account's `Run` key, so what a test sees
+    would follow the PC it runs on."""
+    monkeypatch.setattr(doctor, "windows_run_key", helpers.FakeRunKey)
 
 
 @pytest.fixture

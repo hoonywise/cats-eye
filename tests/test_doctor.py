@@ -21,16 +21,18 @@ from cats_eye import (
     secrets,
     store,
     stored_secrets,
+    tray,
 )
 from cats_eye.clock import FakeClock, to_text, utc
 from cats_eye.model import Check, SqlExport
 from tests.builders import World, after, job, local
 from tests.cli_helpers import saved
 from tests.conftest import FakeKeyring, RaisingKeyring
-from tests.helpers import FakeSMTP
+from tests.helpers import FakeRunKey, FakeSMTP
 from tests.test_mail import GMAIL
 
 NOW = utc(2026, 12, 8, 16)
+WINDOWS_RUN_KEY = doctor.windows_run_key  # the real one, which a fixture replaces in every test
 
 
 def task_xml(
@@ -570,6 +572,199 @@ def test_a_program_that_cannot_run_becomes_a_failed_check(home: Path, fake_keyri
     failed = {r.text.split(":")[0] for r in results if r.level == "fail"}
     # The task could not be looked at, so it fails. The signature is only unknown: a warning.
     assert "Keep-alive task" in failed and "Python signature" not in failed
+
+
+# The tray icon's two lines.
+
+NO_WINDOW_FOR_IT = "; tray on will use python.exe, whose window shows for a moment at sign-in"
+
+
+@pytest.fixture
+def pythons(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A folder with a python.exe, which this cats-eye runs under, and a pythonw.exe."""
+    folder = tmp_path / "Python"
+    folder.mkdir()
+    for name in ("python.exe", "pythonw.exe"):
+        (folder / name).touch()
+    monkeypatch.setattr(sys, "executable", str(folder / "python.exe"))
+    return folder
+
+
+def tray_lines(home: Path, key: FakeRunKey | None = None, run=None) -> dict[str, doctor.Result]:  # type: ignore[no-untyped-def]
+    results = doctor.checks(
+        home,
+        FakeClock(NOW),
+        platform="win32",
+        run=run or _windows_run(),
+        run_key=key or FakeRunKey(),
+    )
+    return {r.text.split(":")[0]: r for r in results if r.text.startswith("Tray ")}
+
+
+@pytest.mark.parametrize("running", ["python.exe", "pythonw.exe"])
+def test_the_tray_python_line_is_ok_when_pythonw_is_signed(  # type: ignore[no-untyped-def]
+    running: str, home: Path, fake_keyring, pythons: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sys, "executable", str(pythons / running))
+    run = _windows_run()
+    line = tray_lines(home, run=run)["Tray Python"]
+    assert line == doctor.Result("ok", "Tray Python: pythonw.exe is signed")
+    assert str(pythons / "pythonw.exe") in run.calls[-1][-1]  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("signature", "code", "said"),
+    [
+        ("NotSigned", 0, "pythonw.exe is not signed (status: NotSigned)"),
+        (
+            "",
+            1,
+            "pythonw.exe could not be checked (Windows PowerShell gave no answer, exit code 1)",
+        ),
+    ],
+)
+def test_the_tray_python_line_warns_when_pythonw_is_not_signed_or_not_checked(  # type: ignore[no-untyped-def]
+    signature: str, code: int, said: str, home: Path, fake_keyring, pythons: Path
+) -> None:
+    run = _windows_run(signature=signature, code=code)
+    line = tray_lines(home, run=run)["Tray Python"]
+    assert line == doctor.Result("warn", f"Tray Python: {said}{NO_WINDOW_FOR_IT}")
+
+
+def test_the_tray_python_line_warns_when_pythonw_is_missing(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring, pythons: Path
+) -> None:
+    (pythons / "pythonw.exe").unlink()
+    run = _windows_run()
+    line = tray_lines(home, run=run)["Tray Python"]
+    assert line == doctor.Result(
+        "warn", f"Tray Python: there is no pythonw.exe beside this Python{NO_WINDOW_FOR_IT}"
+    )
+    assert not any("pythonw.exe" in call[-1] for call in run.calls)  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("running", ["python.exe", "pythonw.exe"])
+@pytest.mark.parametrize("named", ["python.exe", "pythonw.exe"])
+def test_the_sign_in_line_says_the_icon_starts_at_sign_in(  # type: ignore[no-untyped-def]
+    running: str,
+    named: str,
+    home: Path,
+    fake_keyring,
+    pythons: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "executable", str(pythons / running))
+    value = tray.run_value(pythons / named, home).upper()  # Windows' paths have no case
+    line = tray_lines(home, FakeRunKey(value))["Tray at sign-in"]
+    assert line == doctor.Result("ok", "Tray at sign-in: the icon starts at each sign-in")
+
+
+def test_the_sign_in_line_says_when_the_icon_is_not_set_to_start(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring, pythons: Path
+) -> None:
+    assert tray_lines(home)["Tray at sign-in"] == doctor.Result(
+        "ok",
+        "Tray at sign-in: off (optional; turn it on with: python -m cats_eye tray on)",
+    )
+
+
+@pytest.mark.parametrize("what", ["python", "data folder"])
+def test_the_sign_in_line_warns_when_it_starts_another_python_or_data_folder(  # type: ignore[no-untyped-def]
+    what: str, home: Path, fake_keyring, pythons: Path
+) -> None:
+    python = pythons / "pythonw.exe" if what == "data folder" else pythons / "other" / "python.exe"
+    value = tray.run_value(python, home / "other" if what == "data folder" else home)
+    assert tray_lines(home, FakeRunKey(value))["Tray at sign-in"] == doctor.Result(
+        "warn",
+        f"Tray at sign-in: it starts another Python or data folder ({value}); "
+        "point it here with: python -m cats_eye tray on",
+    )
+
+
+@pytest.mark.parametrize("value", [None, "another program"])
+def test_the_sign_in_line_warns_when_a_policy_turns_sign_in_programs_off(  # type: ignore[no-untyped-def]
+    value: str | None, home: Path, fake_keyring, pythons: Path
+) -> None:
+    line = tray_lines(home, FakeRunKey(value, policy=True))["Tray at sign-in"]
+    assert line == doctor.Result(
+        "warn",
+        "Tray at sign-in: a policy stops programs from starting at sign-in; "
+        "start the icon with: python -m cats_eye tray",
+    )
+
+
+def test_a_policy_that_could_not_be_read_says_nothing(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring, pythons: Path
+) -> None:
+    line = tray_lines(home, FakeRunKey(policy=None))["Tray at sign-in"]
+    assert line.level == "ok" and "off (optional" in line.text
+
+
+def test_a_registry_that_cannot_be_read_is_only_a_warning(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring, pythons: Path
+) -> None:
+    key = FakeRunKey(error=PermissionError("made up"))
+    lines = tray_lines(home, key)
+    assert lines["Tray at sign-in"] == doctor.Result(
+        "warn", "Tray at sign-in: this check could not run (PermissionError)"
+    )
+    assert lines["Tray Python"].level == "ok"
+
+
+def test_a_tray_python_that_cannot_be_looked_for_is_only_a_warning(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(executable: object) -> Path:
+        raise PermissionError("made up")
+
+    monkeypatch.setattr(tray, "windowless_python", broken)
+    assert tray_lines(home)["Tray Python"] == doctor.Result(
+        "warn", "Tray Python: this check could not run (PermissionError)"
+    )
+
+
+def test_the_tray_lines_follow_the_keep_alive_task(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring
+) -> None:
+    results = doctor.checks(
+        home, FakeClock(NOW), platform="win32", run=_windows_run(), run_key=FakeRunKey()
+    )
+    labels = [r.text.split(":")[0] for r in results]
+    last = len(labels) - 1 - labels[::-1].index("Keep-alive task")
+    assert labels[last + 1 : last + 3] == ["Tray Python", "Tray at sign-in"]
+
+
+def test_no_tray_lines_off_windows(home: Path, fake_keyring) -> None:  # type: ignore[no-untyped-def]
+    key = FakeRunKey(error=AssertionError("the Run key was read"))
+    results = doctor.checks(home, FakeClock(NOW), platform="darwin", run_key=key)
+    assert not any(r.text.startswith("Tray ") for r in results)
+
+
+def test_with_no_key_given_the_one_of_this_pc_is_read(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(doctor, "windows_run_key", lambda: FakeRunKey(policy=True))
+    results = doctor.checks(home, FakeClock(NOW), platform="win32", run=_windows_run())
+    assert any("a policy stops programs" in r.text for r in results)
+
+
+def test_with_no_registry_there_is_no_sign_in_line(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(doctor, "windows_run_key", lambda: None)
+    results = doctor.checks(home, FakeClock(NOW), platform="win32", run=_windows_run())
+    labels = [r.text.split(":")[0] for r in results]
+    assert "Tray Python" in labels and "Tray at sign-in" not in labels
+
+
+def test_the_key_of_this_pc_is_the_registry_s_on_windows_only() -> None:
+    key = WINDOWS_RUN_KEY()  # reads nothing until asked
+    if sys.platform == "win32":
+        from cats_eye import tray_win
+
+        assert isinstance(key, tray_win.WindowsRunKey)
+    else:
+        assert key is None
 
 
 # The command.
