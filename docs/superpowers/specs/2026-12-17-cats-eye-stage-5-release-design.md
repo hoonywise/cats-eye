@@ -48,7 +48,7 @@ The owner also wants to see cats-eye's state at a glance with the browser closed
 ### Anti-goals
 
 - The tray icon or the tab says something the header eye would not.
-- The tray icon writes to cats-eye's data, or starts or stops anything but itself and the browser.
+- The tray icon changes cats-eye's data, or starts or stops anything but itself and the browser. (SQLite may put its own `-wal` and `-shm` files beside a database that the icon reads.)
 - Anything from the owner's organization in the public repository or on PyPI.
 - A PyPI token printed on screen, written to a file or committed.
 - The README or guide tells people to run a launcher program (`cats-eye`, `pip.exe`), which locked-down PCs block.
@@ -104,7 +104,7 @@ What the owner sees:
 - `python -m cats_eye restart all` also closes the icon running in this session and starts it again, when one is running. `restart tray` does only that. So the workpc update step (pull, install, `restart all`) brings the icon onto the new code too.
 - On macOS, each of these says the tray icon is Windows only and exits with an error code.
 
-**What it shows.** Every 5 seconds it reads the database, opened read-only so it can neither make, upgrade nor change one, and asks the same code that makes the home page's header for the eye and the summary line. When a read is slow (a job that repeats every minute makes a long plan), it waits ten times as long as the read took, so the icon never keeps the PC busy. If that code lives inside `day.document`, the part that decides the eye and the summary is moved to a function that both call, so there is one way to decide it.
+**What it shows.** Every 5 seconds it reads the database, opened read-only so it can neither make, upgrade nor change one, and asks the same code that makes the home page's header for the eye and the summary line. When a read is slow (a job that repeats every minute makes a long plan), it waits ten times as long as the read took, so the icon never keeps the PC busy, but never more than 2 minutes: when the PC sleeps during a read, the hours asleep count as reading time. If that code lives inside `day.document`, the part that decides the eye and the summary is moved to a function that both call, so there is one way to decide it.
 
 - **The icon** is the eye in the header's four looks: green with a slit pupil, amber with a round pupil, red with a large round pupil and a ring, grey with no pupil. Colour is never the only sign.
 - **Grey** means the icon could not read cats-eye's data. The hover line gives the reason, for example "cats-eye: cannot read its data: this database was made by a newer cats-eye".
@@ -243,7 +243,7 @@ Each pull request gets the project's usual review at the PR. Pull request 3 has 
 - doctor warns when a policy switches off the `Run` list.
 - Pull request 2 merges before the workpc check, and the release waits for that check.
 - `tray on`, `tray off`, `restart tray`, and `restart all` including the icon.
-- The tray refreshes every 5 seconds and always shows today.
+- The tray refreshes every 5 seconds, or later after a slow read, and always shows today.
 - The tray's menu is only "Open dashboard" and "Close the tray icon".
 - The tab title carries the eye's words; "not answering" when the dashboard does not answer.
 - doctor's two tray lines are warnings at most.
