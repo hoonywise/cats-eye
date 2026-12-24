@@ -13,6 +13,10 @@ The newest work comes first.
 - `tests/browser/test_sql_page.py::test_a_sql_export_cannot_wait_for_a_command` failed once in a full macOS run on 2026-12-17. It waits up to 5 s for the form's error message. It passed 5 times out of 5 alone and in the full rerun, and why it was slow is not known.
 - During stage 1, one GitHub Windows job failed once in a runner test that checks a killed process is gone at once. It could not be repeated in 40 tries on a Windows PC. Four such tests now wait up to 5 s, and the cause was never pinned down.
 
+## Stage 5, the documents (2026-12-24)
+
+- In the home page's job list, the lines between the rows sit one pixel lower under "Last 5 days" and stop short before "On or off". The style meant for the day boxes of the job form, `.ce-days` (`src/cats_eye/dashboard/static/cats-eye.css:1047-1051`), also takes the list's "Last 5 days" cells, which carry the same class (`src/cats_eye/dashboard/static/home.js:232`), so they are no longer table cells. Looks only. It shows in the README's picture, so the picture is made again when this is fixed. Fix idea: `.ce-form .ce-days`. (Seen while making the README's picture.)
+
 ## PR #21: the tray and tab icons (2026-12-24)
 
 - An icon started from an administrator's terminal runs as an administrator, also after `restart all` or `restart tray` there. A normal terminal then cannot close it: Windows refuses the message, and `tray off` and `restart` say it did not close and to close it from its own menu (`src/cats_eye/tray_win.py:317-342`, `src/cats_eye/cli.py:46`). Not tried with a real administrator icon. (Reviews of the tray window and the tray commands.)
