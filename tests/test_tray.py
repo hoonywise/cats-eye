@@ -8,10 +8,11 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
-from cats_eye import dashboard, db, paths, store, tray
+from cats_eye import dashboard, db, doctor, paths, proc, store, tray, tray_win
 from cats_eye.dashboard import day
 from tests.builders import LA, World, at, job, local
 from tests.cli_helpers import saved
+from tests.helpers import wait_until
 
 NOW = local(9, 30)
 
@@ -272,6 +273,85 @@ def test_the_run_value_quotes_a_folder_with_spaces_and_a_drive_root():
     assert tray.run_value(python, PureWindowsPath("D:/")).endswith("--home D:\\ tray")
 
 
+def test_a_run_value_s_length_is_as_windows_counts_it():
+    assert tray.RUN_LIMIT == 260
+    assert tray.run_length("x" * 260) == 260
+    assert tray.run_length("x" * 258 + "\U0001f408") == 260  # an emoji is two
+
+
+@pytest.mark.parametrize("executable", ["python.exe", "pythonw.exe", "PythonW.exe"])
+@pytest.mark.parametrize("status", ["Valid", "NotSigned", "HashMismatch", None])
+def test_the_icon_s_python_is_the_windowless_one_only_when_that_is_signed(executable, status):
+    asked = []
+
+    def signed(file):
+        asked.append(file)
+        return status
+
+    folder = PureWindowsPath(r"C:\Py")
+    chosen = tray.python_to_use(folder / executable, signed)
+    assert asked == [folder / "pythonw.exe"]
+    assert chosen == folder / ("pythonw.exe" if status == "Valid" else "python.exe")
+
+
+def test_a_run_value_names_a_python_only_when_it_is_one_for_here():
+    here, home = PureWindowsPath(r"C:\Py\python.exe"), PureWindowsPath(r"D:\cats eye")
+    windowless = PureWindowsPath(r"C:\Py\pythonw.exe")
+    for executable in (here, windowless):  # whichever of the two asks
+        for python in (here, windowless):
+            value = tray.run_value(python, home)
+            assert tray.python_named(value, executable, home) == python
+            assert tray.python_named(value.upper(), executable, home) == python
+    other = PureWindowsPath(r"C:\Other\python.exe")
+    assert tray.python_named(tray.run_value(other, home), here, home) is None
+    assert tray.python_named(tray.run_value(here, PureWindowsPath("D:/")), here, home) is None
+    assert tray.python_named(tray.run_value(here, home) + " on", here, home) is None
+    assert tray.python_named(None, here, home) is None
+
+
+def test_a_started_icon_s_output_goes_to_its_file(home):
+    tray.start([sys.executable, "-c", "print('made up')"], home)
+    out = paths.logs_dir(home) / "tray.out"
+    wait_until(lambda: out.read_text().strip() == "made up")
+    assert not (paths.logs_dir(home) / "tray.log").exists()
+
+
+def test_an_icon_that_could_not_leave_the_group_is_logged(home, monkeypatch):
+    started = []
+
+    def spawn(args, log):
+        started.append((args, log))
+        return proc.Spawned(4242, left_parent_group=False)
+
+    monkeypatch.setattr(proc, "spawn_detached", spawn)
+    tray.start(["made", "up"], home)
+    assert started == [(["made", "up"], paths.logs_dir(home) / "tray.out")]
+    log = (paths.logs_dir(home) / "tray.log").read_text(encoding="utf-8")
+    assert "WARNING the icon started (process 4242) could not leave the group" in log
+
+
+def test_the_windows_parts_are_those_of_the_data_folder(home, monkeypatch):
+    key = object()
+    asked = []
+    monkeypatch.setattr(tray_win, "WindowsRunKey", lambda: key, raising=False)
+    for name in ("showing", "close"):
+        monkeypatch.setattr(
+            tray_win,
+            name,
+            lambda folder, name=name: not asked.append((name, folder)),
+            raising=False,
+        )
+    monkeypatch.setattr(tray, "start", lambda args, folder: asked.append((args, folder)))
+    monkeypatch.setattr(doctor, "default_run", lambda args: (0, b"NotSigned\r\n"))
+    parts = tray.windows_parts(home)
+    assert parts.key is key
+    assert asked == []
+    assert parts.showing() and parts.close()
+    parts.start(["made", "up"])
+    assert asked == [("showing", home), ("close", home), (["made", "up"], home)]
+    assert parts.signed(PureWindowsPath(r"C:\Py\pythonw.exe")) == "NotSigned"
+
+
 def test_the_windowless_python_is_beside_the_one_given():
     assert tray.windowless_python(PureWindowsPath(r"C:\Py\python.exe")) == PureWindowsPath(
         r"C:\Py\pythonw.exe"
@@ -290,14 +370,14 @@ def test_the_lock_and_title_follow_the_data_folder_whatever_its_case():
     assert tray.lock_name(PurePosixPath("/srv/Cats")) == tray.lock_name(PurePosixPath("/srv/cats"))
 
 
-def test_the_tray_does_not_import_flask():
+def test_the_tray_imports_no_flask_and_no_windows_part():
     done = subprocess.run(
         [
             sys.executable,
             "-c",
             "import sys, cats_eye.tray; "
-            "sys.exit(int(bool({'flask', 'waitress', 'cats_eye.dashboard.app'} "
-            "& set(sys.modules))))",
+            "sys.exit(int(bool({'flask', 'waitress', 'cats_eye.dashboard.app', 'cats_eye.cli', "
+            "'cats_eye.doctor', 'cats_eye.tray_win'} & set(sys.modules))))",
         ]
     )
     assert done.returncode == 0

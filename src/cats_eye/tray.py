@@ -1,7 +1,8 @@
 """What the Windows tray icon shows and how it starts: everything it decides, with no Windows
 call, so it is tested on every platform. It only reads cats-eye's data.
 
-It imports nothing from Flask or Waitress (see `cats_eye.dashboard`)."""
+It imports nothing from Flask or Waitress (see `cats_eye.dashboard`), and the Windows part only
+in `windows_parts`."""
 
 import contextlib
 import hashlib
@@ -14,11 +15,12 @@ from datetime import datetime, tzinfo
 from pathlib import Path, PurePath
 from typing import Protocol
 
-from cats_eye import dashboard, db, store
+from cats_eye import dashboard, db, logs, paths, proc, store
 from cats_eye.dashboard import day
 
 TIP_LIMIT = 127  # the longest hover line Windows takes, in UTF-16 units
 NOT_SERVING = "The dashboard is not running; the keep-alive starts it within 5 minutes."
+RUN_LIMIT = 260  # the longest `Run` value that Windows runs, in UTF-16 units
 READ_EVERY_S = 5.0
 READ_SHARE = 10  # a wait is at least this many times as long as the read before it
 PLATFORM = sys.platform
@@ -114,9 +116,57 @@ def run_value(python: PurePath, home: PurePath) -> str:
     return subprocess.list2cmdline(command(python, home))
 
 
+def run_length(value: str) -> int:
+    """A `Run` value's length as Windows counts it, to compare with RUN_LIMIT."""
+    return _units(value)
+
+
+def is_windowless(python: PurePath) -> bool:
+    """Whether this is `pythonw.exe`, which runs with no console window."""
+    return python.name.lower() == "pythonw.exe"
+
+
 def windowless_python(executable: PurePath) -> PurePath:
     """The `pythonw.exe` beside `executable`: it runs with no console window."""
     return executable.with_name("pythonw.exe")
+
+
+def console_python(executable: PurePath) -> PurePath:
+    """`executable`, or the `python.exe` beside it when it is `pythonw.exe` itself."""
+    return executable.with_name("python.exe") if is_windowless(executable) else executable
+
+
+def python_to_use(executable: PurePath, signed: Callable[[PurePath], str | None]) -> PurePath:
+    """The Python to start the icon with, for a cats-eye that runs under `executable`: the
+    windowless one when it is there and signed, else the one with a console. A PC that starts
+    signed programs only would block the first."""
+    windowless = windowless_python(executable)
+    return windowless if signed(windowless) == "Valid" else console_python(executable)
+
+
+def python_named(value: str | None, executable: PurePath, home: PurePath) -> PurePath | None:
+    """The Python that a `Run` value names, when the value is one that `tray on` could have
+    written under `executable` for this data folder; else None. Windows' paths have no case."""
+    if value is not None:
+        for python in (windowless_python(executable), console_python(executable)):
+            if value.casefold() == run_value(python, home).casefold():
+                return python
+    return None
+
+
+def start(args: Sequence[str], home: Path) -> None:
+    """Start a `command` as a process of its own, what it prints added to `logs/tray.out`. Raises
+    OSError or `proc.CannotStart` when it cannot be started."""
+    out = paths.logs_dir(home) / "tray.out"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    spawned = proc.spawn_detached(args, out)
+    if not spawned.left_parent_group:
+        with logs.scoped(home, "tray") as log:
+            log.warning(
+                "the icon started (process %d) could not leave the group of the process that "
+                "started it, and may end with it",
+                spawned.pid,
+            )
 
 
 def _folder_mark(home: PurePath) -> str:
@@ -163,3 +213,17 @@ class WindowsParts:
     start: Callable[[Sequence[str]], None]  # starts a command on its own
     # a file's Authenticode status word, None when it could not be read
     signed: Callable[[PurePath], str | None]
+
+
+def windows_parts(home: Path) -> WindowsParts:
+    """The real parts, which ask Windows, for this data folder."""
+    # Imported here: `tray_win` is empty off Windows, and the doctor asks this module things too.
+    from cats_eye import doctor, tray_win
+
+    return WindowsParts(
+        key=tray_win.WindowsRunKey(),  # pyright: ignore[reportAttributeAccessIssue]
+        showing=lambda: tray_win.showing(home),  # pyright: ignore[reportAttributeAccessIssue]
+        close=lambda: tray_win.close(home),  # pyright: ignore[reportAttributeAccessIssue]
+        start=lambda args: start(args, home),
+        signed=lambda file: doctor.signature_status(doctor.default_run, file),
+    )

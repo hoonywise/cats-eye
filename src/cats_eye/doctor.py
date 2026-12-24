@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, tzinfo
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, Literal
 
 from cats_eye import (
@@ -255,37 +255,42 @@ def _python() -> list[Result]:
     return [_fail(f"Python: {version} is too old, 3.12 or newer is needed ({sys.executable})")]
 
 
-def _signature(run: Run, platform: str) -> list[Result]:
-    if platform != "win32":
-        return []
-    path = sys.executable.replace("'", "''")
-    command = f"(Get-AuthenticodeSignature -LiteralPath '{path}').Status"
+def _read_signature(run: Run, path: PurePath) -> tuple[str | None, str]:
+    """The word that Windows PowerShell gives for a file's Authenticode signature, such as
+    `Valid` or `NotSigned`; None, with the reason, when it could not be read."""
+    quoted = str(path).replace("'", "''")
+    command = f"(Get-AuthenticodeSignature -LiteralPath '{quoted}').Status"
     powershell = _windows_program("WindowsPowerShell", "v1.0", "powershell.exe")
-    # A check that could not be carried out says nothing about the Python: a warning. Only a
-    # status that Windows PowerShell printed can fail it.
     try:
         code, out = run([powershell, "-NoProfile", "-Command", command])
     except (OSError, subprocess.TimeoutExpired) as error:
-        return [
-            _warn(
-                "Python signature: could not be checked "
-                f"(Windows PowerShell did not run: {type(error).__name__})"
-            )
-        ]
-    status = _decode(out, platform).strip()
-    if code == 0 and status == "Valid":
+        return None, f"Windows PowerShell did not run: {type(error).__name__}"
+    status = _decode(out, "win32").strip()
+    if status and (code == 0 or status != "Valid"):
+        return status, ""
+    return None, f"Windows PowerShell gave no answer, exit code {code}"
+
+
+def signature_status(run: Run, path: PurePath) -> str | None:
+    """A file's Authenticode status word, `Valid` for one that is signed; None when it could not
+    be read, as for a file that is not there. For Windows only."""
+    return _read_signature(run, path)[0]
+
+
+def _signature(run: Run, platform: str) -> list[Result]:
+    if platform != "win32":
+        return []
+    status, why = _read_signature(run, Path(sys.executable))
+    # A check that could not be carried out says nothing about the Python: a warning. Only a
+    # status that Windows PowerShell printed can fail it.
+    if status is None:
+        return [_warn(f"Python signature: could not be checked ({why})")]
+    if status == "Valid":
         return [_ok("Python signature: this Python is signed")]
-    if status and status != "Valid":
-        return [
-            _fail(
-                f"Python signature: this Python is not signed (status: {status}), "
-                "so the PC may block it; use the python.exe inside the virtual environment"
-            )
-        ]
     return [
-        _warn(
-            "Python signature: could not be checked "
-            f"(Windows PowerShell gave no answer, exit code {code})"
+        _fail(
+            f"Python signature: this Python is not signed (status: {status}), "
+            "so the PC may block it; use the python.exe inside the virtual environment"
         )
     ]
 

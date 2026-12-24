@@ -21,9 +21,10 @@ from typing import Any
 
 import pytest
 
-from cats_eye import db, logs, paths, proc, tray, tray_art, tray_win
+from cats_eye import db, doctor, logs, paths, proc, tray, tray_art, tray_win
 from cats_eye.clock import SystemClock
 from tests.builders import LA
+from tests.cli_helpers import run_cli
 from tests.helpers import wait_until
 
 if sys.platform != "win32":
@@ -1119,7 +1120,7 @@ def test_an_icon_started_again_that_could_not_leave_the_group_is_logged(
     console.left_group = False
     show_that_returns(home)
     assert len(console.started) == 1
-    assert "WARNING the icon started again (process 4242) could not leave" in log_of(home)
+    assert "WARNING the icon started (process 4242) could not leave the group" in log_of(home)
 
 
 def test_an_icon_with_a_console_of_its_own_says_when_one_is_showing(
@@ -1289,4 +1290,48 @@ def test_no_window_stays_for_an_icon_that_was_given_a_console(home: Path):
         tray_win.close(home)
         if first.poll() is None:
             first.kill()
+        end_what_is_left(home)
+
+
+# ---------------------------------------------------------------- the commands, with nothing faked
+
+
+@pytest.mark.parametrize("status", ["as it is", "NotSigned"])
+def test_the_commands_turn_the_icon_on_restart_it_and_turn_it_off(
+    status: str, home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Real processes, and the real registry under a name of this test's own. Through `python.exe`
+    when `pythonw.exe` is not signed."""
+    if status != "as it is":
+        monkeypatch.setattr(doctor, "signature_status", lambda run, file: status)
+    key = tray_win.WindowsRunKey(f"cats-eye-test-{uuid.uuid4()}")
+    monkeypatch.setattr(tray_win, "WindowsRunKey", lambda: key)
+    with_database(home)
+    here = Path(sys.executable)
+    try:
+        code, said = run_cli(home, "tray", "on")
+        assert code == 0, said
+        value = key.get()
+        assert value is not None and value in said
+        named = tray.python_named(value, here, home)
+        assert named is not None
+        assert status == "as it is" or named.name == "python.exe"
+        assert tray_win.showing(home)
+        window = window_of(home)
+        code, said = run_cli(home, "tray", "on")
+        assert (code, said.splitlines()[-1]) == (0, "The tray icon is already showing.")
+        code, said = run_cli(home, "restart", "tray")
+        assert (code, said) == (0, "The tray icon was closed and started again.\n")
+        assert window_of(home) != window
+        code, said = run_cli(home, "tray", "off")
+        assert code == 0, said
+        assert key.get() is None
+        assert tray_win.showing(home) is False
+        wait_until(lambda: not processes_of(home))
+        assert log_of(home).count("started (process") == 2
+        assert log_of(home).count("closed") == 2
+        assert (paths.logs_dir(home) / "tray.out").read_text() == ""
+    finally:
+        key.delete()
+        tray_win.close(home)
         end_what_is_left(home)

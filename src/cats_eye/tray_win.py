@@ -12,7 +12,7 @@ from datetime import tzinfo
 from pathlib import Path
 from typing import Any, Self
 
-from cats_eye import logs, paths, proc, tray, tray_art
+from cats_eye import logs, proc, tray, tray_art
 from cats_eye.clock import Clock
 
 if sys.platform == "win32":
@@ -385,24 +385,15 @@ if sys.platform == "win32":
 
         The one started never starts another. Its console has no window, and the mark in its
         environment tells it even if some Windows should say otherwise."""
-        command = tray.command(Path(sys.executable), home)
-        out = paths.logs_dir(home) / "tray.out"
         os.environ[_STARTED_AGAIN] = "1"
         try:
-            out.parent.mkdir(parents=True, exist_ok=True)
-            spawned = proc.spawn_detached(command, out)
+            tray.start(tray.command(Path(sys.executable), home), home)
         except (proc.CannotStart, OSError):
             log = logs.setup(home, "tray")
             log.exception("could not start again without a window, so the icon shows from here")
             return False
         finally:
             del os.environ[_STARTED_AGAIN]
-        if not spawned.left_parent_group:
-            with logs.scoped(home, "tray") as log:
-                log.warning(
-                    "the icon started again (process %d) could not leave this one's group",
-                    spawned.pid,
-                )
         return True
 
     def _make_icon(look: str, size: int) -> int:

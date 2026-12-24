@@ -3,7 +3,7 @@ import smtplib
 import subprocess
 import sys
 from datetime import timedelta
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from zoneinfo import ZoneInfo
 
 import keyring
@@ -500,6 +500,34 @@ def test_a_powershell_that_did_not_run_is_not_called_an_unsigned_python(  # type
     (sig,) = [r for r in results if r.text.startswith("Python signature")]
     assert sig.level == "warn" and "could not be checked" in sig.text
     assert type(error).__name__ in sig.text and "not signed" not in sig.text
+
+
+@pytest.mark.parametrize(
+    ("printed", "code", "status"),
+    [
+        ("Valid\r\n", 0, "Valid"),
+        ("NotSigned\r\n", 0, "NotSigned"),
+        ("NotSigned\r\n", 1, "NotSigned"),
+        ("", 1, None),  # such as for a file that is not there
+        ("Valid\r\n", 1, None),
+    ],
+)
+def test_the_signature_status_of_a_file_is_the_word_windows_gives(
+    printed: str, code: int, status: str | None
+) -> None:
+    run = _windows_run(signature=printed, code=code)
+    file = PureWindowsPath(r"C:\the owner's\pythonw.exe")
+    assert doctor.signature_status(run, file) == status
+    ((*_, command),) = run.calls  # type: ignore[attr-defined]
+    assert r"-LiteralPath 'C:\the owner''s\pythonw.exe'" in command
+
+
+@pytest.mark.parametrize(
+    "error", [OSError("this program is blocked"), subprocess.TimeoutExpired("powershell.exe", 30)]
+)
+def test_there_is_no_signature_status_when_powershell_did_not_run(error: Exception) -> None:
+    run = _windows_run(error=error)
+    assert doctor.signature_status(run, PureWindowsPath(r"C:\Py\pythonw.exe")) is None
 
 
 def test_a_program_is_started_without_the_module_folders_of_powershell_7(
