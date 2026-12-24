@@ -237,6 +237,11 @@ def test_a_slow_read_waits_longer():
     assert tray.wait_after(7.0) == 70.0
 
 
+def test_a_read_that_the_pc_slept_through_does_not_hold_up_the_next_one():
+    """The hours asleep count as reading time."""
+    assert tray.wait_after(8 * 3600) == tray.READ_AT_MOST_S == 120.0
+
+
 @pytest.mark.parametrize(
     ("attached", "in_venv", "own"),
     [

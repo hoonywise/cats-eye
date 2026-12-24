@@ -22,7 +22,8 @@ TIP_LIMIT = 127  # the longest hover line Windows takes, in UTF-16 units
 NOT_SERVING = "The dashboard is not running; the keep-alive starts it within 5 minutes."
 RUN_LIMIT = 260  # the longest `Run` value that Windows runs, in UTF-16 units
 READ_EVERY_S = 5.0
-READ_SHARE = 10  # a wait is at least this many times as long as the read before it
+READ_SHARE = 10  # a wait is this many times as long as the read before it, up to:
+READ_AT_MOST_S = 120.0
 PLATFORM = sys.platform
 
 
@@ -94,8 +95,9 @@ def _cut(text: str, limit: int) -> str:
 
 
 def wait_after(took_s: float) -> float:
-    """The seconds to wait before the next read, after one that took `took_s`."""
-    return max(READ_EVERY_S, READ_SHARE * took_s)
+    """The seconds to wait before the next read, after one that took `took_s`. Never more than
+    READ_AT_MOST_S: when the PC slept during the read, its hours asleep are in `took_s` too."""
+    return min(max(READ_EVERY_S, READ_SHARE * took_s), READ_AT_MOST_S)
 
 
 def console_is_its_own(attached: Collection[int], pid: int, parent: int, *, in_venv: bool) -> bool:
