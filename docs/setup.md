@@ -205,7 +205,7 @@ Change the file, then load it:
 .\.venv\Scripts\python -m cats_eye jobs load my-jobs.toml
 ```
 
-A loaded file replaces all jobs and shared things. What is not in the file is removed.
+A loaded file replaces all jobs and shared things. What is not in the file is removed. Shared things that you changed on the Settings page are replaced without asking.
 
 **If it says "Not saved",** the file is there already, and it still holds the older jobs. To save over it, add `--force`. Do this each time before you change the file again:
 
@@ -213,10 +213,10 @@ A loaded file replaces all jobs and shared things. What is not in the file is re
 .\.venv\Scripts\python -m cats_eye jobs save my-jobs.toml --force
 ```
 
-**If it says "this file would undo that",** nothing is loaded. The message names jobs that you added or changed in the dashboard, and that are different in the file.
+**If it says "this file would undo that",** nothing is loaded. The message names jobs that you added, changed or removed in the dashboard.
 
-- If you saved the file just before you changed it, the difference is your own change. Load the file with `--replace`.
-- If the file is older, loading it would lose what you did in the dashboard. Save the jobs again with `--force`, which also replaces the changes you made in the file. Make those once more, then load the file with `--replace`.
+- If you have changed no job in the dashboard since you saved the file, the difference is your own change. Load the file with `--replace`.
+- Otherwise loading it would lose what you did in the dashboard. Save the jobs again with `--force`, which also replaces the changes you made in the file. Make those once more, then load the file. If it is refused again, load it with `--replace`.
 
 ```powershell
 .\.venv\Scripts\python -m cats_eye jobs load my-jobs.toml --replace
