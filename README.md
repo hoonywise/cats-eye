@@ -27,7 +27,7 @@ cats-eye needs only one task in Task Scheduler: the one that starts cats-eye aga
 
 - **Start rules.** A job starts at set times on the days you choose, on a repeat such as every 6 hours, after another job, or only by hand. Times follow the PC's clock, also when daylight saving changes.
 - **"Not yet".** A script can answer "not yet, try again later" with an exit code you choose. That is neither a success nor a failure. No alert is sent, and the jobs after it do not start.
-- **Until it succeeds.** A repeating job can switch itself off after its first success. It stays off until you turn it on again.
+- **Until it succeeds.** A repeating job can switch itself off after its first success, until you turn it on again. A success from "Run now" counts only if you also ticked "then run the jobs that start after it".
 - **Retries and time limits.** A failed job can be tried again after a wait. A job that runs too long is stopped, together with everything it started.
 - **Shared things.** Jobs that use the same thing, such as a sign-in token, take turns.
 - **Checks.** A job can wait until a command or a SQL query says that the work it needs is ready.
@@ -52,7 +52,7 @@ python -m venv .venv
 .\.venv\Scripts\python -m pip install cats-eye
 ```
 
-The first command makes `.venv`, a Python environment for cats-eye alone. You do not have to activate it.
+The first command makes `.venv`, a Python environment for cats-eye alone. If Windows does not find `python`, type `py` in its place there. You do not have to activate the environment.
 
 ### Step 2: check the PC
 
@@ -63,6 +63,8 @@ The first command makes `.venv`, a Python environment for cats-eye alone. You do
 This looks for the things that commonly go wrong on a locked-down PC. The first five lines should say `ok`: Python, Python signature, Data folder, Database and Time zone.
 
 Some lines further down say `FAIL` or `WARN` now, and that is expected. The scheduler, the dashboard, the keep-alive and mail are not set up yet, there are no jobs, and the password store is checked fully only once the scheduler runs.
+
+Where a message from cats-eye says `python -m cats_eye`, type `.\.venv\Scripts\python -m cats_eye`. Plain `python` does not know cats-eye.
 
 ### Step 3: set up the keep-alive
 
@@ -81,7 +83,7 @@ This command changes nothing. It prints a block of PowerShell for you to use:
 
 cats-eye does not start at once. The keep-alive starts the scheduler and the dashboard at the next 5-minute mark, such as 10:05 or 10:10. A minute after that, run `doctor` again. The lines about the scheduler, the dashboard and the keep-alive should now say `ok`.
 
-**No administrator at hand?** You can still try cats-eye. Run each of these in its own PowerShell window. They print nothing while all is well, and cats-eye runs until you close the windows.
+**No administrator at hand?** You can still try cats-eye. Open two more windows in the cats-eye folder, as in step 1, and run one of these in each. Keep the first window for the later steps. The two print nothing while all is well, and cats-eye runs until you close them.
 
 ```powershell
 .\.venv\Scripts\python -m cats_eye scheduler
@@ -159,21 +161,21 @@ start = { after = "vendor-download" }
 - `download.py` ends with exit code 75 while the vendor's file is not there. cats-eye reads that as "not yet" and runs it again at its next time.
 - Once the download succeeds, "Vendor load" starts. The download then stays off until you turn it on for the next file.
 
-Save the file as `jobs.toml` in the cats-eye folder and load it:
+Change the `C:\work\...` folders and commands to your own first, or the jobs will start at their times, fail and send you email. Save the file as `jobs.toml` in the cats-eye folder and load it:
 
 ```powershell
 .\.venv\Scripts\python -m cats_eye jobs load jobs.toml
 ```
 
-The file becomes the whole list: a job that is not in it is removed. If that would undo a change you made in the dashboard, nothing is loaded, and the command says what you can do. To write the jobs you have now to a new file, use `jobs save` and a file name in place of `jobs load jobs.toml`.
+The file replaces all jobs and shared things: what is not in it is removed. If that would undo a change you made to a job in the dashboard, nothing is loaded, and the command says what you can do. It does not ask about shared things you changed on the Settings page. To write the jobs you have now to a new file, use `jobs save` and a file name in place of `jobs load jobs.toml`.
 
 ## Security and limits
 
-- **The dashboard is for this PC only.** It listens on 127.0.0.1, so other computers cannot reach it. Every change needs a secret token that the dashboard gives to its own pages, so another website in your browser cannot change your jobs.
-- **There is no login.** Signing in to the PC is the gate. A PC where several people are signed in at once is out of scope: any of them could open the dashboard and change your jobs.
+- **The dashboard is for this PC only.** It listens on 127.0.0.1, so other computers cannot reach it. Every change needs a secret token from the dashboard's own page, so another website in your browser cannot change your jobs.
+- **There is no login.** Any program or person on this PC that can open the dashboard can read your jobs, what they printed and the settings, though no stored password. They can also change your jobs, and so run any command as your Windows account. That includes another person signed in at the same time, so a PC where several people are signed in at once is out of scope.
 - **Jobs run as your Windows account,** without admin rights.
 - **Passwords stay in the PC's password store:** Windows Credential Manager, or the Keychain on a Mac. cats-eye never writes the mail password or a stored secret to its database, a jobs file, a log or an email. A stored secret can also be read from a file of your own, such as `.env`.
-- **What a job prints stays on the PC,** in cats-eye's data folder, `%LOCALAPPDATA%\cats-eye`. It is never put in an email. It is removed after 30 days, and the history of runs after 90.
+- **What a job prints stays on the PC,** in cats-eye's data folder, `%LOCALAPPDATA%\cats-eye`. It is saved as it is, so a job that prints its secret has it there. It is never put in an email. It is removed after 30 days, and the history of runs after 90.
 - **Nothing runs while the PC is off or asleep,** and nothing can tell you so until it is back. Then the latest run each job missed still starts, if it is less than 4 hours late. You can change that time for each job.
 - **One PC, one person.** cats-eye does not spread jobs over several PCs, and jobs cannot pass data to each other.
 - **On macOS** there is no keep-alive and no tray icon. You start the scheduler and the dashboard yourself.
