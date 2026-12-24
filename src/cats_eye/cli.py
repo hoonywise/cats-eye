@@ -31,6 +31,7 @@ from cats_eye import (
     store,
     stored_secrets,
     today,
+    tray,
 )
 from cats_eye.clock import Clock, SystemClock, local_zone, to_text
 from cats_eye.connections import KINDS
@@ -52,6 +53,18 @@ def _dashboard(args: argparse.Namespace) -> int:
     return process.run(
         paths.home(str(args.home) if args.home else None), args.clock, port=args.port
     )
+
+
+def _tray(args: argparse.Namespace) -> int:
+    if tray.PLATFORM != "win32":
+        print("The tray icon is Windows only.")
+        return 1
+    # Imported here, and its names unknown to a type checker elsewhere: they exist on Windows only.
+    from cats_eye import tray_win
+
+    show = tray_win.show  # pyright: ignore[reportAttributeAccessIssue]
+    windowless = Path(sys.executable).name.lower() == "pythonw.exe"
+    return show(_home(args), args.clock, _zone(args), windowless=windowless)
 
 
 def _keeper(args: argparse.Namespace) -> int:
@@ -770,6 +783,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--port", type=_port, help="listen on this port for this run only (it is not saved)"
     )
     dashboard_parser.set_defaults(func=_dashboard)
+    commands.add_parser("tray", help="show the Windows tray icon until it is closed").set_defaults(
+        func=_tray
+    )
     port = commands.add_parser("port", help="show the dashboard's address, or change its port")
     port.add_argument("number", nargs="?", type=_port, help="the port to use from its next start")
     port.set_defaults(func=_dashboard_port)
