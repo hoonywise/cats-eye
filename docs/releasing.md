@@ -2,7 +2,7 @@
 
 Follow this list for every release, from the top. Steps marked **first release only** are skipped later.
 
-**Steps that change things outside the PC** are going public, uploading, and the tag with the GitHub release. Each is done only when the owner says so at that moment. An earlier yes does not count.
+**Steps that change things outside the PC** are going public, uploading, removing the account-wide token, and the tag with the GitHub release. Each is done only when the owner says so at that moment. An earlier yes does not count.
 
 **A file uploaded to PyPI cannot be replaced.** PyPI never takes the same file name again, also after you delete it. A mistake needs a new version. So everything before the upload is checked first. If anything changes after the build, start again at step 2.
 
@@ -17,6 +17,13 @@ You need `uv`, `gh` (signed in), and the repository's `.venv` with the `dev` and
 ```sh
 .venv/bin/python -m pip install -e ".[dev,browser]"
 PLAYWRIGHT_BROWSERS_PATH="$PWD/.browsers" .venv/bin/python -m playwright install chromium
+```
+
+`ruff` and `pyright` are not among those extras. Install them once, on their own:
+
+```sh
+uv tool install ruff
+uv tool install pyright
 ```
 
 ## 1. Get the release commit ready
@@ -115,19 +122,32 @@ shasum -a 256 dist/*
 
 ## 4. Fresh installs of the wheel
 
-Do this on a Mac and on a Windows PC. Follow [the setup guide](setup.md) word for word, with two changes:
+**Do these installs only on a Mac and on a Windows PC where cats-eye runs no real jobs.** An install cannot be kept apart from a real one. The password store, the keep-alive's task, the tray icon's start at sign-in and port 2287 are shared, whatever `--home` says. Another Windows account on the same PC is not enough: the task's name and the port belong to the whole PC.
 
-- In place of `pip install cats-eye`, install the wheel: `pip install` and the path of the `.whl` file.
-- Use a temporary data folder, so that no real job is touched: add `--home <folder>` right after `cats_eye` in every command.
-
-**`--home` does not separate everything.** The password store is the real one, and `doctor` writes to it. The keep-alive's task, the tray icon's start at sign-in and port 2287 are also the same for every data folder. So on a PC where cats-eye runs real jobs, skip parts 4 and 10 of the guide, do not delete password entries, and use another port. Do parts 4 and 10 on a PC or account that runs none.
-
-**On a Mac:** follow part 13 in a new folder. A good result: `--version` prints the version, `doctor` has no `FAIL` except for parts you did not do, and the dashboard page loads.
-
-**On a Windows PC with a taskbar** (at the screen or over remote desktop, not over SSH): copy the wheel there, and check that its checksum is the same:
+See first whether cats-eye is in use. On a Windows PC, in PowerShell:
 
 ```powershell
-Get-FileHash .\cats_eye-0.1.0-py3-none-any.whl
+Get-ScheduledTask -TaskName "cats-eye*" -ErrorAction SilentlyContinue; Test-Path "$env:LOCALAPPDATA\cats-eye"
+```
+
+On a Mac:
+
+```sh
+ls -d "$HOME/Library/Application Support/cats-eye"
+```
+
+A PC that is free to use prints only `False`, and a Mac that is free says "No such file or directory". Anything else means that cats-eye is or was used there, so treat it as real. The same goes for a computer where you know of jobs in a data folder given with `--home`: these commands do not see it.
+
+### On a computer with no real jobs
+
+Follow [the setup guide](setup.md) word for word, removal included, with one change: where it says `pip install cats-eye`, write `pip install` and the path of the `.whl` file. Do not add `--home`: the guide is tested as people will follow it. Before you start, see that the guide's folder for cats-eye does not exist yet, such as `~/cats-eye` on a Mac, because removal deletes it.
+
+**On the Mac:** follow part 13. A good result: `--version` prints the version, `doctor` has no `FAIL` except for parts you did not do, and the dashboard page loads.
+
+**On a Windows PC with a taskbar** (at the screen or over remote desktop, not over SSH): copy the wheel there, into a folder that holds no other wheel, and see that its checksum is the one from step 3:
+
+```powershell
+Get-FileHash .\cats_eye-*.whl
 ```
 
 A good result: `--version`, `doctor` and the dashboard page as on the Mac, and then:
@@ -136,7 +156,32 @@ A good result: `--version`, `doctor` and the dashboard page as on the Mac, and t
 - Write down the name Windows lists the icon under, in Settings > Personalization > Taskbar > "Other system tray icons", and in Settings > Apps > Startup. The guide can only say it "may" be Python.
 - Write down what the administrator's window prints after the block is pasted. Compare it with part 4 of the guide.
 
-If the guide is wrong anywhere, fix it through a pull request and start again at step 2. When you are done, remove the test install with part 12 of the guide, keeping to the warning above.
+If the guide is wrong anywhere, fix it through a pull request and start again at step 2. When you are done, remove the test install with part 12 of the guide, or with "Remove it" in part 13 on the Mac.
+
+### If your only computer of one kind runs real jobs
+
+There, do only what is in this list:
+
+1. Make a new folder for the install, and another, empty one for the data.
+2. In the install folder, make `.venv` and install the wheel.
+3. Run `--version`.
+4. Run `doctor`. It replaces the test value that all installs share, so run the real cats-eye's `doctor` afterwards.
+5. Give the test install another port, then start its two parts by hand, as in "Without an administrator" in part 4 of the guide. Open the dashboard at that port.
+6. To remove it, press Ctrl+C in the two windows and delete the two new folders. Delete nothing else.
+
+Every `cats_eye` command there has `--home` and the new data folder. On Windows:
+
+```powershell
+.\.venv\Scripts\python -m cats_eye --home <data folder> --version
+.\.venv\Scripts\python -m cats_eye --home <data folder> doctor
+.\.venv\Scripts\python -m cats_eye --home <data folder> port 2300
+.\.venv\Scripts\python -m cats_eye --home <data folder> scheduler
+.\.venv\Scripts\python -m cats_eye --home <data folder> dashboard
+```
+
+The last two run one in each window. On a Mac, write `./.venv/bin/python`.
+
+Enter no passwords. Do not run `setup`'s block, `tray`, `mail`, `secrets`, `connections` or `restart`, and do not follow the guide's removal steps. The block and the tray icon cannot be tested on such a PC: they need another one. If there is none, tell the owner that they were not tested.
 
 ## 5. Before going out
 
@@ -148,7 +193,28 @@ git ls-remote --heads origin
 
 A good result: only `refs/heads/main`.
 
-Look once more that nothing from any organization is in the repository, its history, or its pull requests. All of them become public.
+Look once more that nothing from any organization is in the repository, its history, its pull requests or its issues. All of them become public.
+
+Ask the owner for the names to look for, such as those of the organization, its servers and its tables. Type each at the prompt, so that it is not written in a file. `read` waits for it:
+
+```sh
+read -r WORD
+```
+
+Then search the files of every commit, the commit messages, and the issues and pull requests:
+
+```sh
+git grep -n -i -e "$WORD" $(git rev-list --all)
+git log --all -i --grep="$WORD" --oneline
+gh search issues "$WORD" --repo hoonywise/cats-eye --include-prs
+```
+
+A good result: the last three print nothing. Then read through the pull requests and issues, with their comments, since a search does not find everything:
+
+```sh
+gh pr list --state all --limit 200
+gh issue list --state all --limit 200
+```
 
 ## 6. Go public (first release only, on the owner's word)
 
@@ -226,13 +292,15 @@ uvx twine upload --non-interactive dist/*
 
 A good result: a progress bar for each of the two files, and "View at:" with the project's address. "Credential not found" means that the token is not kept: nothing was uploaded.
 
-### Replace the account-wide token (first release only)
+**If the upload stops after the first file,** do not build again. Check that `shasum -a 256 dist/*` gives the sums from step 3, and run the same upload command again with the same `dist/`. PyPI takes a file that is byte for byte the one it has, without an error.
+
+### Replace the account-wide token (first release only, on the owner's word)
 
 1. The owner makes a second token on PyPI, with the scope "Project: cats-eye".
 2. Run the `keyring set` command above again and paste the new token. It replaces the first.
 3. On PyPI, in Account settings > "API tokens", remove the first token with "Remove token".
 
-A good result: the list shows only the project's token. It is first used at the next release.
+A good result: the first token is no longer in the list, and the project's token is. It is first used at the next release.
 
 ## 8. Tag and GitHub release (on the owner's word)
 
@@ -269,10 +337,15 @@ Open `https://pypi.org/project/cats-eye/`. A good result: the page shows this ve
 
 ## 10. Move the PCs that run cats-eye
 
-This is for the PCs that run cats-eye from a clone of the repository. See that no job is running, then do all of it as one step:
+This is for the PCs that run cats-eye from a clone of the repository. First see that no job is running:
 
 ```powershell
 .\.venv\Scripts\python -m cats_eye today
+```
+
+Then do all of this as one step:
+
+```powershell
 git pull --ff-only
 git rev-parse HEAD
 .\.venv\Scripts\python -m pip install -e .

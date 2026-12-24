@@ -215,8 +215,8 @@ A loaded file replaces all jobs and shared things. What is not in the file is re
 
 **If it says "this file would undo that",** nothing is loaded. The message names jobs that you added, changed or removed in the dashboard.
 
-- If you have changed no job in the dashboard since you saved the file, the difference is your own change. Load the file with `--replace`.
-- Otherwise loading it would lose what you did in the dashboard. Save the jobs again with `--force`, which also replaces the changes you made in the file. Make those once more, then load the file. If it is refused again, load it with `--replace`.
+- If you have changed no job since you saved the file, in the dashboard or with a command such as `off`, the difference is your own change. Load the file with `--replace`.
+- Otherwise loading it can undo what you changed since. Save the jobs again with `--force`, which also replaces the changes you made in the file. Make those once more, then load the file. If it is refused again, load it with `--replace`.
 
 ```powershell
 .\.venv\Scripts\python -m cats_eye jobs load my-jobs.toml --replace
