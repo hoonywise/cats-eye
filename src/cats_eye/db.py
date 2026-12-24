@@ -75,10 +75,27 @@ CREATE TABLE secret_uses (job_key TEXT NOT NULL, env_name TEXT NOT NULL, secret 
     "ALTER TABLE runs ADD COLUMN job_at_turn TEXT;",
 )
 SCHEMA_VERSION = len(_STEPS)
+_TIMEOUT_S = 30  # how long a connection waits for another's lock
 
 
 class NewerDatabase(Exception):
     """The database was made by a newer cats-eye than this one."""
+
+
+class NoDatabase(Exception):
+    """There is no database in the data folder to read."""
+
+    def __init__(self) -> None:
+        super().__init__("there is no database in the data folder")
+
+
+class OlderDatabase(Exception):
+    """The database is below this cats-eye's version, and a reader does not upgrade it."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "the database is from an older cats-eye; the scheduler updates it when it starts"
+        )
 
 
 def _version(conn: sqlite3.Connection) -> int:
@@ -98,20 +115,47 @@ def _upgrade(conn: sqlite3.Connection) -> None:
                 conn.execute(f"PRAGMA user_version = {version + 1}")
 
 
+def _open(database: Path | str, *, uri: bool = False) -> sqlite3.Connection:
+    """A connection as cats-eye uses one: rows by name, no transaction unless one is begun."""
+    conn = sqlite3.connect(database, timeout=_TIMEOUT_S, isolation_level=None, uri=uri)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _refuse_newer(conn: sqlite3.Connection) -> None:
+    if _version(conn) > SCHEMA_VERSION:
+        raise NewerDatabase(
+            f"this database was made by a newer cats-eye (version {_version(conn)}); "
+            "update cats-eye to use it"
+        )
+
+
 def connect(home: Path) -> sqlite3.Connection:
     home.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(paths.db_file(home), timeout=30, isolation_level=None)
+    conn = _open(paths.db_file(home))
     try:
-        conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         _upgrade(conn)
-        if _version(conn) > SCHEMA_VERSION:
-            raise NewerDatabase(
-                f"this database was made by a newer cats-eye (version {_version(conn)}); "
-                "update cats-eye to use it"
-            )
+        _refuse_newer(conn)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def connect_to_read(home: Path) -> sqlite3.Connection:
+    """The database opened read-only, for a part that only looks. It never makes the folder or
+    the database and never upgrades one: it raises NoDatabase, OlderDatabase or NewerDatabase."""
+    file = paths.db_file(home)
+    if not file.is_file():
+        raise NoDatabase
+    conn = _open(file.absolute().as_uri() + "?mode=ro", uri=True)
+    try:
+        if _version(conn) < SCHEMA_VERSION:
+            raise OlderDatabase
+        _refuse_newer(conn)
     except BaseException:
         conn.close()
         raise

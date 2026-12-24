@@ -1,6 +1,7 @@
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -101,6 +102,51 @@ def test_a_database_from_a_newer_cats_eye_is_refused(home):
     db.connect(home).execute("PRAGMA user_version = 99")
     with pytest.raises(db.NewerDatabase):
         db.connect(home)
+
+
+def test_connect_to_read_reads_while_a_writer_is_open_and_cannot_write(home):
+    with closing(db.connect(home)) as writer:
+        writer.execute("INSERT INTO settings VALUES ('a', '1')")
+        with db.transaction(writer):
+            writer.execute("INSERT INTO settings VALUES ('b', '2')")
+            with closing(db.connect_to_read(home)) as reader:
+                assert reader.isolation_level is None
+                rows = reader.execute("SELECT * FROM settings").fetchall()
+                assert [(row["key"], row["value"]) for row in rows] == [("a", "1")]
+                with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                    reader.execute("DELETE FROM settings")
+
+
+def test_connect_to_read_takes_a_folder_whose_name_a_uri_would_change(tmp_path):
+    folder = tmp_path / "cats eye #1 %20"
+    with closing(db.connect(folder)) as writer:
+        writer.execute("INSERT INTO settings VALUES ('a', '1')")
+    with closing(db.connect_to_read(folder)) as reader:
+        assert reader.execute("SELECT value FROM settings").fetchone()[0] == "1"
+
+
+def test_connect_to_read_makes_no_database(home, tmp_path):
+    for folder in (home, tmp_path / "absent"):
+        with pytest.raises(db.NoDatabase, match="^there is no database in the data folder$"):
+            db.connect_to_read(folder)
+    assert list(home.iterdir()) == []
+    assert not (tmp_path / "absent").exists()
+
+
+@pytest.mark.parametrize(
+    ("version", "error", "says"),
+    [
+        (db.SCHEMA_VERSION - 1, db.OlderDatabase, "from an older cats-eye; the scheduler"),
+        (db.SCHEMA_VERSION + 1, db.NewerDatabase, "made by a newer cats-eye"),
+    ],
+)
+def test_connect_to_read_refuses_another_version_and_keeps_it(home, version, error, says):
+    with closing(db.connect(home)) as writer:
+        writer.execute(f"PRAGMA user_version = {version}")
+    with pytest.raises(error, match=says):
+        db.connect_to_read(home)
+    with closing(sqlite3.connect(paths.db_file(home))) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == version
 
 
 def test_blocks_inside_a_transaction_commit_together(home):
