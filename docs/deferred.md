@@ -13,6 +13,18 @@ The newest work comes first.
 - `tests/browser/test_sql_page.py::test_a_sql_export_cannot_wait_for_a_command` failed once in a full macOS run on 2026-12-17. It waits up to 5 s for the form's error message. It passed 5 times out of 5 alone and in the full rerun, and why it was slow is not known.
 - During stage 1, one GitHub Windows job failed once in a runner test that checks a killed process is gone at once. It could not be repeated in 40 tries on a Windows PC. Four such tests now wait up to 5 s, and the cause was never pinned down.
 
+## PR #21: the tray and tab icons (2026-12-24)
+
+- An icon started from an administrator's terminal runs as an administrator, also after `restart all` or `restart tray` there. A normal terminal then cannot close it: Windows refuses the message, and `tray off` and `restart` say it did not close and to close it from its own menu (`src/cats_eye/tray_win.py:317-343`, `src/cats_eye/cli.py:46`). Not tried with a real administrator icon. (Reviews of the tray window and the tray commands.)
+- An account has one sign-in value, named `cats-eye` (`src/cats_eye/cli.py:84-121`). With two data folders, `tray on` for the second replaces the first's without a word, and `tray off` for either removes it. doctor says when the value names another data folder. (Review of the tray commands.)
+- `tray on` in a session with no taskbar, such as SSH, says the icon is showing: its process runs, but nobody can see it (`src/cats_eye/cli.py:153-173`). (Review of the tray commands.)
+- An icon started by hand in a virtual environment (`python -m cats_eye tray`, or `pythonw.exe`) keeps the folder it was typed in from being renamed or deleted, since the environment's small launcher stays in it. One started by `tray on` or `restart` does not (`src/cats_eye/tray.py:157-173`). (Review of doctor's tray lines.)
+- With `python.exe` in place of `pythonw.exe`, an icon that cannot start itself again without a window runs in the first process, and its console window stays open (`src/cats_eye/tray_win.py:392-408`). (Review of the tray window.)
+- With a data folder on a network path (`\\server\share`), the icon would be grey: SQLite does not take the address that `Path.as_uri` makes of one (`src/cats_eye/db.py:155`). Not tried on Windows. The database's mode (WAL) does not work over a network anyway. (Review of the tray's decisions.)
+- With a job that repeats every minute, one look at the day takes seconds, so the icon waits up to about a minute between looks (`src/cats_eye/tray.py:96-98`). The slow plan itself is under PR #20 below. (Measured before the tray was built.)
+- At 16 pixels the red tab icon's ring is paler above and below the eye than the tray's, which is drawn to whole pixels (`src/cats_eye/dashboard/static/eye-bad.svg`). (Review of the tab icon.)
+- No test that the home page keeps the plain eye and the title "cats-eye" before its first answer (`src/cats_eye/dashboard/static/home.js:86-94`). (Review of the tab icon.)
+
 ## PR #20: the stage 1 re-check (2026-12-18)
 
 Found while fixing the stage 1 findings: by the review of each fix, by the final review of the whole pull request, and by CrossCheck's review of it. Each line ends with the fix or the review it came from.
