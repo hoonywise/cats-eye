@@ -555,7 +555,7 @@ Settled on 2026-12-24, before the first task: the package can only name `README.
   - `authors = [{ name = "Jihoon Ahn", email = "hoonywise@proton.me" }]`
   - keywords, and classifiers for Windows, macOS, Python 3.12, 3.13 and 3.14 (3.14 added on the owner's word, 2026-12-24)
   - `[project.urls]` for the repository, its issues and the setup guide
-  - `[tool.hatch.build.targets.sdist] include = ["src", "tests", "README.md", "LICENSE", "docs/setup.md", "pyproject.toml"]`
+  - `[tool.hatch.build.targets.sdist] include = ["/src", "/tests", "/README.md", "/LICENSE", "/docs/setup.md", "/pyproject.toml"]` (without the leading `/` each matches in any folder)
   
   There is still no `[project.scripts]`.
 - [ ] **Step 3:** `uv build`, then `unzip -l dist/*.whl`. Expected: it lists `templates/`, `static/` (with the four `eye-*.svg`), `tray.py`, `tray_art.py` and `tray_win.py`. `dist/` is gitignored; add it there if it is not. `twine check` waits for the README (Task 16).
