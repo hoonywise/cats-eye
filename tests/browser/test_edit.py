@@ -682,6 +682,27 @@ def test_running_the_checks_waits_longer_than_the_usual_answer_time(settings_ser
     expect(page.locator("#checks-waiting")).to_be_hidden()
 
 
+def test_the_checks_are_given_time_for_both_signatures(settings_served, page):
+    """doctor asks PowerShell for two signatures, `python.exe`'s and `pythonw.exe`'s, and each may
+    take up to 30 seconds."""
+    page.add_init_script(
+        """window.waits = [];
+        const real = window.setTimeout;
+        window.setTimeout = (then, ms, ...rest) => {
+            window.waits.push(ms);
+            return real(then, ms, ...rest);
+        };"""
+    )
+    page.goto(f"{settings_served.url}/settings")
+    expect(page.locator("#m-password-state")).to_have_text("stored")
+    page.get_by_role("button", name="Send a test").click()
+    expect(page.locator("#mail-said li")).to_have_count(1)
+    assert max(page.evaluate("window.waits")) == 120_000
+    page.get_by_role("button", name="Run the checks").click()
+    expect(page.locator("#checks-list li").first).to_be_visible()
+    assert max(page.evaluate("window.waits")) == 150_000
+
+
 RESTARTED = "Not done: the dashboard has restarted. This page will reload."
 
 

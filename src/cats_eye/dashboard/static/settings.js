@@ -24,10 +24,12 @@ import { get, post } from "./api.js";
 import { ask, failureWords } from "./dialog.js";
 import { make } from "./dom.js";
 
-// The mail test and a connection's Test are each allowed this long. The checks wait this long and
-// 40 s more for each database connection, which doctor tests in turn (10 s for its secret, 30 s
-// to answer); they sign in to the mail server too, and run doctor's commands.
+// The mail test and a connection's Test are each allowed this long. The checks wait this long, 30 s
+// more for the second signature that doctor asks PowerShell for, and 40 s more for each database
+// connection, which doctor tests in turn (10 s for its secret, 30 s to answer); they sign in to the
+// mail server too, and run doctor's other commands.
 const LONG_WAIT_MS = 120_000;
+const SECOND_SIGNATURE_MS = 30_000;
 const CONNECTION_CHECK_MS = 40_000;
 // How long to wait before asking again after a failure: the home page's pace.
 const RETRY_MS = 3000;
@@ -642,7 +644,8 @@ async function runChecks() {
   sayError("checks-error", null);
   list.replaceChildren();
   try {
-    const within = LONG_WAIT_MS + CONNECTION_CHECK_MS * doc.connections.length;
+    const connections = CONNECTION_CHECK_MS * doc.connections.length;
+    const within = LONG_WAIT_MS + SECOND_SIGNATURE_MS + connections;
     const answer = await post("/api/settings/checks", {}, { within });
     list.replaceChildren(
       ...answer.checks.map((check) => {
