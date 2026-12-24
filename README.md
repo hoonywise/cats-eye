@@ -172,7 +172,7 @@ The file replaces all jobs and shared things: what is not in it is removed. If t
 ## Security and limits
 
 - **The dashboard is for this PC only.** It listens on 127.0.0.1, so other computers cannot reach it. Every change needs a secret token from the dashboard's own page, so another website in your browser cannot change your jobs.
-- **There is no login.** Any program or person on this PC that can open the dashboard can read your jobs, what they printed and the settings, though no stored password. They can also change your jobs, and so run any command as your Windows account. That includes another person signed in at the same time, so a PC where several people are signed in at once is out of scope.
+- **There is no login.** Any program or person on this PC that can open the dashboard can read your jobs, what they printed and the settings. They can also change your jobs, and so run any command as your Windows account, such as one that prints a stored secret. That includes another person signed in at the same time, so a PC where several people are signed in at once is out of scope.
 - **Jobs run as your Windows account,** without admin rights.
 - **Passwords stay in the PC's password store:** Windows Credential Manager, or the Keychain on a Mac. cats-eye never writes the mail password or a stored secret to its database, a jobs file, a log or an email. A stored secret can also be read from a file of your own, such as `.env`.
 - **What a job prints stays on the PC,** in cats-eye's data folder, `%LOCALAPPDATA%\cats-eye`. It is saved as it is, so a job that prints its secret has it there. It is never put in an email. It is removed after 30 days, and the history of runs after 90.
