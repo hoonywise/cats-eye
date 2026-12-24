@@ -99,7 +99,7 @@ What the owner sees:
 
 - `python -m cats_eye tray` shows the icon in this session until it is closed. A second one in the same session for the same data folder does nothing and says so.
 - `python -m cats_eye tray on` makes the icon start at every sign-in, then starts it now if it is not running. It writes one value, named `cats-eye`, under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`: the full path of this environment's `pythonw.exe` (the windowless Python next to `sys.executable`), then `-m cats_eye --home "<data folder>" tray`. The data folder is always written, so the icon reads the same data whatever the environment says at sign-in. It prints what it wrote.
-- **When `pythonw.exe` is missing or not signed** (doctor's check, 5.3), `tray on` writes `python.exe` instead and says so; the icon then hides its own console window as it starts, so only a brief flash shows at sign-in. A terminal it was typed into is not its own, and stays. A blocked start is reported to IT on a locked-down PC, so the setup guide's order is: `doctor` first (it checks the signature without running anything), then `tray` once by hand, then `tray on`.
+- **When `pythonw.exe` is missing or not signed** (doctor's check, 5.3), `tray on` writes `python.exe` instead and says so; the icon then starts itself again with no window and lets its console close, so only a brief flash shows at sign-in. A terminal it was typed into is not its own, and stays. A blocked start is reported to IT on a locked-down PC, so the setup guide's order is: `doctor` first (it checks the signature without running anything), then `tray` once by hand, then `tray on`.
 - `python -m cats_eye tray off` removes that value and closes the icon running in this session.
 - `python -m cats_eye restart all` also closes the icon running in this session and starts it again, when one is running. `restart tray` does only that. So the workpc update step (pull, install, `restart all`) brings the icon onto the new code too.
 - On macOS, each of these says the tray icon is Windows only and exits with an error code.
@@ -239,7 +239,7 @@ Each pull request gets the project's usual review at the PR. Pull request 3 has 
 ## 10. Designer's calls
 
 - The tray icon is built on `ctypes`, reads the database, and starts at sign-in from the `Run` key (section 4).
-- `tray on` falls back to `python.exe` with its console hidden when `pythonw.exe` is missing or not signed; the guide's order is doctor, `tray` by hand, then `tray on`.
+- `tray on` falls back to `python.exe`, whose console closes at once, when `pythonw.exe` is missing or not signed; the guide's order is doctor, `tray` by hand, then `tray on`.
 - doctor warns when a policy switches off the `Run` list.
 - Pull request 2 merges before the workpc check, and the release waits for that check.
 - `tray on`, `tray off`, `restart tray`, and `restart all` including the icon.

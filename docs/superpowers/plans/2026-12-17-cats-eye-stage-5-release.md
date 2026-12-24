@@ -344,7 +344,7 @@ Settled on 2026-12-23, before the first task; the tasks below already say it:
 
 - The tray opens the database **read-only**. `db.connect` makes a missing database and upgrades an older one, which would break "the tray icon never writes to cats-eye's data".
 - It reads **on a thread of its own**, and waits 5 seconds or ten times as long as the last read took, whichever is longer. One read takes about 10 ms with a dozen ordinary jobs, but about 7 s with a job that repeats every minute (measured); read every 5 s, that would keep a processor core busy all day, and freeze the icon's menu.
-- It hides its console window **only when no one else uses it**. Started by hand from a terminal, the console is that terminal's.
+- When `python.exe` gave it a console of its own, it **starts itself again with no window** and lets that console close, in place of hiding it: Windows Terminal, the usual terminal on Windows 11, only minimizes a console asked to hide (seen on Windows 11 while building Task 9). Started by hand from a terminal, the console is that terminal's, and stays.
 - What a started icon prints goes to `logs/tray.out`, as the other parts' output does; its log is `logs/tray.log`.
 - `close` says True once the icon's **lock is free**, not once its window is gone; else a restart could start an icon that finds the old one's lock and ends.
 - The review at the pull request is `/peer-review`; CrossCheck is on hold.
@@ -378,7 +378,7 @@ Settled on 2026-12-23, before the first task; the tasks below already say it:
   - `tip(words: str, summary: str, *, dashboard_running: bool) -> str`
   - `read(home: Path, now: datetime, tz: tzinfo) -> Shown` (never raises; opens with `db.connect_to_read` and closes it again)
   - `READ_EVERY_S = 5.0`, `READ_SHARE = 10` and `wait_after(took_s: float) -> float`, which is `max(READ_EVERY_S, READ_SHARE * took_s)`
-  - `console_is_its_own(attached: Collection[int], pid: int, parent: int, *, in_venv: bool) -> bool`: whether only the icon uses its console, so it may hide it. `attached` is every process attached to the console. True when each is `pid`, or, in a virtual environment, `parent` (there `python.exe` is a small launcher that starts the real Python and stays attached). False when `attached` is empty.
+  - `console_is_its_own(attached: Collection[int], pid: int, parent: int, *, in_venv: bool) -> bool`: whether only the icon uses its console, so it may let it close. `attached` is every process attached to the console. True when each is `pid`, or, in a virtual environment, `parent` (there `python.exe` is a small launcher that starts the real Python and stays attached). False when `attached` is empty.
   - `run_value(python: PurePath, home: PurePath) -> str`
   - `windowless_python(executable: PurePath) -> PurePath` (the `pythonw.exe` beside it)
   - `lock_name(home: PurePath) -> str` and `window_title(home: PurePath) -> str`
@@ -424,7 +424,7 @@ Settled on 2026-12-23, before the first task; the tasks below already say it:
 
 ### Task 9: The Windows tray
 
-**Files:** Create `src/cats_eye/tray_win.py`. Test: `tests/test_tray_win.py` (Windows only).
+**Files:** Create `src/cats_eye/tray_win.py`. Modify `src/cats_eye/cli.py` (the bare `tray` command, which the tests start). Test: `tests/test_tray_win.py` (Windows only), `tests/test_cli_tray.py`.
 
 **Interfaces:**
 - Consumes: `tray.read`, `tray.wait_after`, `tray.console_is_its_own`, `tray.lock_name`, `tray.window_title`, `tray.RunKey`, `tray_art.pixels`, `logs.setup(home, "tray")`.
@@ -454,8 +454,8 @@ Settled on 2026-12-23, before the first task; the tasks below already say it:
   - Each look's icon is made once per size from `tray_art.pixels`, at the taskbar's small icon size, with `CreateIconIndirect`. The process says it is aware of the screen's scaling before it makes a window, so Windows does not blur the icon; when the size changes (a remote desktop session can change it) the icon is drawn again.
   - Double-click, or the default menu item "Open dashboard", opens `webbrowser.open(shown.address)`. "Close the tray icon" closes it.
   - `NIM_ADD` is tried again every 5 s (a `SetTimer` of the window's), and on `TaskbarCreated`, until it works, since the taskbar may not be ready at sign-in.
-  - When `windowless` is False and `tray.console_is_its_own(...)` says so (from `GetConsoleProcessList`), it hides its console first (`GetConsoleWindow`, then `ShowWindow` with `SW_HIDE`). A terminal it was typed into stays.
-  - Ctrl+C closes it: a `signal` handler that posts the close message, since a `KeyboardInterrupt` raised inside a window callback is lost.
+  - When `windowless` is False, its console has a window, and `tray.console_is_its_own(...)` says so (from `GetConsoleProcessList`), it starts itself again with `proc.spawn_detached`, which gives it no window, and ends; it never does so twice. A terminal it was typed into stays.
+  - Ctrl+C closes it: a `SetConsoleCtrlHandler` handler that posts the close message, since a `KeyboardInterrupt` raised inside a window callback is lost, and a Python `signal` handler waits for the next window message.
   - Errors go to the `tray` log. A grey look's reason is logged when it changes, not at every read.
 - [ ] **Step 3b:** Run `python -m cats_eye --home <scratch folder> tray` on hoonypc over SSH. It must not hang: with no taskbar it keeps trying. Then `close` ends it.
 - [ ] **Step 4:** Run the tests on hoonypc. Expected: PASS, with the taskbar test skipped.
@@ -467,12 +467,12 @@ Settled on 2026-12-23, before the first task; the tasks below already say it:
 
 **Interfaces:**
 - Consumes: `tray.WindowsParts`, `tray.run_value`, `tray.windowless_python`, everything `tray_win` produces, `proc.spawn_detached`, `doctor._signature`.
-- Produces: `tray.windows_parts(home) -> WindowsParts`, which imports `tray_win` inside the function, so other platforms never import it (cli imports `tray_win` the same way, inside the Windows branch); `doctor.signature_status(run, path) -> str | None`, the Authenticode status word cut out of `_signature`, which keeps using it; the commands `tray`, `tray on`, `tray off` and `restart tray`, and `restart all` including the icon.
+- Produces: `tray.windows_parts(home) -> WindowsParts`, which imports `tray_win` inside the function, so other platforms never import it (cli imports `tray_win` the same way, inside the Windows branch); `doctor.signature_status(run, path) -> str | None`, the Authenticode status word cut out of `_signature`, which keeps using it; the commands `tray on`, `tray off` and `restart tray` (the bare `tray` exists since Task 9), and `restart all` including the icon.
 
 - [ ] **Step 1: Write the failing tests:**
   - `test_tray_says_it_is_windows_only_elsewhere`: `PLATFORM = "darwin"`; each of `tray`, `tray on`, `tray off` and `restart tray` prints `The tray icon is Windows only.` and returns 1.
   - `test_tray_on_writes_the_windowless_python_and_starts_the_icon`: `signed` returns `"Valid"`. The key holds `run_value(windowless_python(executable), home)`, and `start` gets `[pythonw, "-m", "cats_eye", "--home", str(home), "tray"]`. The output shows the value.
-  - `test_tray_on_uses_python_when_pythonw_is_missing_or_not_signed`: `signed` returns `"NotSigned"`, then None. The value names `sys.executable`, and the output says `pythonw.exe is missing or not signed, so the tray starts through python.exe and hides its window.`
+  - `test_tray_on_uses_python_when_pythonw_is_missing_or_not_signed`: `signed` returns `"NotSigned"`, then None. The value names `sys.executable`, and the output says `pythonw.exe is missing or not signed, so the tray starts through python.exe: a window shows for a moment at sign-in.`
   - `test_tray_on_does_not_start_a_second_icon`: `showing` is True, so `start` is not called. It prints `The tray icon is already showing.`
   - `test_tray_off_removes_the_value_and_closes_the_icon`.
   - `test_restart_tray_closes_and_starts_the_icon_again`: it starts with the Python named in the `Run` value when that value is one this Python and data folder would write (either form), else as `tray on` would choose.
@@ -498,7 +498,7 @@ Settled on 2026-12-23, before the first task; the tasks below already say it:
 
 - [ ] **Step 1: Write the failing tests** (`platform="win32"` with a fake `run` and a fake key, so they run everywhere):
   - `test_the_tray_python_line_is_ok_when_pythonw_is_signed`: the line is `Tray Python: pythonw.exe is signed`.
-  - `test_the_tray_python_line_warns_when_pythonw_is_missing_or_not_signed`: the line is `Tray Python: pythonw.exe is not signed (status: NotSigned); tray on will use python.exe and hide its window`, or for a missing file `Tray Python: there is no pythonw.exe beside this Python; tray on will use python.exe and hide its window`.
+  - `test_the_tray_python_line_warns_when_pythonw_is_missing_or_not_signed`: the line is `Tray Python: pythonw.exe is not signed (status: NotSigned); tray on will use python.exe, whose window shows for a moment at sign-in`, or for a missing file `Tray Python: there is no pythonw.exe beside this Python; tray on will use python.exe, whose window shows for a moment at sign-in`.
   - `test_the_sign_in_line_says_whether_the_icon_starts_at_sign_in`: ok with the value; when unset, ok with `Tray at sign-in: off (optional; turn it on with: python -m cats_eye tray on)`.
   - `test_the_sign_in_line_warns_when_it_starts_another_python_or_data_folder`: a value equal, ignoring case, to either the `pythonw` or the `python` form for this Python and folder is ok; anything else warns `Tray at sign-in: it starts another Python or data folder (<value>); point it here with: python -m cats_eye tray on`.
   - `test_the_sign_in_line_warns_when_a_policy_turns_sign_in_programs_off`: `policy_off()` True warns `Tray at sign-in: a policy stops programs from starting at sign-in; start the icon with: python -m cats_eye tray`.
