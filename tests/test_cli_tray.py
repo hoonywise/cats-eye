@@ -390,41 +390,74 @@ def test_an_icon_closed_by_hand_in_that_moment_counts_as_closed(home: Path, wind
 RESTARTED = "The tray icon was closed and started again.\n"
 
 
-def of_this_python(python: Path) -> Callable[[Path], str]:
-    return lambda home: tray.run_value(python, home)
+@pytest.fixture
+def pythons(tmp_path: Path, windows: Windows, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A folder with a python.exe, which this cats-eye runs under, and a pythonw.exe."""
+    folder = tmp_path / "Python"
+    folder.mkdir()
+    for name in ("python.exe", "pythonw.exe"):
+        (folder / name).touch()
+    monkeypatch.setattr(sys, "executable", str(folder / "python.exe"))
+    return folder
 
 
 @pytest.mark.parametrize(
     ("value", "status", "started"),
     [
         # one that `tray on` would write here, in either form: the Python it names
-        (of_this_python(PYTHON), "Valid", PYTHON),
-        (of_this_python(PYTHONW), "NotSigned", PYTHONW),
-        (lambda home: tray.run_value(PYTHONW, home).upper(), "NotSigned", PYTHONW),
+        (lambda py, home: tray.run_value(py / "python.exe", home), "Valid", "python.exe"),
+        (lambda py, home: tray.run_value(py / "pythonw.exe", home), "NotSigned", "pythonw.exe"),
+        (
+            lambda py, home: tray.run_value(py / "pythonw.exe", home).upper(),
+            "NotSigned",
+            "pythonw.exe",
+        ),
         # else the Python that `tray on` would choose
-        (lambda home: None, "Valid", PYTHONW),
-        (lambda home: None, "NotSigned", PYTHON),
-        (of_this_python(Path("/other/pythonw.exe")), "NotSigned", PYTHON),
-        (lambda home: tray.run_value(PYTHON, home / "other"), "Valid", PYTHONW),
+        (lambda py, home: None, "Valid", "pythonw.exe"),
+        (lambda py, home: None, "NotSigned", "python.exe"),
+        (
+            lambda py, home: tray.run_value(py / "other" / "pythonw.exe", home),
+            "NotSigned",
+            "python.exe",
+        ),
+        (
+            lambda py, home: tray.run_value(py / "python.exe", home / "other"),
+            "Valid",
+            "pythonw.exe",
+        ),
     ],
     ids=["python", "pythonw", "case", "none", "none, not signed", "other python", "other folder"],
 )
 @pytest.mark.parametrize("force", [(), ("--force",)], ids=["", "force"])  # it means nothing here
 def test_restart_tray_closes_and_starts_the_icon_again(
     force: tuple[str, ...],
-    value: Callable[[Path], str | None],
+    value: Callable[[Path, Path], str | None],
     status: str,
-    started: Path,
+    started: str,
     home: Path,
     windows: Windows,
+    pythons: Path,
 ):
     windows.icon = True
-    windows.value = value(home)
+    windows.value = value(pythons, home)
     windows.status = status
     assert run_cli(home, "restart", "tray", *force) == (0, RESTARTED)
     assert windows.done == ["closed", "started"]
-    assert windows.started == [shows_it(started, home)]
-    assert windows.value == value(home)
+    assert windows.started == [shows_it(pythons / started, home)]
+    assert windows.value == value(pythons, home)
+
+
+def test_restart_tray_does_not_start_a_python_that_is_gone(
+    home: Path, windows: Windows, pythons: Path
+):
+    """The value names a `pythonw.exe` that a new Python did not bring: the icon that is showing
+    would close, and none start."""
+    windows.icon = True
+    windows.value = tray.run_value(pythons / "pythonw.exe", home)
+    windows.status = None  # as for a file that is not there
+    (pythons / "pythonw.exe").unlink()
+    assert run_cli(home, "restart", "tray") == (0, RESTARTED)
+    assert windows.started == [shows_it(pythons / "python.exe", home)]
 
 
 def test_restart_tray_with_no_icon_is_refused(home: Path, windows: Windows):

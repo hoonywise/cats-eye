@@ -888,8 +888,8 @@ def _restart_tray(args: argparse.Namespace) -> int:
 
 def _restart_showing_icon(args: argparse.Namespace) -> int | None:
     """Close the icon of this session and start it again, with the Python it starts with at
-    sign-in when that is one of this environment's, else the one `tray on` would choose. The exit
-    code; None, with nothing said, when no icon is showing."""
+    sign-in when that is one of this environment's and still there, else the one `tray on` would
+    choose. The exit code; None, with nothing said, when no icon is showing."""
     home = _home(args)
     parts = tray.windows_parts(home)
     if not parts.showing():
@@ -900,9 +900,9 @@ def _restart_showing_icon(args: argparse.Namespace) -> int | None:
         value = None
     executable = Path(sys.executable)
     # Chosen before the icon closes, since reading a signature can take seconds.
-    python = tray.python_named(value, executable, home) or tray.python_to_use(
-        executable, parts.signed
-    )
+    python = tray.python_named(value, executable, home)
+    if python is None or not Path(python).is_file():
+        python = tray.python_to_use(executable, parts.signed)
     if not _icon_closes(parts):
         print(f"Not done: the tray icon did not close, so none was started. {ICON_HELD}")
         return 1
