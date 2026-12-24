@@ -553,7 +553,7 @@ Settled on 2026-12-24, before the first task: the package can only name `README.
   - `requires = ["hatchling>=1.27"]`
   - `license = "MIT"`, `license-files = ["LICENSE"]` (`readme = "README.md"` comes in Task 16: the build fails without the file)
   - `authors = [{ name = "Jihoon Ahn", email = "hoonywise@proton.me" }]`
-  - keywords, and classifiers for Windows, macOS, Python 3.12 and 3.13
+  - keywords, and classifiers for Windows, macOS, Python 3.12, 3.13 and 3.14 (3.14 added on the owner's word, 2026-12-24)
   - `[project.urls]` for the repository, its issues and the setup guide
   - `[tool.hatch.build.targets.sdist] include = ["src", "tests", "README.md", "LICENSE", "docs/setup.md", "pyproject.toml"]`
   
