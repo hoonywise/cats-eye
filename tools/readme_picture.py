@@ -29,8 +29,10 @@ from tests.cli_helpers import saved
 from tests.dash_helpers import served_from
 
 MIN = 60
+NOT_YET = 75  # the download's exit code while the vendor's file is not there
 TODAY = date(2026, 12, 11)  # a Friday
-FIRST_DAY = TODAY - timedelta(days=5)  # the job list shows the five days before today
+FIRST_DAY = TODAY - timedelta(days=7)  # the Friday before, so the weekly job has a last run
+LATE_DAY = date(2026, 12, 8)  # the vendor's file came only by the evening
 JOBS = (
     job(
         "warehouse-build",
@@ -38,12 +40,14 @@ JOBS = (
         start=at("05:30", days="mon tue wed thu fri"),
     ),
     job("dashboard-refresh", name="Dashboard refresh", start=at("08:45"), shares=("bi-token",)),
-    job("weekly-publish", name="Weekly publish", start=at("09:00"), shares=("bi-token",)),
+    job(
+        "weekly-publish", name="Weekly publish", start=at("09:00", days="fri"), shares=("bi-token",)
+    ),
     job(
         "vendor-download",
         name="Vendor download",
         start=every("12h", start="06:00", until_success=True),
-        not_yet=frozenset({75}),
+        not_yet=frozenset({NOT_YET}),
     ),
     job("vendor-load", name="Vendor load", start=after("vendor-download")),
 )
@@ -54,29 +58,40 @@ USUAL: dict[str, int | None] = {
     "vendor-download": 1 * MIN,
     "vendor-load": 12 * MIN,
 }
-# What the runners report, in the day's order: the hour and minute a job's run ends, and its exit
-# code. The vendor's file is never there, so the download keeps saying "not yet" (75).
+# When the runners report, in the day's order: the hour and minute, and the job whose run ends
+# then, if it has one running.
 ENDS = (
-    (6, 1, "vendor-download", 75),
-    (6, 12, "warehouse-build", 0),
-    (10, 2, "dashboard-refresh", 0),
-    (10, 26, "weekly-publish", 0),
-    (18, 1, "vendor-download", 75),
+    (6, 1, "vendor-download"),
+    (6, 12, "warehouse-build"),
+    (6, 13, "vendor-load"),
+    (10, 2, "dashboard-refresh"),
+    (10, 26, "weekly-publish"),
+    (18, 1, "vendor-download"),
+    (18, 13, "vendor-load"),
 )
 WIDTH, HEIGHT = 1280, 800
 
 
 def the_week(now: datetime) -> World:
-    """The jobs played by the rules from the evening before the first day to `now`."""
+    """The jobs played by the rules from the evening before the first day to `now`. The vendor's
+    file is there at 6:00 on every day but two: on LATE_DAY it comes by the evening, and today it
+    has not come yet. A download that succeeds switches itself off, so it is turned on again each
+    evening for the next day's file."""
     world = World(*JOBS, start=local(23, day=FIRST_DAY - timedelta(days=1)))
     for days in range((TODAY - FIRST_DAY).days + 1):
         day = FIRST_DAY + timedelta(days=days)
-        for hour, minute, key, exit_code in ENDS:
+        for hour, minute, key in ENDS:
             when = local(hour, minute, day=day)
-            weekend_build = key == "warehouse-build" and day.weekday() >= 5
-            if when <= now and not weekend_build:
-                world.to(when)
-                world.finish(key, exit_code=exit_code)
+            if when > now:
+                break
+            world.to(when)
+            if world.states().get(key) == "running":
+                late = key == "vendor-download" and hour == 6 and day in (LATE_DAY, TODAY)
+                world.finish(key, exit_code=NOT_YET if late else 0)
+        if day < TODAY:
+            world.to(local(20, day=day))
+            refused = world.request("on", "vendor-download")
+            assert refused is None, refused
     world.to(now)
     return world
 
@@ -86,7 +101,9 @@ def take(url: str, out: Path) -> None:
     os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(BROWSERS))
     with sync_playwright() as playwright:
         chromium = playwright.chromium.launch(headless=True)
-        page = chromium.new_page(viewport={"width": WIDTH, "height": HEIGHT}, color_scheme="light")
+        page = chromium.new_page(
+            viewport={"width": WIDTH, "height": HEIGHT}, color_scheme="light", locale="en-US"
+        )
         page.goto(url)
         page.wait_for_selector(".ce-row[data-job=dashboard-refresh] .ce-bar.ce-run")
         page.screenshot(path=out)
@@ -104,9 +121,11 @@ def main() -> None:
         os.environ["CATS_EYE_HOME"] = str(home)
         with closing(saved(home, the_week(now), USUAL)) as conn:
             store.replace_shared(conn, {"bi-token": None})
-        with served_from(home, now) as (url, _, _):
-            take(url, out)
-        logging.shutdown()  # Windows cannot remove a log file that is still open
+        try:
+            with served_from(home, now) as (url, _, _):
+                take(url, out)
+        finally:
+            logging.shutdown()  # Windows cannot remove a log file that is still open
     print(f"Saved {out}")
 
 
