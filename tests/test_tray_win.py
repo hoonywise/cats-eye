@@ -85,9 +85,35 @@ def exit_code(started: subprocess.Popen[str]) -> int:
 
 
 def printed(started: subprocess.Popen[str]) -> str:
-    """All that an icon which has ended printed."""
+    """All that an icon which has ended printed. The test fails when something it left behind still
+    holds its output open."""
+    return started.communicate(timeout=10)[0]
+
+
+def first_line(started: subprocess.Popen[str], seconds: float = 10) -> str:
+    """The first line a process prints. The test fails when none comes within `seconds`."""
     assert started.stdout is not None
-    return started.stdout.read()
+    lines: list[str] = []
+    read = started.stdout.readline
+    reader = threading.Thread(target=lambda: lines.append(read()), daemon=True)
+    reader.start()
+    reader.join(seconds)
+    assert lines, f"it printed nothing in {seconds} seconds"
+    return lines[0]
+
+
+def test_a_process_that_prints_nothing_does_not_hold_up_the_tests(home: Path):
+    silent = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"], stdout=subprocess.PIPE, text=True
+    )
+    began = time.monotonic()
+    try:
+        with pytest.raises(AssertionError, match="printed nothing"):
+            first_line(silent, seconds=0.5)
+    finally:
+        silent.kill()  # before `end`, which would first give it time to close by itself
+        end(home, silent)
+    assert time.monotonic() - began < 10
 
 
 def window_of(home: Path) -> int:
@@ -759,8 +785,7 @@ def test_closing_does_not_wait_for_a_slow_read(home: Path):
         text=True,
     )
     try:
-        assert started.stdout is not None
-        assert started.stdout.readline() == "reading\n"
+        assert first_line(started) == "reading\n"
         began = time.monotonic()
         assert tray_win.close(home) is True
         assert exit_code(started) == 0
