@@ -13,7 +13,7 @@ The newest work comes first.
 - `tests/browser/test_sql_page.py::test_a_sql_export_cannot_wait_for_a_command` failed once in a full macOS run on 2026-12-17. It waits up to 5 s for the form's error message. It passed 5 times out of 5 alone and in the full rerun, and why it was slow is not known.
 - During stage 1, one GitHub Windows job failed once in a runner test that checks a killed process is gone at once. It could not be repeated in 40 tries on a Windows PC. Four such tests now wait up to 5 s, and the cause was never pinned down.
 
-## Stage 5, the documents (2026-12-24)
+## PR #22: the documents (2026-12-24)
 
 - In the home page's job list, the lines between the rows sit one pixel lower under "Last 5 days" and stop short before "On or off". The style meant for the day boxes of the job form, `.ce-days` (`src/cats_eye/dashboard/static/cats-eye.css:1047-1051`), also takes the list's "Last 5 days" cells, which carry the same class (`src/cats_eye/dashboard/static/home.js:232`), so they are no longer table cells. Looks only. It shows in the README's picture, so the picture is made again when this is fixed. Fix idea: `.ce-form .ce-days`. (Seen while making the README's picture.)
 - The message for a missing PostgreSQL driver says to install `psycopg` (`src/cats_eye/sql.py:194-197`, the name from `src/cats_eye/connections.py:30`). On a PC without PostgreSQL's client library that install succeeds in pip, and the driver then fails with "no pq wrapper available". The guide says `psycopg[binary]`. Fix idea: the message says `"psycopg[binary]"` for this driver. (Seen while writing the setup guide.)

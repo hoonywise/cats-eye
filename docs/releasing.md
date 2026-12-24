@@ -33,7 +33,7 @@ All of this goes to `main` through a pull request.
 **Raise the version** (from the second release on). Change `__version__` in `src/cats_eye/__init__.py`. Then find the other places that name the old one, and change them too. The tests are one of them.
 
 ```sh
-grep -rn "0\.1\.0" src tests README.md docs/setup.md
+git grep -n "0\.1\.0" -- src tests README.md docs/setup.md
 ```
 
 Put the old version in the command. A good result after the change: it prints nothing.
@@ -124,23 +124,29 @@ shasum -a 256 dist/*
 
 **Do these installs only on a Mac and on a Windows PC where cats-eye runs no real jobs.** An install cannot be kept apart from a real one. The password store, the keep-alive's task, the tray icon's start at sign-in and port 2287 are shared, whatever `--home` says. Another Windows account on the same PC is not enough: the task's name and the port belong to the whole PC.
 
-See first whether cats-eye is in use. On a Windows PC, in PowerShell:
+See first whether cats-eye is in use. On a Windows PC, look for its task in a PowerShell window opened with "Run as administrator". Another window may not show a task of another account:
 
 ```powershell
-Get-ScheduledTask -TaskName "cats-eye*" -ErrorAction SilentlyContinue; Test-Path "$env:LOCALAPPDATA\cats-eye"
+Get-ScheduledTask -TaskName "cats-eye*" -ErrorAction SilentlyContinue
+```
+
+Then look for its data, in a normal window of the account that would run the jobs:
+
+```powershell
+Test-Path "$env:LOCALAPPDATA\cats-eye"; $env:CATS_EYE_HOME
 ```
 
 On a Mac:
 
 ```sh
-ls -d "$HOME/Library/Application Support/cats-eye"
+ls -d "$HOME/Library/Application Support/cats-eye"; printenv CATS_EYE_HOME
 ```
 
-A PC that is free to use prints only `False`, and a Mac that is free says "No such file or directory". Anything else means that cats-eye is or was used there, so treat it as real. The same goes for a computer where you know of jobs in a data folder given with `--home`: these commands do not see it.
+A PC that is free to use prints nothing for the first command and only `False` for the second. A Mac that is free says only "No such file or directory". Anything else means that cats-eye is or was used there, so treat it as real. If `CATS_EYE_HOME` is set, its folder is printed too: every command without `--home` opens that one. A computer where you know of jobs in a data folder given with `--home`, or in another account, is in use too: these commands do not see those.
 
 ### On a computer with no real jobs
 
-Follow [the setup guide](setup.md) word for word, removal included, with one change: where it says `pip install cats-eye`, write `pip install` and the path of the `.whl` file. Do not add `--home`: the guide is tested as people will follow it. Before you start, see that the guide's folder for cats-eye does not exist yet, such as `~/cats-eye` on a Mac, because removal deletes it.
+Follow [the setup guide](setup.md) word for word, removal included, with one change: where a `pip install` command names `cats-eye`, also the one with `-U` that updates it, write the path of the `.whl` file in its place. Else pip gets it from PyPI. Do not add `--home`: the guide is tested as people will follow it. Before you start, see that the guide's folder for cats-eye does not exist yet, such as `~/cats-eye` on a Mac, because removal deletes it.
 
 **On the Mac:** follow part 13. A good result: `--version` prints the version, `doctor` has no `FAIL` except for parts you did not do, and the dashboard page loads.
 
@@ -201,15 +207,19 @@ Ask the owner for the names to look for, such as those of the organization, its 
 read -r WORD
 ```
 
-Then search the files of every commit, the commit messages, and the issues and pull requests:
+Then search the files of every commit, the commit messages, and the issues and pull requests, for the name just as you typed it:
 
 ```sh
-git grep -n -i -e "$WORD" $(git rev-list --all)
-git log --all -i --grep="$WORD" --oneline
-gh search issues "$WORD" --repo hoonywise/cats-eye --include-prs
+git grep -n -i -F -e "$WORD" $(git rev-list --all)
+git log --all -i --fixed-strings --grep="$WORD" --oneline
+gh search issues "\"$WORD\"" --repo hoonywise/cats-eye --include-prs
 ```
 
-A good result: the last three print nothing. Then read through the pull requests and issues, with their comments, since a search does not find everything:
+Do this first with a word that is surely there, `deferred`: each of the three must find something. (`q` closes a long list.) Then do it with each name.
+
+A good result for a name: the first two print nothing, and the third says "no issues or pull requests matched your search". An error is not a good result. `gh` gives one for a name with a colon, such as a server with its port: leave out the colon and what follows it.
+
+Then read through the pull requests and issues, with their comments, since a search does not find everything:
 
 ```sh
 gh pr list --state all --limit 200
@@ -350,7 +360,16 @@ git pull --ff-only
 git rev-parse HEAD
 .\.venv\Scripts\python -m pip install -e .
 .\.venv\Scripts\python -m cats_eye restart all
+```
+
+A good result: the release commit, or a later one if `main` has moved on, and `restart all` says that the scheduler and the dashboard are stopping. If it says "Not done", the old version still runs: part 11 of the setup guide says what to do.
+
+Wait 5 minutes, then:
+
+```powershell
 .\.venv\Scripts\python -m cats_eye doctor
 ```
 
-A good result: the release commit, or a later one if `main` has moved on, and after up to 5 minutes `doctor` says `ok` for the scheduler and the dashboard. A PC that installed from PyPI is updated with part 11 of the setup guide.
+A good result: `ok` for the scheduler and the dashboard, each running since a time later than the restart. With an earlier time, `ok` is about the old version, which still runs.
+
+A PC that installed from PyPI is updated with part 11 of the setup guide.

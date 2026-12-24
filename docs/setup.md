@@ -39,10 +39,12 @@ python --version
 
 If not, get it from [python.org](https://www.python.org/downloads/windows/). There are two ways, and both work:
 
-- **The Python install manager** is the way python.org recommends now. Open the file you downloaded and click "Install". Then open a new PowerShell window and type `python`. If the PC has no Python yet, this downloads the newest one. Type `exit()` to leave Python again.
+- **The Python install manager** is the way python.org recommends now. Open the file you downloaded and click "Install". Then open a new PowerShell window. If the PC has no Python yet, type `python`: this downloads the newest one. Type `exit()` to leave Python again. If the PC has an older Python, type `pymanager install 3.14`.
 - **The older installer** is a file for one version of Python. Open it, tick the box that adds Python to PATH, and click "Install Now". It installs Python for you alone, and normally needs no admin rights.
 
 If Windows does not find `python`, or opens the Microsoft Store, try `py` in its place. If that does not work either, click Start, open "Manage app execution aliases", and check that the lines named "Python (default)" are switched on.
+
+**Look at `python --version` again,** in a new PowerShell window. A PC that had an older Python, such as 3.11, may still start that one. That is no harm: part 2 says how to name the new one.
 
 ## 2. Install cats-eye
 
@@ -53,7 +55,11 @@ python -m venv .venv
 .\.venv\Scripts\python -m pip install cats-eye
 ```
 
-The first command makes the folder `.venv`: a Python environment for cats-eye alone. The second puts cats-eye in it. You do not have to activate the environment. See whether it worked:
+The first command makes the folder `.venv`: a Python environment for cats-eye alone. The second puts cats-eye in it. You do not have to activate the environment.
+
+If `python --version` shows a version older than 3.12, name the new one in the first command, with the number you installed: `py -3.14 -m venv .venv`. With the older Python, the second command refuses to install cats-eye.
+
+See whether it worked:
 
 ```powershell
 .\.venv\Scripts\python -m cats_eye --version
@@ -205,7 +211,7 @@ Change the file, then load it:
 .\.venv\Scripts\python -m cats_eye jobs load my-jobs.toml
 ```
 
-A loaded file replaces all jobs and shared things. What is not in the file is removed. Shared things that you changed on the Settings page are replaced without asking.
+A loaded file replaces all jobs and shared things. What is not in the file is removed. Shared things that you changed on the Settings page are replaced without asking. So is the switch of a job that you only turned on or off: an older file that says `on = false` turns it off again.
 
 **If it says "Not saved",** the file is there already, and it still holds the older jobs. To save over it, add `--force`. Do this each time before you change the file again:
 
@@ -369,7 +375,7 @@ You need thick mode if the database asks for Oracle's own network encryption, or
 
 ### Another database
 
-cats-eye reaches databases through SQLAlchemy, so other kinds can work too. Install the driver, then give the connection an address in SQLAlchemy's form. Write the user in the address, but never the password: cats-eye refuses an address with a password in it.
+cats-eye reaches databases through SQLAlchemy, so other kinds can work too. Install the driver, then give the connection an address in SQLAlchemy's form. Write the user in the address, but never the password. cats-eye refuses an address when it recognizes a password in it, but it does not recognize every one. Make sure yourself that there is none: the address is saved as plain text.
 
 This is PostgreSQL with the plain Python driver:
 
@@ -469,7 +475,7 @@ If `doctor` says on the line "Keep-alive" that "it stays running", the keep-aliv
 .\.venv\Scripts\python -m cats_eye restart all --force
 ```
 
-To see that it worked, wait 5 minutes, then run `doctor`. The lines "Scheduler" and "Dashboard" say since when each part runs. Right after `restart all` they say `FAIL`, because the parts are stopped and not yet started again.
+To see that it worked, wait 5 minutes, then run `doctor`. The lines "Scheduler" and "Dashboard" say since when each part runs. That must be later than your restart. If it is earlier, the old version still runs, also when the line says `ok`. Right after `restart all` they say `FAIL`, because the parts are stopped and not yet started again.
 
 This does not update a database driver. For that, use the install command from [part 9](#install-the-driver) with `-U`:
 
@@ -497,6 +503,8 @@ The order matters. First go the things that would start cats-eye again, then the
 
 A good answer gives the number of your jobs, such as "5 jobs saved to jobs-to-keep.toml." If it says "Not saved", stop: the jobs you have now are not in that file. Save them under another name first. When the answer is good, move the file out of the cats-eye folder. It holds your jobs and shared things only, not your mail settings, stored secrets or database connections.
 
+**Then move out what else you want to keep.** Steps 5 and 6 delete the data folder and the cats-eye folder with everything in them, also your own scripts and the CSV files that jobs saved there.
+
 1. **The tray icon.** This closes it and removes its start at sign-in:
 
    ```powershell
@@ -510,7 +518,7 @@ A good answer gives the number of your jobs, such as "5 jobs saved to jobs-to-ke
    Unregister-ScheduledTask -TaskName "cats-eye keep-alive" -Confirm:$false
    ```
 
-3. **The scheduler and the dashboard.** Back in your own window, stop them:
+3. **The scheduler and the dashboard.** Wait a minute after step 2. Then, back in your own window, stop them:
 
    ```powershell
    .\.venv\Scripts\python -m cats_eye restart all --force
@@ -518,13 +526,15 @@ A good answer gives the number of your jobs, such as "5 jobs saved to jobs-to-ke
 
    The answer may say that the keep-alive starts them again within 5 minutes. It does not, because its task is gone. An answer that one is not running is fine too. If you started them yourself in two windows, close those windows.
 
-4. **The passwords.** Click Start, type `credential manager` and open it. Choose "Windows Credentials". Under "Generic Credentials", remove each entry named `cats-eye` and each one that ends with `@cats-eye`. They are the mail password, the kept copies of your stored secrets, and the test value of `doctor`. Do not run `doctor` or "Run the checks" after this, because they leave a new test value.
+   If it says "Not done: the dashboard (process 4321) did not stop", step 2 has probably ended the dashboard already: for a minute after that, cats-eye still counts it as running. Wait a minute and run the command again. If it says the same again, restart the PC. Nothing starts cats-eye again after that.
+
+4. **The passwords.** Click Start, type `credential manager` and open it. Choose "Windows Credentials". Under "Generic Credentials", remove each entry named exactly `cats-eye` and each one that ends with `@cats-eye`, and no others. They are the mail password, the kept copies of your stored secrets, and the test value of `doctor`. Do not run `doctor` or "Run the checks" after this, because they leave a new test value.
 
 5. **The data folder.** In File Explorer, type `%LOCALAPPDATA%` in the address bar, press Enter, and delete the folder `cats-eye` there. It holds your jobs, settings, history and logs. If you used `--home`, delete that folder instead.
 
 6. **The cats-eye folder** you made in part 2, with `.venv` in it. Close the PowerShell windows that are open in it first, or Windows will not delete it.
 
-The CSV files that your jobs saved, and your own scripts, are not touched. If you installed Python for cats-eye alone, you can remove it in Settings > Apps > Installed apps.
+Your scripts and the CSV files in other folders are not touched. If you installed Python for cats-eye alone, you can remove it in Settings > Apps > Installed apps.
 
 ## 13. macOS
 
@@ -564,10 +574,10 @@ Then open `http://127.0.0.1:2287`. Mail, jobs, stored secrets and databases work
 ./.venv/bin/python -m pip install -U cats-eye
 ```
 
-**Remove it.**
+**Remove it.** Steps 3 and 4 delete two folders with everything in them. First move out what you want to keep, such as your own scripts and CSV files that jobs saved there.
 
 1. Press Ctrl+C in both windows.
-2. Open the app Keychain Access, search for `cats-eye` and delete what it finds.
+2. Open the app Keychain Access and search for `cats-eye`. Delete only the entries whose name is exactly `cats-eye`. The search can also find entries of other programs.
 3. In Finder, choose Go > Go to Folder, type `~/Library/Application Support` and delete the folder `cats-eye` there. That is the data folder.
 4. Delete the folder `cats-eye` in your home folder.
 

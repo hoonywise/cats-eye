@@ -52,7 +52,7 @@ python -m venv .venv
 .\.venv\Scripts\python -m pip install cats-eye
 ```
 
-The first command makes `.venv`, a Python environment for cats-eye alone. If Windows does not find `python`, type `py` in its place there. You do not have to activate the environment.
+The first command makes `.venv`, a Python environment for cats-eye alone. If Windows does not find `python`, or finds one older than 3.12, type `py` in its place there. You do not have to activate the environment.
 
 ### Step 2: check the PC
 
@@ -100,11 +100,13 @@ Open `http://127.0.0.1:2287` in a browser on the same PC.
 - Click "Settings" and fill in "Mail", so cats-eye can tell you when something goes wrong. "Send a test" sends one email with the saved settings.
 - Click "+ Add job" on the home page to add your first job.
 
-If another program already uses port 2287, choose another number. The dashboard uses it from its next start.
+If another program already uses port 2287, the dashboard cannot start. Choose another number:
 
 ```powershell
 .\.venv\Scripts\python -m cats_eye port 2300
 ```
+
+The keep-alive starts the dashboard there within 5 minutes. Without the keep-alive, run the `dashboard` command of step 3 again. Then open `http://127.0.0.1:2300`.
 
 ### Step 5: show the tray icon, if you like
 
@@ -167,7 +169,7 @@ Change the `C:\work\...` folders and commands to your own first, or the jobs wil
 .\.venv\Scripts\python -m cats_eye jobs load jobs.toml
 ```
 
-The file replaces all jobs and shared things: what is not in it is removed. If that would undo a change you made to a job in the dashboard, nothing is loaded, and the command says what you can do. It does not ask about shared things you changed on the Settings page. To write the jobs you have now to a new file, use `jobs save` and a file name in place of `jobs load jobs.toml`.
+The file replaces all jobs and shared things: what is not in it is removed. If that would undo a change you made to a job in the dashboard, nothing is loaded, and the command says what you can do. It does not ask about shared things you changed on the Settings page, or about a job you only turned on or off: a file that says `on = false` turns that job off again. To write the jobs you have now to a new file, use `jobs save` and a file name in place of `jobs load jobs.toml`.
 
 ## Security and limits
 
@@ -176,7 +178,7 @@ The file replaces all jobs and shared things: what is not in it is removed. If t
 - **Jobs run as your Windows account,** without admin rights.
 - **Passwords stay in the PC's password store:** Windows Credential Manager, or the Keychain on a Mac. cats-eye never writes the mail password or a stored secret to its database, a jobs file, a log or an email. A stored secret can also be read from a file of your own, such as `.env`.
 - **What a job prints stays on the PC,** in cats-eye's data folder, `%LOCALAPPDATA%\cats-eye`. It is saved as it is, so a job that prints its secret has it there. It is never put in an email. It is removed after 30 days, and the history of runs after 90.
-- **Nothing runs while the PC is off or asleep,** and nothing can tell you so until it is back. Then the latest run each job missed still starts, if it is less than 4 hours late. You can change that time for each job.
+- **Nothing runs while the PC is off or asleep,** and nothing can tell you so until it is back. Then the latest run each job missed still starts, if it is up to 4 hours late. You can change that time for each job.
 - **One PC, one person.** cats-eye does not spread jobs over several PCs, and jobs cannot pass data to each other.
 - **On macOS** there is no keep-alive and no tray icon. You start the scheduler and the dashboard yourself.
 
