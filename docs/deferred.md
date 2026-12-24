@@ -16,7 +16,7 @@ The newest work comes first.
 ## PR #21: the tray and tab icons (2026-12-24)
 
 - An icon started from an administrator's terminal runs as an administrator, also after `restart all` or `restart tray` there. A normal terminal then cannot close it: Windows refuses the message, and `tray off` and `restart` say it did not close and to close it from its own menu (`src/cats_eye/tray_win.py:317-343`, `src/cats_eye/cli.py:46`). Not tried with a real administrator icon. (Reviews of the tray window and the tray commands.)
-- An account has one sign-in value, named `cats-eye` (`src/cats_eye/cli.py:84-121`). With two data folders, `tray on` for the second replaces the first's without a word, and `tray off` for either removes it. doctor says when the value names another data folder. (Review of the tray commands.)
+- An account has one sign-in value, named `cats-eye` (`src/cats_eye/cli.py:84-121`), so with two data folders only one icon starts at sign-in. (Review of the tray commands.)
 - `tray on` in a session with no taskbar, such as SSH, says the icon is showing: its process runs, but nobody can see it (`src/cats_eye/cli.py:153-173`). (Review of the tray commands.)
 - An icon started by hand in a virtual environment (`python -m cats_eye tray`, or `pythonw.exe`) keeps the folder it was typed in from being renamed or deleted, since the environment's small launcher stays in it. One started by `tray on` or `restart` does not (`src/cats_eye/tray.py:157-173`). (Review of doctor's tray lines.)
 - With `python.exe` in place of `pythonw.exe`, an icon that cannot start itself again without a window runs in the first process, and its console window stays open (`src/cats_eye/tray_win.py:392-408`). (Review of the tray window.)

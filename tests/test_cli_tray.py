@@ -6,11 +6,11 @@ import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from datetime import tzinfo
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PureWindowsPath
 
 import pytest
 
-from cats_eye import cli, paths, proc, tray, tray_win
+from cats_eye import cli, doctor, paths, proc, tray, tray_win
 from cats_eye.clock import Clock, SystemClock
 from tests.builders import LA
 from tests.cli_helpers import run_cli
@@ -162,11 +162,11 @@ def test_tray_takes_on_or_off_only(home: Path, capsys: pytest.CaptureFixture[str
 # ---------------------------------------------------------------- tray on
 
 
-def saved_words(value: str) -> str:
+def saved_words(value: str, replaced: str = "") -> str:
     return (
         "Saved, for the tray icon to start at each sign-in, as the value cats-eye in\n"
         r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run:"
-        f"\n  {value}\n"
+        f"\n  {value}\n{replaced}"
         "To undo this, run: python -m cats_eye tray off\n"
     )
 
@@ -280,6 +280,38 @@ def test_tray_on_saves_no_value_that_windows_would_not_run(
     assert windows.done == []
 
 
+def test_tray_on_says_when_it_replaces_the_value_of_another_data_folder(
+    home: Path, windows: Windows
+):
+    other = home.parent / "other home"
+    windows.value = tray.run_value(PYTHONW, other)
+    code, out = run_cli(home, "tray", "on")
+    value = tray.run_value(PYTHONW, home)
+    replaced = f"It replaces the one for the data folder {other}.\n"
+    assert (code, out) == (0, saved_words(value, replaced) + "The tray icon is showing.\n")
+    assert windows.value == value
+
+
+@pytest.mark.parametrize(
+    "value", ["another python", "another spelling", "no data folder", "a broken data folder"]
+)
+def test_tray_on_says_nothing_of_a_value_that_is_not_another_data_folder_s(
+    value: str, home: Path, windows: Windows
+):
+    windows.value = values_of_no_other_folder(home)[value]
+    code, out = run_cli(home, "tray", "on")
+    assert code == 0 and out.startswith(saved_words(tray.run_value(PYTHONW, home)))
+
+
+def values_of_no_other_folder(home: Path) -> dict[str, str]:
+    return {
+        "another python": tray.run_value(Path("/other/python.exe"), home),
+        "another spelling": tray.run_value(PYTHON, home / "logs" / "..").upper(),
+        "no data folder": "/other/python.exe -m cats_eye tray",
+        "a broken data folder": '/other/python.exe -m cats_eye --home "D:\\" tray',
+    }
+
+
 def test_tray_on_starts_nothing_when_the_value_cannot_be_saved(home: Path, windows: Windows):
     windows.registry_fails = PermissionError(13, "Access is denied")
     assert run_cli(home, "tray", "on") == (
@@ -355,6 +387,41 @@ def test_tray_off_says_what_there_was_to_do(
     assert out == (REMOVED if value else NONE_SET) + (
         "The tray icon is closed.\n" if icon else "No tray icon was showing in this session.\n"
     )
+
+
+@pytest.mark.parametrize("icon", [True, False])
+def test_tray_off_leaves_the_value_of_another_data_folder(icon: bool, home: Path, windows: Windows):
+    """It starts that folder's icon. The icon of this one is closed all the same."""
+    other = home.parent / "other home"
+    windows.value = value = tray.run_value(PYTHONW, other)
+    windows.icon = icon
+    assert run_cli(home, "tray", "off") == (
+        0,
+        f"The sign-in value starts the icon of another data folder ({other}), so it was left. "
+        f'To remove it, run: python -m cats_eye --home "{other}" tray off\n'
+        + ("The tray icon is closed.\n" if icon else "No tray icon was showing in this session.\n"),
+    )
+    assert windows.value == value
+
+
+def test_the_command_for_the_other_data_folder_can_be_pasted_for_a_whole_drive(
+    home: Path, windows: Windows
+):
+    windows.value = tray.run_value(PYTHONW, PureWindowsPath("D:/"))
+    out = run_cli(home, "tray", "off")[1]
+    command = out.splitlines()[0].partition("run: ")[2]
+    assert doctor.split_windows_command_line(command)[3:] == ["--home", "D:\\", "tray", "off"]
+
+
+@pytest.mark.parametrize(
+    "value", ["another python", "another spelling", "no data folder", "a broken data folder"]
+)
+def test_tray_off_removes_a_value_that_is_not_another_data_folder_s(
+    value: str, home: Path, windows: Windows
+):
+    windows.value = values_of_no_other_folder(home)[value]
+    assert run_cli(home, "tray", "off")[1].startswith(REMOVED)
+    assert windows.value is None
 
 
 def test_tray_off_says_when_the_icon_did_not_close(home: Path, windows: Windows):

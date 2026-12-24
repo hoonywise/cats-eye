@@ -17,7 +17,7 @@ def _q(value: str) -> str:
     return _SINGLE_QUOTES.sub(lambda match: match.group() * 2, value)
 
 
-def _windows_quoted(path: str) -> str:
+def windows_quoted(path: str) -> str:
     """One command-line argument in double quotes, for Windows' own splitting: backslashes
     just before the closing quote are doubled, so E:\\ does not turn the quote into a literal."""
     trailing = len(path) - len(path.rstrip("\\"))
@@ -30,7 +30,7 @@ def text(python: str, home: Path, account: str) -> str:
         "# cats-eye keep-alive. "
         'Paste into a PowerShell window opened with "Run as administrator".\n'
         f"$action = New-ScheduledTaskAction -Execute '{py}' "
-        f"-Argument '-m cats_eye --home {_q(_windows_quoted(str(home)))} keeper' "
+        f"-Argument '-m cats_eye --home {_q(windows_quoted(str(home)))} keeper' "
         f"-WorkingDirectory '{folder}'\n"
         "$boot = New-ScheduledTaskTrigger -AtStartup\n"
         "$every = New-ScheduledTaskTrigger -Once -At '00:00' "

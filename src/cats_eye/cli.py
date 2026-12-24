@@ -97,6 +97,7 @@ def _tray_on(args: argparse.Namespace) -> int:
             "python -m cats_eye tray"
         )
         return 1
+    replaced = _folder_of_another(_sign_in_value(parts), home)
     try:
         parts.key.set(value)
     except OSError as error:
@@ -105,6 +106,8 @@ def _tray_on(args: argparse.Namespace) -> int:
     print("Saved, for the tray icon to start at each sign-in, as the value cats-eye in")
     print(r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run:")
     print(f"  {value}")
+    if replaced is not None:
+        print(f"It replaces the one for the data folder {replaced}.")
     print("To undo this, run: python -m cats_eye tray off")
     if not tray.is_windowless(python):
         print(
@@ -132,12 +135,20 @@ def _tray_on(args: argparse.Namespace) -> int:
 
 
 def _tray_off(args: argparse.Namespace) -> int:
-    """Remove the value that starts the icon at sign-in, and close the icon of this session. Each
-    is done whatever became of the other."""
-    parts = tray.windows_parts(_home(args))
+    """Remove the value that starts the icon at sign-in, unless it starts another data folder's,
+    and close the icon of this session. Each is done whatever became of the other."""
+    home = _home(args)
+    parts = tray.windows_parts(home)
     code = 0
     try:
-        if parts.key.delete():
+        other = _folder_of_another(parts.key.get(), home)
+        if other is not None:
+            print(
+                f"The sign-in value starts the icon of another data folder ({other}), so it was "
+                "left. To remove it, run: python -m cats_eye "
+                f"--home {setup_cmd.windows_quoted(other)} tray off"
+            )
+        elif parts.key.delete():
             print("The sign-in value is removed: the tray icon no longer starts at sign-in.")
         else:
             print("The tray icon was not set to start at sign-in.")
@@ -152,6 +163,23 @@ def _tray_off(args: argparse.Namespace) -> int:
         print(f"The tray icon did not close. {ICON_HELD}")
         code = 1
     return code
+
+
+def _sign_in_value(parts: tray.WindowsParts) -> str | None:
+    """The saved command that starts an icon at sign-in; None too when it cannot be read."""
+    try:
+        return parts.key.get()
+    except OSError:
+        return None
+
+
+def _folder_of_another(value: str | None, home: Path) -> str | None:
+    """The data folder whose icon a sign-in value starts, when that is not `home`'s; None too for
+    a value that no data folder can be read from."""
+    folder = doctor.home_argument(value) if value is not None else None
+    if folder is None or '"' in folder or doctor.same_folder(folder, str(home)):
+        return None
+    return folder
 
 
 def _icon_closes(parts: tray.WindowsParts) -> bool:
@@ -894,13 +922,9 @@ def _restart_showing_icon(args: argparse.Namespace) -> int | None:
     parts = tray.windows_parts(home)
     if not parts.showing():
         return None
-    try:
-        value = parts.key.get()
-    except OSError:
-        value = None
     executable = Path(sys.executable)
     # Chosen before the icon closes, since reading a signature can take seconds.
-    python = tray.python_named(value, executable, home)
+    python = tray.python_named(_sign_in_value(parts), executable, home)
     if python is None or not Path(python).is_file():
         python = tray.python_to_use(executable, parts.signed)
     if not _icon_closes(parts):

@@ -169,7 +169,7 @@ def check_task(xml: str | None, python: str, home: Path) -> list[Result]:
         )
 
     arguments = text_of("Actions/Exec/Arguments") or ""
-    found = _home_argument(arguments)
+    found = home_argument(arguments)
     if found is not None and '"' in found:
         results.append(
             _warn(
@@ -177,7 +177,7 @@ def check_task(xml: str | None, python: str, home: Path) -> list[Result]:
                 "run setup again"
             )
         )
-    elif _same_folder(found, str(home)):
+    elif same_folder(found, str(home)):
         results.append(_ok(f"{label}: the task uses this data folder"))
     else:
         results.append(_warn(f"{label}: the task's arguments do not name the data folder {home}"))
@@ -224,8 +224,8 @@ def split_windows_command_line(line: str) -> list[str]:
     return args
 
 
-def _home_argument(arguments: str) -> str | None:
-    """The value of --home in the task's arguments, or None when there is none."""
+def home_argument(arguments: str) -> str | None:
+    """The value of --home in a command line or its arguments, or None when there is none."""
     parts = split_windows_command_line(arguments)
     for index, part in enumerate(parts):
         if part == "--home" and index + 1 < len(parts):
@@ -238,15 +238,9 @@ def _home_argument(arguments: str) -> str | None:
     return None
 
 
-def _same_folder(found: str | None, home: str) -> bool:
-    """Whole paths, ignoring case, slash direction and a trailing backslash."""
-    if found is None:
-        return False
-
-    def normal(path: str) -> str:
-        return path.replace("/", "\\").rstrip("\\").casefold()
-
-    return normal(found) == normal(home)
+def same_folder(found: str | None, home: str) -> bool:
+    """Whole paths, however each is spelled (`tray.plain_folder`)."""
+    return found is not None and tray.plain_folder(found) == tray.plain_folder(home)
 
 
 def _python() -> list[Result]:
