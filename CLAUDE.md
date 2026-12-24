@@ -10,3 +10,4 @@ A small job scheduler for one PC. Design: `docs/superpowers/specs/2026-12-08-cat
 - Before a commit: `ruff check .`, `ruff format --check .`, `pyright`, `.venv/bin/python -m pytest -q`.
 - Tests must pass on macOS and Windows.
 - Deferred bugs, review findings and known issues go in `docs/deferred.md`, added in the pull request that defers them and removed in the one that fixes or drops them. A GitHub issue only when the owner asks for one.
+- Making a release: follow `docs/releasing.md`. Its outward steps need the owner's word each time.

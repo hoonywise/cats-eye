@@ -181,8 +181,8 @@ Every link in the README is a full `https://` address, the picture and the links
 ### 5.7 The licence and the package details
 
 - `LICENSE`: the MIT text, "Copyright (c) 2026 Jihoon Ahn".
-- `pyproject.toml`: `readme = "README.md"`, `license = "MIT"`, `license-files = ["LICENSE"]`, authors `Jihoon Ahn <hoonywise@proton.me>`, keywords, classifiers (Windows and macOS, Python 3.12 and 3.13, MIT), and links to the GitHub repository, its issues and the setup guide. No launcher scripts, as now.
-- The source archive holds `src/`, `tests/`, `README.md`, `LICENSE`, `docs/setup.md` and `pyproject.toml` only.
+- `pyproject.toml`: `readme = "README.md"`, `license = "MIT"`, `license-files = ["LICENSE"]`, authors `Jihoon Ahn <hoonywise@proton.me>`, keywords, classifiers (Windows and macOS, Python 3.12, 3.13 and 3.14), and links to the GitHub repository, its issues and the setup guide. No launcher scripts, as now.
+- The source archive holds `src/`, `tests/`, `README.md`, `LICENSE`, `docs/setup.md` and `pyproject.toml` only, besides the build tool's own `PKG-INFO` and `.gitignore`.
 - The version stays `0.1.0`. A version below 1.0 tells people the jobs file and commands may still change, which fits the owner's open decision to settle behaviour after using the app.
 
 ### 5.8 Making the release

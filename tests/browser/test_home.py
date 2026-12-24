@@ -493,6 +493,22 @@ def test_the_job_list(served, page):
     expect(days.first).to_have_attribute("href", "/?day=2026-12-03")
 
 
+def test_the_lines_between_the_job_lists_rows_run_straight_across(served, page):
+    """Each cell draws its own piece of the line above its row, so the cells of a row start at
+    the same height, end at the same height and touch."""
+    url, _, _ = served
+    page.goto(url)
+    rows = page.locator("#jobs tbody tr")
+    expect(rows).to_have_count(6)
+    for row in rows.all():
+        cells = [box(cell) for cell in row.locator("th, td").all()]
+        assert len(cells) == 7
+        for one, following in zip(cells, cells[1:], strict=False):
+            assert following["y"] == pytest.approx(one["y"], abs=0.1)
+            assert following["height"] == pytest.approx(one["height"], abs=0.1)
+            assert following["x"] == pytest.approx(right(one), abs=0.1)
+
+
 def test_a_label_the_end_of_the_track_would_cut_moves_before_its_piece(served, page):
     url, _, _ = served
     page.goto(url)

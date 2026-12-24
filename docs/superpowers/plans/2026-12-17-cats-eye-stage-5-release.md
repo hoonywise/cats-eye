@@ -540,7 +540,9 @@ Settled on 2026-12-23, before the first task; the tasks below already say it:
 - [ ] **Step 3:** Open pull request 2, run `/peer-review <PR#>`, triage, fix and push. The owner merges. Then branch clean-up.
 - [ ] **Step 4:** workpc moves to main as one step (pull, install, `restart all`) at a quiet time. The owner runs the same list there. The release waits for it, and a failure is fixed in a follow-up pull request first.
 
-## Part C: pull request 3, the documents (branch `stage-5-docs` from main)
+## Part C: pull request 3, the documents (branch `hoonywise/stage-5-docs` from main)
+
+Settled on 2026-12-24, before the first task: the package can only name `README.md` once it exists, so that line and `twine check` come in Task 16; the review at the pull request is `/peer-review`, since CrossCheck is on hold.
 
 ### Task 14: Licence and package details
 
@@ -549,14 +551,14 @@ Settled on 2026-12-23, before the first task; the tasks below already say it:
 - [ ] **Step 1:** `LICENSE` holds the MIT text with `Copyright (c) 2026 Jihoon Ahn`.
 - [ ] **Step 2:** In `pyproject.toml`:
   - `requires = ["hatchling>=1.27"]`
-  - `readme = "README.md"`, `license = "MIT"`, `license-files = ["LICENSE"]`
+  - `license = "MIT"`, `license-files = ["LICENSE"]` (`readme = "README.md"` comes in Task 16: the build fails without the file)
   - `authors = [{ name = "Jihoon Ahn", email = "hoonywise@proton.me" }]`
-  - keywords, and classifiers for Windows, macOS, Python 3.12 and 3.13
+  - keywords, and classifiers for Windows, macOS, Python 3.12, 3.13 and 3.14 (3.14 added on the owner's word, 2026-12-24)
   - `[project.urls]` for the repository, its issues and the setup guide
-  - `[tool.hatch.build.targets.sdist] include = ["src", "tests", "README.md", "LICENSE", "docs/setup.md", "pyproject.toml"]`
+  - `[tool.hatch.build.targets.sdist] include = ["/src", "/tests", "/README.md", "/LICENSE", "/docs/setup.md", "/pyproject.toml"]` (without the leading `/` each matches in any folder)
   
   There is still no `[project.scripts]`.
-- [ ] **Step 3:** `uv build`, then `unzip -l dist/*.whl`. Expected: it lists `templates/`, `static/` (with the four `eye-*.svg`), `tray.py`, `tray_art.py` and `tray_win.py`. `uvx twine check dist/*` passes once the README exists (Task 16), so run it again there.
+- [ ] **Step 3:** `uv build`, then `unzip -l dist/*.whl`. Expected: it lists `templates/`, `static/` (with the four `eye-*.svg`), `tray.py`, `tray_art.py` and `tray_win.py`. `dist/` is gitignored; add it there if it is not. `twine check` waits for the README (Task 16).
 - [ ] **Step 4:** Four checks, commit `build: MIT licence and the package details for PyPI`.
 
 ### Task 15: The README picture
@@ -581,7 +583,7 @@ Settled on 2026-12-23, before the first task; the tasks below already say it:
   - links, each a full `https://` address (the README is also the PyPI page, where a relative link leads nowhere).
   
   Every command is `python -m …`, with one line on why.
-- [ ] **Step 2:** `uv build && uvx twine check dist/*`. Expected: PASSED for both files.
+- [ ] **Step 2:** Add `readme = "README.md"` to `pyproject.toml`, then `uv build && uvx twine check dist/*`. Expected: PASSED for both files.
 - [ ] **Step 3:** Commit `docs: the README`.
 
 ### Task 17: The setup guide, and a test that keeps the documents true
@@ -599,7 +601,7 @@ Settled on 2026-12-23, before the first task; the tasks below already say it:
 **Files:** Create `docs/releasing.md`. Modify `CLAUDE.md` (one line pointing at `docs/releasing.md`).
 
 - [ ] **Step 1:** `docs/releasing.md` holds the spec's nine steps (5.8). The token is stored with `keyring set https://upload.pypi.org/legacy/ __token__` and read by twine; it is never printed.
-- [ ] **Step 2:** Commit `docs: the release checklist`, push, open pull request 3, run `/crosscheck:review <PR#>` (the picture script runs code), triage, fix and push. The owner merges. Then branch clean-up.
+- [ ] **Step 2:** Commit `docs: the release checklist`, push, open pull request 3, run `/peer-review <PR#>` (the picture script runs code), triage, fix and push. The owner merges. Then branch clean-up.
 
 ## Part D: the release (each outward step on the owner's word)
 
@@ -609,7 +611,7 @@ Settled on 2026-12-23, before the first task; the tasks below already say it:
   1. the checks, and the Windows suite on hoonypc;
   2. `uv build`, then `twine check`;
   3. fresh installs of the wheel on the Mac and on hoonypc, with the owner's look at the icon there.
-- [ ] **Step 2:** On the owner's word, delete the seven merged branches on GitHub: `stage-1-base`, `stage-1-rules`, `stage-1-running`, `stage-1-watching`, `stage-2-see`, `stage-2-act` and `fix-doctor-signature-from-powershell-7`.
+- [ ] **Step 2:** Check that only `main` is left on GitHub (`git ls-remote --heads origin`). The seven merged branches this step was to delete were already gone on 2026-12-24.
 - [ ] **Step 3:** On the owner's word, make the repository public with `gh repo edit --visibility public --accept-visibility-change-consequences`, and set its description, topics and the PyPI link.
 - [ ] **Step 4:** On the owner's word, upload with twine and the account-wide token the owner made. Then the owner makes a token for cats-eye only, which replaces the first in the Keychain, and deletes the first on PyPI.
 - [ ] **Step 5:** On the owner's word, tag `v0.1.0`, push the tag, and run `gh release create v0.1.0` with the notes.
