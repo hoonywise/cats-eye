@@ -6,6 +6,7 @@ is told put a `Taskbar` in its place."""
 
 import ctypes
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -20,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from cats_eye import db, logs, paths, tray, tray_art, tray_win
+from cats_eye import db, logs, paths, proc, tray, tray_art, tray_win
 from cats_eye.clock import SystemClock
 from tests.builders import LA
 from tests.helpers import wait_until
@@ -179,12 +180,12 @@ class Reads:
 
 
 @contextmanager
-def an_icon_here(home: Path) -> Iterator[None]:
+def an_icon_here(home: Path, *, windowless: bool = True) -> Iterator[None]:
     """The icon in a thread of this process, so that a test can put its own parts in."""
     codes: list[int] = []
 
     def run() -> None:
-        codes.append(tray_win.show(home, SystemClock(), LA, windowless=True))
+        codes.append(tray_win.show(home, SystemClock(), LA, windowless=windowless))
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
@@ -893,7 +894,7 @@ def test_the_icon_can_be_closed_while_its_menu_is_open(home: Path, monkeypatch: 
     assert opened == []
 
 
-# ---------------------------------------------------------------- the log and the console
+# ---------------------------------------------------------------- the log
 
 
 def test_the_icon_stays_up_when_the_database_cannot_open(home: Path):
@@ -922,28 +923,199 @@ def test_a_grey_look_s_reason_is_logged_when_it_changes(
     assert said == ["reason one", "reason two", "reads its data again", "reason two"]
 
 
-@pytest.mark.parametrize(
-    ("others", "hidden"), [([], [(77, 0)]), ([4242], []), (list(range(1000, 1020)), [])]
-)
-def test_only_a_console_of_its_own_is_hidden(
-    others: list[int],
-    hidden: list[tuple[int, int]],
-    home: Path,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """`others`: the processes attached to the console besides the icon."""
-    import os
+# ---------------------------------------------------------------- a console of its own
 
-    done: list[tuple[int, int]] = []
 
-    def attached(room: Any, length: int) -> int:
-        pids = [os.getpid(), *others]
+def show_that_returns(home: Path) -> None:
+    """`show` under `python.exe`, in a case where it shows no icon here and returns at once."""
+    codes: list[int] = []
+
+    def run() -> None:
+        codes.append(tray_win.show(home, SystemClock(), LA, windowless=False))
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(5)
+    if thread.is_alive():
+        tray_win.close(home)
+        raise AssertionError("it shows an icon here")
+    assert codes == [0]
+
+
+class Console:
+    """Stands in for the console of this process and for `proc.spawn_detached`. `others` are the
+    processes attached to the console besides this one."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.others: list[int] = []
+        self.window: int | None = 77
+        self.fails: Exception | None = None
+        self.started: list[tuple[list[str], Path, str | None]] = []
+        monkeypatch.setattr(tray_win._kernel32, "GetConsoleProcessList", self._attached)
+        monkeypatch.setattr(tray_win._kernel32, "GetConsoleWindow", lambda: self.window)
+        monkeypatch.setattr(proc, "spawn_detached", self._spawn)
+
+    def _attached(self, room: Any, length: int) -> int:
+        pids = [os.getpid(), *self.others]
         if len(pids) <= length:  # Windows writes none when they do not all fit
             room[: len(pids)] = pids
         return len(pids)
 
-    monkeypatch.setattr(tray_win._kernel32, "GetConsoleProcessList", attached)
-    monkeypatch.setattr(tray_win._kernel32, "GetConsoleWindow", lambda: 77)
-    monkeypatch.setattr(tray_win._user32, "ShowWindow", lambda *args: done.append(args))
-    tray_win._hide_own_console()
-    assert done == hidden
+    def _spawn(self, args: list[str], log: Path) -> proc.Spawned:
+        self.started.append((args, log, os.environ.get(tray_win._STARTED_AGAIN)))
+        if self.fails is not None:
+            raise self.fails
+        return proc.Spawned(4242, left_parent_group=True)
+
+
+def test_an_icon_with_a_console_of_its_own_starts_again_without_one(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    console = Console(monkeypatch)
+    show_that_returns(home)
+    command = [sys.executable, "-m", "cats_eye", "--home", str(home), "tray"]
+    assert console.started == [(command, paths.logs_dir(home) / "tray.out", "1")]
+    assert paths.logs_dir(home).is_dir()  # `spawn_detached` opens the file there
+    assert tray_win._STARTED_AGAIN not in os.environ
+    assert tray_win.showing(home) is False
+
+
+def test_an_icon_with_a_console_of_its_own_says_when_one_is_showing(
+    home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    console = Console(monkeypatch)
+    lock = tray_win._kernel32.CreateMutexW(None, True, tray.lock_name(home))
+    try:
+        show_that_returns(home)
+    finally:
+        tray_win._kernel32.ReleaseMutex(lock)
+        tray_win._kernel32.CloseHandle(lock)
+    assert capsys.readouterr().out.strip() == ALREADY
+    assert console.started == []
+
+
+@pytest.mark.parametrize("why", ["a terminal", "many processes", "no window", "the mark"])
+def test_an_icon_that_stays_where_it_was_started(
+    why: str, home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    console = Console(monkeypatch)
+    if why == "a terminal":
+        console.others = [4242]
+    elif why == "many processes":
+        console.others = list(range(1000, 1020))
+    elif why == "no window":
+        console.window = None
+    else:  # it was started again itself: never a third, whatever Windows says of its console
+        monkeypatch.setenv(tray_win._STARTED_AGAIN, "1")
+    taskbar = Taskbar(monkeypatch)
+    Reads(monkeypatch, GOOD)
+    with an_icon_here(home, windowless=False):
+        wait_until(lambda: taskbar.icon)
+        assert tray_win._STARTED_AGAIN not in os.environ  # nor in what it opens
+    assert console.started == []
+
+
+@pytest.mark.parametrize("error", [PermissionError("made up"), proc.CannotStart("made up")])
+def test_an_icon_that_cannot_start_again_shows_where_it_is(
+    error: Exception, home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    console = Console(monkeypatch)
+    console.fails = error
+    taskbar = Taskbar(monkeypatch)
+    Reads(monkeypatch, GOOD)
+    with an_icon_here(home, windowless=False):
+        wait_until(lambda: taskbar.icon)
+        assert tray_win._STARTED_AGAIN not in os.environ
+    assert len(console.started) == 1
+    assert "could not start again without a window" in log_of(home)
+
+
+PROCESSES = (
+    "Get-CimInstance Win32_Process |"
+    " Where-Object { $_.CommandLine -and $_.CommandLine.Contains($env:ICON_HOME) } |"
+    " ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.ParentProcessId }"
+)
+
+
+def processes_of(home: Path) -> dict[int, int]:
+    """The processes whose command line names this data folder, each with its parent's id."""
+    env = {**os.environ, "ICON_HOME": str(home)}
+    # Set by a PowerShell 7 this was started from, it keeps Windows' own from its modules.
+    env.pop("PSMODULEPATH", None)
+    said = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-Command", PROCESSES],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+        env=env,
+    )
+    assert said.stderr == ""
+    pairs = [line.split() for line in said.stdout.splitlines()]
+    return {int(pid): int(parent) for pid, parent in pairs}
+
+
+def terminal_windows() -> set[int]:
+    """Every console or terminal window to be seen in this session, a minimized one too."""
+    found: set[int] = set()
+    name = ctypes.create_unicode_buffer(100)
+
+    def look(window: int, _: int) -> bool:
+        USER32.GetClassNameW(wintypes.HWND(window), name, 100)
+        kinds = ("ConsoleWindowClass", "PseudoConsoleWindow", "CASCADIA_HOSTING_WINDOW_CLASS")
+        if name.value in kinds and USER32.IsWindowVisible(wintypes.HWND(window)):
+            found.add(window)
+        return True
+
+    each = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(look)
+    USER32.EnumWindows(each, 0)
+    return found
+
+
+CONSOLE_OF = """
+import ctypes, sys
+kernel32 = ctypes.WinDLL("kernel32")
+kernel32.GetConsoleWindow.restype = ctypes.c_void_p
+kernel32.FreeConsole()
+print(kernel32.AttachConsole(int(sys.argv[1])), kernel32.GetConsoleWindow())
+"""
+
+
+def test_no_window_stays_for_an_icon_that_was_given_a_console(home: Path):
+    """As `python.exe` in the `Run` key starts it at sign-in."""
+    with_database(home)
+    before = terminal_windows()
+    first = subprocess.Popen(
+        [sys.executable, "-m", "cats_eye", "--home", str(home), "tray"],
+        creationflags=subprocess.CREATE_NEW_CONSOLE,
+    )
+    try:
+        assert first.wait(timeout=10) == 0
+        wait_until(lambda: "started (process" in log_of(home))
+        window_of(home)
+        assert tray_win.showing(home)
+        wait_until(lambda: not terminal_windows() - before)
+        there = processes_of(home)
+        # one icon: the Python that wrote the log and, in a virtual environment, its launcher
+        started = [int(pid) for pid in re.findall(r"started \(process (\d+)\)", log_of(home))]
+        assert len(started) == 1
+        assert set(there) <= {started[0], there[started[0]]}
+        asked = subprocess.run(
+            [sys.executable, "-c", CONSOLE_OF, str(started[0])],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        assert (asked.stdout, asked.stderr) == ("1 None\n", "")  # a console, and no window
+        assert processes_of(home) == there  # and none has started another since
+        assert not terminal_windows() - before
+        assert tray_win.close(home) is True
+        wait_until(lambda: not processes_of(home))
+        assert (paths.logs_dir(home) / "tray.out").read_text() == ""
+    finally:
+        tray_win.close(home)
+        if first.poll() is None:
+            first.kill()
+        for pid in processes_of(home):
+            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, check=False)

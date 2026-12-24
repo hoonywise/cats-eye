@@ -100,7 +100,7 @@ def wait_after(took_s: float) -> float:
 
 
 def console_is_its_own(attached: Collection[int], pid: int, parent: int, *, in_venv: bool) -> bool:
-    """Whether only the icon uses its console, so it may hide it. `attached` is every process
+    """Whether only the icon uses its console, so it may leave it. `attached` is every process
     attached to the console. In a virtual environment the parent is the small launcher that
     `python.exe` is there, which starts the real Python and stays attached."""
     own = {pid, parent} if in_venv else {pid}

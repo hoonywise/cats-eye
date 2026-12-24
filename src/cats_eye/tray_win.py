@@ -12,7 +12,7 @@ from datetime import tzinfo
 from pathlib import Path
 from typing import Any, Self
 
-from cats_eye import logs, tray, tray_art
+from cats_eye import logs, paths, proc, tray, tray_art
 from cats_eye.clock import Clock
 
 if sys.platform == "win32":
@@ -23,6 +23,10 @@ if sys.platform == "win32":
     WINDOW_CLASS = "cats-eye-tray"
     CLOSE_WAIT_S = 5.0  # how long `close` waits for the icon to end
     ADD_EVERY_S = 5.0  # how often an icon the taskbar has not taken is tried again
+
+    _ALREADY = "The tray icon is already showing in this session."
+    # Set in the environment of the icon that `_start_again` starts.
+    _STARTED_AGAIN = "CATS_EYE_TRAY_STARTED_AGAIN"
 
     _LRESULT = wintypes.LPARAM  # as wide as a pointer, which ctypes has no name for
     _UINT_PTR = wintypes.WPARAM
@@ -155,8 +159,6 @@ if sys.platform == "win32":
     _user32.DefWindowProcW.restype = _LRESULT
     _user32.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
     _user32.FindWindowW.restype = wintypes.HWND
-    _user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
-    _user32.ShowWindow.restype = wintypes.BOOL
     _user32.GetMessageW.argtypes = (
         wintypes.LPMSG,
         wintypes.HWND,
@@ -241,7 +243,6 @@ if sys.platform == "win32":
     _CTRL_C_EVENT = 0
     _CTRL_BREAK_EVENT = 1
     _CTRL_CLOSE_EVENT = 2
-    _SW_HIDE = 0
     _PER_MONITOR_AWARE_V2 = wintypes.HANDLE(-4)
     _SM_CXSMICON = 49
     _USUAL_DPI = 96  # a screen that is not scaled
@@ -276,16 +277,23 @@ if sys.platform == "win32":
     def show(home: Path, clock: Clock, tz: tzinfo, *, windowless: bool) -> int:
         """Show the icon of this data folder until it is closed: always 0. When one is showing in
         this session already it says so and ends. `windowless` is True under `pythonw.exe`, which
-        has no console to hide."""
+        has no console. Under `python.exe` with a console window of its own, as at sign-in, the
+        icon is started again without one and this ends at once, so that the window closes."""
+        started_again = os.environ.pop(_STARTED_AGAIN, None) is not None
+        if not windowless and not started_again and _has_own_window():
+            # before the lock is taken, which the one started needs
+            if showing(home):
+                print(_ALREADY)
+                return 0
+            if _start_again(home):
+                return 0
         lock = _Lock.take(home)
         if lock is None:
-            print("The tray icon is already showing in this session.")
+            print(_ALREADY)
             return 0
         try:
             log = logs.setup(home, "tray")
             try:
-                if not windowless:
-                    _hide_own_console()
                 log.info("started (process %d)", os.getpid())
                 _Icon(home, clock, tz, log).run()
                 log.info("closed")
@@ -359,18 +367,37 @@ if sys.platform == "win32":
             _kernel32.ReleaseMutex(self._handle)
             _kernel32.CloseHandle(self._handle)
 
-    def _hide_own_console() -> None:
-        """Hide the console this process was given, when nothing else uses it. A terminal the
-        icon was started from stays."""
+    def _has_own_window() -> bool:
+        """Whether this process was given a console window that nothing else uses. A terminal the
+        icon was started from is not its own."""
+        if not _kernel32.GetConsoleWindow():
+            return False
         room = (wintypes.DWORD * 8)()
         # The count of processes attached; when they do not all fit, none is written.
         count = _kernel32.GetConsoleProcessList(room, len(room))
         attached = room[: min(count, len(room))]
         in_venv = sys.prefix != sys.base_prefix
-        if tray.console_is_its_own(attached, os.getpid(), os.getppid(), in_venv=in_venv):
-            window = _kernel32.GetConsoleWindow()
-            if window:
-                _user32.ShowWindow(window, _SW_HIDE)
+        return tray.console_is_its_own(attached, os.getpid(), os.getppid(), in_venv=in_venv)
+
+    def _start_again(home: Path) -> bool:
+        """Start this icon again as a process with no window; False, logged, when that failed.
+        Hiding the window would not do: Windows Terminal only minimizes it.
+
+        The one started never starts another. Its console has no window, and the mark in its
+        environment tells it even if some Windows should say otherwise."""
+        command = [sys.executable, "-m", "cats_eye", "--home", str(home), "tray"]
+        out = paths.logs_dir(home) / "tray.out"
+        os.environ[_STARTED_AGAIN] = "1"
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            proc.spawn_detached(command, out)
+        except (proc.CannotStart, OSError):
+            log = logs.setup(home, "tray")
+            log.exception("could not start again without a window, so the icon shows from here")
+            return False
+        finally:
+            del os.environ[_STARTED_AGAIN]
+        return True
 
     def _make_icon(look: str, size: int) -> int:
         """A Windows icon of a look, to be ended with DestroyIcon."""
