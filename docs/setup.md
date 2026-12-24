@@ -193,14 +193,34 @@ The first command asks for the password. Nothing shows while you type it. Put qu
 
 Your scripts do not run in cats-eye's own environment. Give the full path of the Python they need, such as `C:\work\.venv\Scripts\python.exe report.py`.
 
-**In a file:** you can also write jobs in a text file. The README has [an example](https://github.com/hoonywise/cats-eye/blob/main/README.md#jobs-in-a-file). The easiest start is to save the jobs you have, change the file, and load it again:
+**In a file:** you can also write jobs in a text file. The README has [an example](https://github.com/hoonywise/cats-eye/blob/main/README.md#jobs-in-a-file). The easiest start is to save the jobs you have to a file:
 
 ```powershell
 .\.venv\Scripts\python -m cats_eye jobs save my-jobs.toml
+```
+
+Change the file, then load it:
+
+```powershell
 .\.venv\Scripts\python -m cats_eye jobs load my-jobs.toml
 ```
 
-A loaded file replaces all jobs and shared things. What is not in the file is removed. If the file would undo a change you made to a job in the dashboard, nothing is loaded. Save the jobs to a file again and make your change there, or add `--replace` to load the file anyway.
+A loaded file replaces all jobs and shared things. What is not in the file is removed.
+
+**If it says "Not saved",** the file is there already, and it still holds the older jobs. To save over it, add `--force`. Do this each time before you change the file again:
+
+```powershell
+.\.venv\Scripts\python -m cats_eye jobs save my-jobs.toml --force
+```
+
+**If it says "this file would undo that",** nothing is loaded. The message names jobs that you added or changed in the dashboard, and that are different in the file.
+
+- If you saved the file just before you changed it, the difference is your own change. Load the file with `--replace`.
+- If the file is older, loading it would lose what you did in the dashboard. Save the jobs again with `--force`, which also replaces the changes you made in the file. Make those once more, then load the file with `--replace`.
+
+```powershell
+.\.venv\Scripts\python -m cats_eye jobs load my-jobs.toml --replace
+```
 
 **To try a job,** use its key, the short name such as `daily-report`:
 
@@ -449,20 +469,33 @@ If `doctor` says on the line "Keep-alive" that "it stays running", the keep-aliv
 .\.venv\Scripts\python -m cats_eye restart all --force
 ```
 
-To see that it worked, run `doctor`. The lines "Scheduler" and "Dashboard" say since when each part runs.
+To see that it worked, wait 5 minutes, then run `doctor`. The lines "Scheduler" and "Dashboard" say since when each part runs. Right after `restart all` they say `FAIL`, because the parts are stopped and not yet started again.
 
-This does not update a database driver. For that, run `.\.venv\Scripts\python -m pip install -U oracledb`, or the same with your driver's name. That needs no restart.
+This does not update a database driver. For that, use the install command from [part 9](#install-the-driver) with `-U`:
+
+```powershell
+.\.venv\Scripts\python -m pip install -U "psycopg[binary]"
+```
+
+Write the name as you did when you installed the driver: `oracledb`, `"psycopg[binary]"`, `pymysql` or `"pymysql[rsa]"`. Without the part in brackets, a piece of the driver keeps its old version. A driver needs no restart.
 
 ## 12. Remove cats-eye
 
 The order matters. First go the things that would start cats-eye again, then the parts that run, then what they leave behind.
 
-**Before you start,** save your jobs if you may want them again, and move the file out of the cats-eye folder. Then see that nothing is running.
+**Before you start,** see that nothing is running:
 
 ```powershell
-.\.venv\Scripts\python -m cats_eye jobs save my-jobs.toml
 .\.venv\Scripts\python -m cats_eye today
 ```
+
+**Then save your jobs,** if you may want them again. Use a new file name, not one you saved to before:
+
+```powershell
+.\.venv\Scripts\python -m cats_eye jobs save jobs-to-keep.toml
+```
+
+A good answer gives the number of your jobs, such as "5 jobs saved to jobs-to-keep.toml." If it says "Not saved", stop: the jobs you have now are not in that file. Save them under another name first. When the answer is good, move the file out of the cats-eye folder. It holds your jobs and shared things only, not your mail settings, stored secrets or database connections.
 
 1. **The tray icon.** This closes it and removes its start at sign-in:
 
