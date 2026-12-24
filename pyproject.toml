@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -7,17 +7,44 @@ name = "cats-eye"
 dynamic = ["version"]
 description = "A small job scheduler for one PC, with a forecast of the day."
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Jihoon Ahn", email = "hoonywise@proton.me" }]
+keywords = ["scheduler", "job-scheduler", "cron", "task-scheduler", "windows", "dashboard", "forecast"]
+# No "License ::" line: PyPI refuses one beside the licence expression above.
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Environment :: Web Environment",
+  "Intended Audience :: Developers",
+  "Intended Audience :: System Administrators",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Office/Business :: Scheduling",
+  "Topic :: System :: Systems Administration",
+]
 dependencies = ["keyring>=25", "tzlocal>=5", "tzdata", "flask>=3.1", "waitress>=3.0", "sqlalchemy>=2.1"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 browser = ["playwright>=1.49"]
 
+[project.urls]
+Repository = "https://github.com/hoonywise/cats-eye"
+Issues = "https://github.com/hoonywise/cats-eye/issues"
+"Setup guide" = "https://github.com/hoonywise/cats-eye/blob/main/docs/setup.md"
+
 [tool.hatch.version]
 path = "src/cats_eye/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cats_eye"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "README.md", "LICENSE", "docs/setup.md", "pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
