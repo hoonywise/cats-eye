@@ -384,6 +384,14 @@ def test_the_lock_and_title_follow_the_data_folder_whatever_its_case():
     assert tray.lock_name(PurePosixPath("/srv/Cats")) == tray.lock_name(PurePosixPath("/srv/cats"))
 
 
+@pytest.mark.parametrize("name", [tray.lock_name, tray.window_title])
+def test_two_spellings_of_a_data_folder_have_one_lock_and_title(name):
+    plain = PureWindowsPath(r"C:\Data\cats-eye")
+    for spelling in (r"C:\Data\work\..\cats-eye", "c:/data/cats-eye/", r"C:\Data\\cats-eye"):
+        assert name(PureWindowsPath(spelling)) == name(plain)
+    assert name(PureWindowsPath(r"C:\Data\work\cats-eye")) != name(plain)
+
+
 def test_the_tray_imports_no_flask_and_no_windows_part():
     done = subprocess.run(
         [

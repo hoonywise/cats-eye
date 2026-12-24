@@ -6,6 +6,7 @@ in `windows_parts`."""
 
 import contextlib
 import hashlib
+import ntpath
 import sqlite3
 import subprocess
 import sys
@@ -175,9 +176,15 @@ def start(args: Sequence[str], home: Path) -> None:
             )
 
 
+def plain_folder(folder: PurePath | str) -> str:
+    """A Windows folder in the one form that all its spellings share: no `..`, one kind of slash,
+    none at the end and no capitals. A link or a short 8.3 name stays a spelling of its own."""
+    return ntpath.normpath(str(folder)).rstrip("\\").lower()
+
+
 def _folder_mark(home: PurePath) -> str:
-    """A short name for a data folder, the same whatever case it is written in."""
-    text = str(home).lower().encode("utf-8", "surrogatepass")
+    """A short name for a data folder, the same however it is spelled (`plain_folder`)."""
+    text = plain_folder(home).encode("utf-8", "surrogatepass")
     return hashlib.sha256(text).hexdigest()[:16]
 
 
