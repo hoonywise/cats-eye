@@ -83,6 +83,16 @@ function rangeOf(doc) {
 
 // ---------------------------------------------------------------- the parts of the page
 
+// The tab's icon and title: the icon's file for the eye's state (the addresses are the link's own
+// data attributes), and `words` after the name when there are any. The icon is written only when
+// it changes: some browsers fetch it again, or blink it, at each write.
+function drawTab(state, words) {
+  const icon = byId("tab-icon");
+  const look = icon.dataset[state ?? "none"];
+  if (icon.getAttribute("href") !== look) icon.setAttribute("href", look);
+  document.title = words === "" ? "cats-eye" : `cats-eye · ${words}`;
+}
+
 // The eye in its state's colour and shape (none: grey, with no pupil), with its words as its
 // title, its label and the text after the brand name.
 function drawEye(state, words) {
@@ -94,15 +104,18 @@ function drawEye(state, words) {
 }
 
 function drawHeader(doc) {
+  drawTab(doc.eye, doc.eye_words);
   drawEye(doc.eye, doc.eye_words);
   byId("summary").textContent = doc.summary;
   byId("top-title").textContent = doc.title;
 }
 
-// No answer: the header no longer says what it last knew. The eye has no state and its words are
+// No day came: the header no longer says what it last knew. The eye has no state and its words are
 // the sentence the failure gave; the only notice is that sentence, or, when the dashboard did not
-// answer, the page's own line saying it will catch up. The next answer puts all back.
+// answer, the page's own line saying it will catch up. The tab says "not answering" only then: a
+// reason, such as a day no longer kept, is an answer. The next day that comes puts all back.
 function drawUnanswered(error) {
+  drawTab(null, error.answered ? "" : "not answering");
   drawEye(null, error.message);
   byId("summary").textContent = "";
   const notices = byId("notices");

@@ -155,13 +155,14 @@ if sys.platform == "win32":
             ("dwFlags", wintypes.DWORD),
         ]
 
-    def _start_detached(args: Sequence[str], out: BufferedWriter) -> Spawned:
+    def _start_detached(args: Sequence[str], out: BufferedWriter, cwd: Path | None) -> Spawned:
         # CREATE_NO_WINDOW, not DETACHED_PROCESS: the commands a runner starts inherit a hidden
         # console, so no window flashes.
         flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
         try:
             started = subprocess.Popen(
                 args,
+                cwd=cwd,
                 stdin=subprocess.DEVNULL,
                 stdout=out,
                 stderr=subprocess.STDOUT,
@@ -171,6 +172,7 @@ if sys.platform == "win32":
             # This process is in a job that does not allow breakaway, so the new one stays in it.
             started = subprocess.Popen(
                 args,
+                cwd=cwd,
                 stdin=subprocess.DEVNULL,
                 stdout=out,
                 stderr=subprocess.STDOUT,
@@ -337,10 +339,11 @@ if sys.platform == "win32":
 else:
     import fcntl
 
-    def _start_detached(args: Sequence[str], out: BufferedWriter) -> Spawned:
+    def _start_detached(args: Sequence[str], out: BufferedWriter, cwd: Path | None) -> Spawned:
         started = subprocess.Popen(
             args,
             start_new_session=True,
+            cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=out,
             stderr=subprocess.STDOUT,
@@ -399,10 +402,11 @@ else:
         fcntl.flock(file.fileno(), fcntl.LOCK_UN)
 
 
-def spawn_detached(args: Sequence[str], log: Path) -> Spawned:
-    """Start args as a process that outlives this one, its output added to the end of log."""
+def spawn_detached(args: Sequence[str], log: Path, *, cwd: Path | None = None) -> Spawned:
+    """Start args as a process that outlives this one, its output added to the end of log, in
+    the folder cwd, else in this process's current folder."""
     with open(log, "ab") as out:
-        return _start_detached(args, out)
+        return _start_detached(args, out, cwd)
 
 
 class Child:

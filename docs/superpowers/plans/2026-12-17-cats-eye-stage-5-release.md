@@ -338,7 +338,16 @@
 - [ ] **Step 4:** `/crosscheck:review <PR#>`, triage with superpowers:receiving-code-review, fix the valid Critical and Important, push. The owner merges.
 - [ ] **Step 5:** Branch clean-up, then `git switch main && git pull --ff-only`.
 
-## Part B: pull request 2, the tray and tab icons (branch `stage-5-tray` from main)
+## Part B: pull request 2, the tray and tab icons (branch `hoonywise/tray-implementation` from main)
+
+Settled on 2026-12-23, before the first task; the tasks below already say it:
+
+- The tray opens the database **read-only**. `db.connect` makes a missing database and upgrades an older one, which would break "the tray icon never writes to cats-eye's data".
+- It reads **on a thread of its own**, and waits 5 seconds or ten times as long as the last read took, whichever is longer. One read takes about 10 ms with a dozen ordinary jobs, but about 7 s with a job that repeats every minute (measured); read every 5 s, that would keep a processor core busy all day, and freeze the icon's menu.
+- When `python.exe` gave it a console of its own, it **starts itself again with no window** and lets that console close, in place of hiding it: Windows Terminal, the usual terminal on Windows 11, only minimizes a console asked to hide (seen on Windows 11 while building Task 9). Started by hand from a terminal, the console is that terminal's, and stays.
+- What a started icon prints goes to `logs/tray.out`, as the other parts' output does; its log is `logs/tray.log`.
+- `close` says True once the icon's **lock is free**, not once its window is gone; else a restart could start an icon that finds the old one's lock and ends.
+- The review at the pull request is `/peer-review`; CrossCheck is on hold.
 
 ### Task 6: One function for the eye and the summary
 
@@ -355,21 +364,26 @@
 
 ### Task 7: The tray's decisions
 
-**Files:** Create `src/cats_eye/tray.py`. Test: `tests/test_tray.py` (every platform).
+**Files:** Create `src/cats_eye/tray.py`. Modify `src/cats_eye/db.py`. Test: `tests/test_tray.py`, `tests/test_db.py` (every platform).
 
 **Interfaces:**
-- Consumes: `day.glance`; `dashboard.serving_port`, `dashboard.port_of`, `dashboard.address`, `dashboard.DEFAULT_PORT`; `store.heartbeat(conn, "dashboard")` with `scheduler.heartbeat_is_fresh`; `db.connect`.
-- Produces:
+- Consumes: `day.glance`; `dashboard.serving_port`, `dashboard.port_of`, `dashboard.address`, `dashboard.DEFAULT_PORT`; `store.heartbeat(conn, "dashboard")` with `scheduler.heartbeat_is_fresh`; `db.NewerDatabase`.
+- Produces in `db.py`:
+  - `connect_to_read(home: Path) -> sqlite3.Connection`: the database opened read-only (`paths.db_file(home).as_uri() + "?mode=ro"` with `uri=True`), with the same `row_factory`, `timeout` and `isolation_level` as `connect`. It never makes the folder or the database and never upgrades one. It raises `NoDatabase` when there is no file, `OlderDatabase` when the version is below `SCHEMA_VERSION`, `NewerDatabase` (the sentence `connect` gives) when above.
+  - `class NoDatabase(Exception)`, with the text `there is no database in the data folder`, and `class OlderDatabase(Exception)`, with the text `the database is from an older cats-eye; the scheduler updates it when it starts`.
+- Produces in `tray.py`:
   - `TIP_LIMIT = 127`
   - `NOT_SERVING = "The dashboard is not running; the keep-alive starts it within 5 minutes."`
   - `@dataclass(frozen=True) class Shown: look: str; tip: str; address: str` (look is `good`, `busy`, `bad` or `none`)
   - `tip(words: str, summary: str, *, dashboard_running: bool) -> str`
-  - `read(home: Path, now: datetime, tz: tzinfo) -> Shown` (never raises)
+  - `read(home: Path, now: datetime, tz: tzinfo) -> Shown` (never raises; opens with `db.connect_to_read` and closes it again)
+  - `READ_EVERY_S = 5.0`, `READ_SHARE = 10` and `wait_after(took_s: float) -> float`, which is `max(READ_EVERY_S, READ_SHARE * took_s)`
+  - `console_is_its_own(attached: Collection[int], pid: int, parent: int, *, in_venv: bool) -> bool`: whether only the icon uses its console, so it may let it close. `attached` is every process attached to the console. True when each is `pid`, or, in a virtual environment, `parent` (there `python.exe` is a small launcher that starts the real Python and stays attached). False when `attached` is empty.
   - `run_value(python: PurePath, home: PurePath) -> str`
   - `windowless_python(executable: PurePath) -> PurePath` (the `pythonw.exe` beside it)
   - `lock_name(home: PurePath) -> str` and `window_title(home: PurePath) -> str`
   - `class RunKey(Protocol)`: `get() -> str | None`, `set(value: str) -> None`, `delete() -> bool`, `policy_off() -> bool | None`
-  - `PLATFORM = sys.platform` and `windows_parts(home: Path) -> WindowsParts`, a frozen dataclass of `key: RunKey`, `showing: Callable[[], bool]`, `close: Callable[[], bool]`, `start: Callable[[Sequence[str]], None]`, `signed: Callable[[PurePath], str | None]` (the Authenticode status word, None when it could not be read). Tests replace both.
+  - `PLATFORM = sys.platform` and `class WindowsParts`, a frozen dataclass of `key: RunKey`, `showing: Callable[[], bool]`, `close: Callable[[], bool]`, `start: Callable[[Sequence[str]], None]`, `signed: Callable[[PurePath], str | None]` (the Authenticode status word, None when it could not be read). The function that makes one, `windows_parts(home: Path) -> WindowsParts`, is written in Task 10, once `tray_win` exists. Tests replace both.
 
 - [ ] **Step 1: Write the failing tests:**
   - `test_the_tip_is_the_eye_words_then_the_summary`: `tip("running or waiting", "1 running, all done by about 10:04", dashboard_running=True) == "cats-eye: running or waiting. 1 running, all done by about 10:04"`.
@@ -380,9 +394,13 @@
   - `test_read_says_the_header_look_and_words`: a failed run today gives `look == "bad"` and a tip starting `"cats-eye: needs attention. "`.
   - `test_read_is_grey_with_the_reason_when_the_database_cannot_open`: a database whose `user_version` is above `db.SCHEMA_VERSION` gives `look == "none"` and a tip starting `"cats-eye: cannot read its data: this database was made by a newer cats-eye"`; once the version is put back, the next `read` gives a coloured look.
   - `test_the_run_value_quotes_a_folder_with_spaces_and_a_drive_root`: `run_value(PureWindowsPath(r"C:\Program Files\Py\pythonw.exe"), PureWindowsPath(r"D:\cats eye")) == r'"C:\Program Files\Py\pythonw.exe" -m cats_eye --home "D:\cats eye" tray'`, and with home `PureWindowsPath("D:/")` the value ends `--home D:\ tray`.
+  - `test_read_writes_nothing`: reading a folder with no database is grey, with a tip starting `"cats-eye: cannot read its data: there is no database"`, and leaves the folder empty; a folder that does not exist is still not there after; an older database (its `user_version` set one lower) is grey and keeps its version.
+  - `test_a_slow_read_waits_longer`: `wait_after(0.01) == 5.0`, `wait_after(7.0) == 70.0`.
+  - `test_a_console_shared_with_a_terminal_is_not_its_own`: alone, True; with its virtual environment's launcher, True; the same two outside a virtual environment, False (the parent is a shell); with a launcher and a shell, False; none, False.
+  - In `tests/test_db.py`: `connect_to_read` reads what `connect` wrote while a writer is open, refuses a write, works for a data folder whose name holds a space, `#` and `%20`, and raises each of its three errors.
   - `test_the_lock_and_title_follow_the_data_folder_whatever_its_case`: the same folder in two cases gives the same `lock_name`; two folders give two; `lock_name` starts with `Local\cats-eye-tray-`.
 - [ ] **Step 2:** Run `.venv/bin/python -m pytest tests/test_tray.py -q`. Expected: FAIL, no module `cats_eye.tray`.
-- [ ] **Step 3: Implement `tray.py`.** `run_value` is `subprocess.list2cmdline([...])`, which quotes spaces and doubles a backslash before a closing quote. `lock_name` and `window_title` use the first 16 hex digits of SHA-256 of the lower-cased folder text. `read` catches every `Exception` and turns it into the grey look, with `logs.where(error)` as the reason; when the database cannot be read, the address is `address(DEFAULT_PORT)`. `windows_parts` imports `tray_win` inside the function, so other platforms never import it.
+- [ ] **Step 3: Implement `tray.py`.** `run_value` is `subprocess.list2cmdline([...])`, which quotes spaces and doubles a backslash before a closing quote. `lock_name` and `window_title` use the first 16 hex digits of SHA-256 of the lower-cased folder text. `read` catches every `Exception` and turns it into the grey look. The reason is the error's own text for the three `db` errors, `sqlite3.Error` and `OSError`, else the error's type name, because another error's text could hold a secret. When the database cannot be read, the address is `address(DEFAULT_PORT)`.
 - [ ] **Step 4:** Run the tests. Expected: PASS.
 - [ ] **Step 5:** Four checks, commit `feat: what the tray icon shows and how it starts at sign-in`.
 
@@ -406,54 +424,58 @@
 
 ### Task 9: The Windows tray
 
-**Files:** Create `src/cats_eye/tray_win.py`. Test: `tests/test_tray_win.py` (Windows only).
+**Files:** Create `src/cats_eye/tray_win.py`. Modify `src/cats_eye/cli.py` (the bare `tray` command, which the tests start). Test: `tests/test_tray_win.py` (Windows only), `tests/test_cli_tray.py`.
 
 **Interfaces:**
-- Consumes: `tray.read`, `tray.lock_name`, `tray.window_title`, `tray.RunKey`, `tray_art.pixels`, `logs.setup(home, "tray")`.
+- Consumes: `tray.read`, `tray.wait_after`, `tray.console_is_its_own`, `tray.lock_name`, `tray.window_title`, `tray.RunKey`, `tray_art.pixels`, `logs.setup(home, "tray")`.
 - Produces:
   - `show(home: Path, clock: Clock, tz: tzinfo, *, windowless: bool) -> int`, which blocks until closed and returns 0. A second call for the same folder in the same session prints `The tray icon is already showing in this session.` and returns 0.
-  - `showing(home: Path) -> bool`
-  - `close(home: Path) -> bool`, which asks a showing icon to close and waits up to 5 s for it
+  - `showing(home: Path) -> bool`: the icon's process holds its lock in this session, whether or not the taskbar has taken the icon yet
+  - `close(home: Path) -> bool`, which asks a showing icon to close and waits up to 5 s for its lock to be free; False when none is showing or it is still held
   - `taskbar_present() -> bool`
   - `class WindowsRunKey`, implementing `tray.RunKey` on `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`, with value name `"cats-eye"` unless given another. `policy_off` reads `DisableCurrentUserRun` under `Software\Microsoft\Windows\CurrentVersion\Policies\Explorer` in HKCU, then HKLM. It returns True when either is 1, None when neither can be read, else False.
 - The window class name is `"cats-eye-tray"`.
 
-- [ ] **Step 1: Write the failing tests** (`pytest.mark.skipif(sys.platform != "win32")`; the icon tests also skip unless `taskbar_present()`):
+- [ ] **Step 1: Write the failing tests** (`pytest.mark.skipif(sys.platform != "win32")`). The window and the lock need no taskbar, so these run over SSH too; only a test of the icon itself skips unless `taskbar_present()`:
   - `test_the_run_key_sets_reads_and_deletes_its_value`: name `cats-eye-test-<uuid4>`, removed in a `finally`.
   - `test_policy_off_answers_without_error`: the answer is True, False or None.
   - `test_an_icon_shows_and_closes`: start `[sys.executable, "-m", "cats_eye", "--home", tmp, "tray"]`; `showing(tmp)` turns True within 10 s; `close(tmp)` is True; the process exits 0 within 10 s.
   - `test_a_second_icon_says_one_is_showing`.
+  - `test_a_closed_icon_can_be_started_again_at_once`: `close`, then a start straight after; `showing` turns True again and that process stays up.
+  - `test_ctrl_c_closes_the_icon`: the way Ctrl+C reaches it (`CTRL_BREAK_EVENT` to its own process group, if Ctrl+C itself cannot be sent) ends it cleanly.
+  - `test_the_taskbar_holds_the_icon` (needs a taskbar): `Shell_NotifyIconGetRect` finds the icon.
   - `test_the_icon_stays_up_when_the_database_cannot_open`: a data folder whose database is newer; the icon still shows, and the tray log names the reason.
-- [ ] **Step 2:** Run on hoonypc over SSH in the test clone. Expected: FAIL. The icon tests are skipped there, with no taskbar.
+- [ ] **Step 2:** Run on hoonypc over SSH in the test clone. Expected: FAIL. The taskbar test is skipped there.
 - [ ] **Step 3: Implement `tray_win.py`** with `ctypes`:
   - A named mutex (`lock_name`) for one icon per folder per session.
   - A hidden top-level window of class `cats-eye-tray`, titled `window_title(home)`. It is not a message-only window, so it receives `TaskbarCreated`.
   - `Shell_NotifyIconW` with the classic callback.
-  - A 5 s `SetTimer` that calls `tray.read` and updates the icon and tip.
-  - Each look's icon is made once from `tray_art.pixels`, at the small icon size, with `CreateIconIndirect`.
+  - A thread of its own that calls `tray.read`, hands the result to the window with `PostMessageW`, and waits `tray.wait_after(<how long the read took>)`. Only the window's thread touches the icon. The icon is added with the first result. The wait ends at once when the icon closes.
+  - Each look's icon is made once per size from `tray_art.pixels`, at the taskbar's small icon size, with `CreateIconIndirect`. The process says it is aware of the screen's scaling before it makes a window, so Windows does not blur the icon; when the size changes (a remote desktop session can change it) the icon is drawn again.
   - Double-click, or the default menu item "Open dashboard", opens `webbrowser.open(shown.address)`. "Close the tray icon" closes it.
-  - `NIM_ADD` is tried again on every tick, and on `TaskbarCreated`, until it works, since the taskbar may not be ready at sign-in.
-  - When `windowless` is False, it hides its console first (`GetConsoleWindow`, then `ShowWindow` with `SW_HIDE`).
-  - Errors go to the `tray` log.
+  - `NIM_ADD` is tried again every 5 s (a `SetTimer` of the window's), and on `TaskbarCreated`, until it works, since the taskbar may not be ready at sign-in.
+  - When `windowless` is False, its console has a window, and `tray.console_is_its_own(...)` says so (from `GetConsoleProcessList`), it starts itself again with `proc.spawn_detached`, which gives it no window, and ends; it never does so twice. A terminal it was typed into stays.
+  - Ctrl+C closes it: a `SetConsoleCtrlHandler` handler that posts the close message, since a `KeyboardInterrupt` raised inside a window callback is lost, and a Python `signal` handler waits for the next window message.
+  - Errors go to the `tray` log. A grey look's reason is logged when it changes, not at every read.
 - [ ] **Step 3b:** Run `python -m cats_eye --home <scratch folder> tray` on hoonypc over SSH. It must not hang: with no taskbar it keeps trying. Then `close` ends it.
-- [ ] **Step 4:** Run the tests on hoonypc. Expected: PASS, with the icon tests skipped.
-- [ ] **Step 5:** Four checks on the Mac, commit `feat: the tray icon on Windows`.
+- [ ] **Step 4:** Run the tests on hoonypc. Expected: PASS, with the taskbar test skipped.
+- [ ] **Step 5:** Four checks, commit `feat: the tray icon on Windows`.
 
 ### Task 10: The tray commands and `restart`
 
-**Files:** Modify `src/cats_eye/cli.py`. Test: `tests/test_cli_tray.py` (every platform, with `tray.PLATFORM` and `tray.windows_parts` replaced by fakes).
+**Files:** Modify `src/cats_eye/cli.py`, `src/cats_eye/tray.py`, `src/cats_eye/doctor.py`. Test: `tests/test_cli_tray.py` (every platform, with `tray.PLATFORM` and `tray.windows_parts` replaced by fakes).
 
 **Interfaces:**
-- Consumes: `tray.windows_parts`, `tray.run_value`, `tray.windowless_python`, `tray_win.show`, `proc.spawn_detached`.
-- Produces: the commands `tray`, `tray on`, `tray off` and `restart tray`, and `restart all` including the icon.
+- Consumes: `tray.WindowsParts`, `tray.run_value`, `tray.windowless_python`, everything `tray_win` produces, `proc.spawn_detached`, `doctor._signature`.
+- Produces: `tray.windows_parts(home) -> WindowsParts`, which imports `tray_win` inside the function, so other platforms never import it (cli imports `tray_win` the same way, inside the Windows branch); `doctor.signature_status(run, path) -> str | None`, the Authenticode status word cut out of `_signature`, which keeps using it; the commands `tray on`, `tray off` and `restart tray` (the bare `tray` exists since Task 9), and `restart all` including the icon.
 
 - [ ] **Step 1: Write the failing tests:**
   - `test_tray_says_it_is_windows_only_elsewhere`: `PLATFORM = "darwin"`; each of `tray`, `tray on`, `tray off` and `restart tray` prints `The tray icon is Windows only.` and returns 1.
   - `test_tray_on_writes_the_windowless_python_and_starts_the_icon`: `signed` returns `"Valid"`. The key holds `run_value(windowless_python(executable), home)`, and `start` gets `[pythonw, "-m", "cats_eye", "--home", str(home), "tray"]`. The output shows the value.
-  - `test_tray_on_uses_python_when_pythonw_is_missing_or_not_signed`: `signed` returns `"NotSigned"`, then None. The value names `sys.executable`, and the output says `pythonw.exe is missing or not signed, so the tray starts through python.exe and hides its window.`
+  - `test_tray_on_uses_python_when_pythonw_is_missing_or_not_signed`: `signed` returns `"NotSigned"`, then None. The value names `sys.executable`, and the output says `pythonw.exe is missing or not signed, so the tray starts through python.exe: a window shows for a moment at sign-in.`
   - `test_tray_on_does_not_start_a_second_icon`: `showing` is True, so `start` is not called. It prints `The tray icon is already showing.`
   - `test_tray_off_removes_the_value_and_closes_the_icon`.
-  - `test_restart_tray_closes_and_starts_the_icon_again`: it starts with the Python named in the `Run` value, else as `tray on` would choose.
+  - `test_restart_tray_closes_and_starts_the_icon_again`: it starts with the Python named in the `Run` value when that value is one this Python and data folder would write (either form), else as `tray on` would choose.
   - `test_restart_tray_with_no_icon_is_refused`: prints `Not done: no tray icon is showing in this session. Start it with: python -m cats_eye tray` and returns 1.
   - `test_restart_all_restarts_a_showing_icon_and_says_nothing_of_a_missing_one`.
 - [ ] **Step 2:** Run. Expected: FAIL.
@@ -461,7 +483,8 @@
   - `tray` takes an optional positional argument, `on` or `off`.
   - `restart` gains the choice `tray`. `restart all` gives the largest of the scheduler, dashboard and tray codes, the tray's being 0 when none is showing.
   - Showing the icon calls `tray_win.show(..., windowless=Path(sys.executable).name.lower() == "pythonw.exe")`.
-  - Starting the icon is `spawn_detached`, writing to the `tray` log file.
+  - Starting the icon is `spawn_detached`, its output going to `logs/tray.out`.
+  - When the old icon does not close in time, `restart tray` says so, starts none and returns 1.
 - [ ] **Step 4:** Run. Expected: PASS.
 - [ ] **Step 5:** Four checks, commit `feat: tray, tray on, tray off, and restart brings the icon back`.
 
@@ -471,11 +494,11 @@
 
 **Interfaces:**
 - Consumes: `tray.windowless_python`, `tray.run_value`, `tray.RunKey`.
-- Produces: `checks(..., run_key: tray.RunKey | None = None)`, with None meaning `WindowsRunKey()` on Windows. The signature reading in `_signature` becomes `_status(run, path) -> str | None`, shared by both lines.
+- Produces: `checks(..., run_key: tray.RunKey | None = None)`, with None meaning `WindowsRunKey()` on Windows. `signature_status` (Task 10) reads both signatures.
 
 - [ ] **Step 1: Write the failing tests** (`platform="win32"` with a fake `run` and a fake key, so they run everywhere):
   - `test_the_tray_python_line_is_ok_when_pythonw_is_signed`: the line is `Tray Python: pythonw.exe is signed`.
-  - `test_the_tray_python_line_warns_when_pythonw_is_missing_or_not_signed`: the line is `Tray Python: pythonw.exe is not signed (status: NotSigned); tray on will use python.exe and hide its window`, or for a missing file `Tray Python: there is no pythonw.exe beside this Python; tray on will use python.exe and hide its window`.
+  - `test_the_tray_python_line_warns_when_pythonw_is_missing_or_not_signed`: the line is `Tray Python: pythonw.exe is not signed (status: NotSigned); tray on will use python.exe, whose window shows for a moment at sign-in`, or for a missing file `Tray Python: there is no pythonw.exe beside this Python; tray on will use python.exe, whose window shows for a moment at sign-in`.
   - `test_the_sign_in_line_says_whether_the_icon_starts_at_sign_in`: ok with the value; when unset, ok with `Tray at sign-in: off (optional; turn it on with: python -m cats_eye tray on)`.
   - `test_the_sign_in_line_warns_when_it_starts_another_python_or_data_folder`: a value equal, ignoring case, to either the `pythonw` or the `python` form for this Python and folder is ok; anything else warns `Tray at sign-in: it starts another Python or data folder (<value>); point it here with: python -m cats_eye tray on`.
   - `test_the_sign_in_line_warns_when_a_policy_turns_sign_in_programs_off`: `policy_off()` True warns `Tray at sign-in: a policy stops programs from starting at sign-in; start the icon with: python -m cats_eye tray`.
@@ -503,9 +526,9 @@
 
 ### Task 13: Windows checks and pull request 2
 
-- [ ] **Step 1:** Push the branch. On hoonypc over SSH, fetch it into the test clone and run the whole suite. Expected: PASS, with the icon tests skipped. Run `doctor` there for section 7's item 1.
+- [ ] **Step 1:** Push the branch. On hoonypc over SSH, fetch it into the test clone and run the whole suite. Expected: PASS, with the taskbar test skipped. Run `doctor` there for section 7's item 1.
 - [ ] **Step 2:** Send the owner the hand-check list for hoonypc over remote desktop:
-  1. `doctor`, then `tray` by hand, then `tray on`.
+  1. `doctor`, then `tray` by hand (the terminal it is typed into must stay), then `tray on`.
   2. The icon's look and hover line.
   3. Double-click and the menu.
   4. `restart all` brings the icon back.
@@ -514,7 +537,7 @@
   7. The tab icon in the browser.
   
   Fix what fails, test first, before the next step.
-- [ ] **Step 3:** Open pull request 2, run `/crosscheck:review <PR#>`, triage, fix and push. The owner merges. Then branch clean-up.
+- [ ] **Step 3:** Open pull request 2, run `/peer-review <PR#>`, triage, fix and push. The owner merges. Then branch clean-up.
 - [ ] **Step 4:** workpc moves to main as one step (pull, install, `restart all`) at a quiet time. The owner runs the same list there. The release waits for it, and a failure is fixed in a follow-up pull request first.
 
 ## Part C: pull request 3, the documents (branch `stage-5-docs` from main)

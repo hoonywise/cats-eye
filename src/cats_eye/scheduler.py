@@ -110,6 +110,18 @@ def keepalive_is_missed(beat_at: datetime, now: datetime) -> bool:
     return abs(now - beat_at) >= KEEPALIVE_MISSED
 
 
+def keepalive_works(conn: sqlite3.Connection, now: datetime) -> bool:
+    """The keep-alive checked in within KEEPALIVE_MISSED (two passes; not dated ahead) and the
+    scheduler has not found it silent, so something will start the scheduler and the dashboard
+    again."""
+    beat = store.heartbeat(conn, "keeper")
+    return (
+        beat is not None
+        and not keepalive_is_missed(beat.beat_at, now)
+        and store.get_setting(conn, KEEPALIVE_PROBLEM) is None
+    )
+
+
 def keepalive_is_quiet(beat_at: datetime, now: datetime) -> bool:
     """True when the keep-alive's last heartbeat is KEEPALIVE_QUIET or more from now, before or
     after: one dated ahead was written before the clock was set back, so it says nothing about

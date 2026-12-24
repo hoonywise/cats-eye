@@ -299,3 +299,37 @@ def state_of(home: Path, job_key: str) -> str | None:
     finally:
         conn.close()
     return runs[0].state.value if runs else None
+
+
+class FakeRunKey:
+    """Stands in for the tray icon's value in the registry's `Run` key (see `tray.RunKey`).
+    `error` is raised by whatever reads it."""
+
+    def __init__(
+        self,
+        value: str | None = None,
+        *,
+        policy: bool | None = False,
+        off: bool = False,
+        error: Exception | None = None,
+    ) -> None:
+        self.value, self.policy, self.off, self.error = value, policy, off, error
+
+    def get(self) -> str | None:
+        if self.error is not None:
+            raise self.error
+        return self.value
+
+    def set(self, value: str) -> None:
+        raise AssertionError("doctor changes nothing")
+
+    def delete(self) -> bool:
+        raise AssertionError("doctor changes nothing")
+
+    def policy_off(self) -> bool | None:
+        if self.error is not None:
+            raise self.error
+        return self.policy
+
+    def switched_off(self) -> bool:
+        return self.off

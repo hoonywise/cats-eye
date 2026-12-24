@@ -13,6 +13,20 @@ The newest work comes first.
 - `tests/browser/test_sql_page.py::test_a_sql_export_cannot_wait_for_a_command` failed once in a full macOS run on 2026-12-17. It waits up to 5 s for the form's error message. It passed 5 times out of 5 alone and in the full rerun, and why it was slow is not known.
 - During stage 1, one GitHub Windows job failed once in a runner test that checks a killed process is gone at once. It could not be repeated in 40 tries on a Windows PC. Four such tests now wait up to 5 s, and the cause was never pinned down.
 
+## PR #21: the tray and tab icons (2026-12-24)
+
+- An icon started from an administrator's terminal runs as an administrator, also after `restart all` or `restart tray` there. A normal terminal then cannot close it: Windows refuses the message, and `tray off` and `restart` say it did not close and to close it from its own menu (`src/cats_eye/tray_win.py:317-342`, `src/cats_eye/cli.py:46`). Not tried with a real administrator icon. (Reviews of the tray window and the tray commands.)
+- An account has one sign-in value, named `cats-eye` (`src/cats_eye/cli.py:84-136`), so with two data folders only one icon starts at sign-in. (Review of the tray commands.)
+- `tray on` and `tray off` run at the same moment can each report success and leave the icon showing with no sign-in value (`src/cats_eye/cli.py:84-167`). (Peer review of PR #21, Codex.)
+- `tray on` in a session with no taskbar, such as SSH, says the icon is showing: its process runs, but nobody can see it (`src/cats_eye/cli.py:192-211`). The same words come when the taskbar has not taken the icon yet, right after sign-in or during a slow first read. (Review of the tray commands; peer review of PR #21, Codex.)
+- An icon started by hand in a virtual environment (`python -m cats_eye tray`, or `pythonw.exe`) keeps the folder it was typed in from being renamed or deleted, since the environment's small launcher stays in it. One started by `tray on` or `restart` does not (`src/cats_eye/tray.py:162-178`). (Review of doctor's tray lines.)
+- With `python.exe` in place of `pythonw.exe`, an icon that cannot start itself again without a window runs in the first process, and its console window stays open (`src/cats_eye/tray_win.py:392-407`). (Review of the tray window.)
+- When the `pythonw.exe` that the sign-in value names is no longer there, doctor still says the icon starts at each sign-in (`src/cats_eye/doctor.py:324-354`). The line above it does warn that there is no `pythonw.exe`. (Seen while fixing the peer review of PR #21.)
+- With a data folder on a network path (`\\server\share`), the icon would be grey: SQLite does not take the address that `Path.as_uri` makes of one (`src/cats_eye/db.py:155`). Not tried on Windows. The database's mode (WAL) does not work over a network anyway. (Review of the tray's decisions.)
+- With a job that repeats every minute, one look at the day takes seconds, so the icon waits up to about a minute between looks (`src/cats_eye/tray.py:100-103`). The slow plan itself is under PR #20 below. (Measured before the tray was built.)
+- At 16 pixels the red tab icon's ring is paler above and below the eye than the tray's, which is drawn to whole pixels (`src/cats_eye/dashboard/static/eye-bad.svg`). (Review of the tab icon.)
+- No test that the home page keeps the plain eye and the title "cats-eye" before its first answer (`src/cats_eye/dashboard/static/home.js:86-94`). (Review of the tab icon.)
+
 ## PR #20: the stage 1 re-check (2026-12-18)
 
 Found while fixing the stage 1 findings: by the review of each fix, by the final review of the whole pull request, and by CrossCheck's review of it. Each line ends with the fix or the review it came from.
@@ -62,8 +76,8 @@ Found while fixing the stage 1 findings: by the review of each fix, by the final
 - Two doctors run at the same moment can leave one's probe in the password store under the other's hash (`src/cats_eye/doctor.py:417-432`). The scheduler then says "cannot read the probe" until the next doctor sees the mismatch and writes a new probe, so it heals itself. (Review of the fix for stage 1 PR#1 #26.)
 - doctor's line for a scheduler answer about an earlier probe reads awkwardly: "read by the scheduler: not yet for the probe left now; its last answer, ok, was 5m ago, for an earlier one" (`src/cats_eye/doctor.py:458-465`). (Review of the fix for stage 1 PR#1 #27.)
 - doctor's Windows command-line splitter drops both quotes of a doubled quote inside quotes, where Windows keeps one (`src/cats_eye/doctor.py:186-223`). A Windows path cannot hold `"`, so no data folder is misread. (Review of the fix for stage 1 PR#1 #19.)
-- doctor counts `E:` and `E:\` as the same data folder (`src/cats_eye/doctor.py:245-246`). Harmless: the folder setup writes into the task is always a full path. (Review of the fix for stage 1 PR#1 #19.)
-- doctor's `_home_argument` takes the first `--home` in the keep-alive task's arguments, where argparse, which reads the task's command, takes the last (`src/cats_eye/doctor.py:226-237`). Only a task edited by hand to name two would be misread. (From CrossCheck on PR #20, #23.)
+- doctor counts `E:` and `E:\` as the same data folder (`tray.plain_folder`, `src/cats_eye/tray.py:181-184`). Harmless: the folder setup writes into the task is always a full path. (Review of the fix for stage 1 PR#1 #19.)
+- doctor's `home_argument` takes the first `--home` in the keep-alive task's arguments or the icon's sign-in value, where argparse, which reads the command, takes the last (`src/cats_eye/doctor.py:227-238`). Only one edited by hand to name two would be misread. (From CrossCheck on PR #20, #23.)
 - When the password store refuses a delete and then cannot be read back either, `secrets forget` says only "the password store failed: <kind>", and loses that the delete was refused (`src/cats_eye/secrets.py:67-70`, through `get` at `:45-50`). Wording. (Review of the fix for stage 1 PR#1 #41.)
 
 ### Processes, the runner and SQL
@@ -81,7 +95,7 @@ Found while fixing the stage 1 findings: by the review of each fix, by the final
 - `today._time_on` (`src/cats_eye/today.py:387-395`) repeats `today._moment` (`:525-528`), which could take its "yesterday" branch. (Review of the fix for stage 1 PR#3 #10.)
 - "Timed out or stopped", the tries whose exit code would be cats-eye's kill, is spelled in two places (`src/cats_eye/alerts.py:43`, `src/cats_eye/today.py:514`). (Review of the fix for stage 1 PR#3 #22; CrossCheck on PR #20, #43.)
 - `src/cats_eye/doctor.py:469-470` looks for "not checked yet" and "no probe yet", but neither reaches it: the scheduler never saves the first, and saves the second with no probe, which line 458 has already answered. (Review of the fix for stage 1 PR#1 #27; CrossCheck on PR #20, #40.)
-- `setup_cmd._windows_quoted`'s docstring could say that a Windows path never holds `"`, which is why only trailing backslashes are doubled (`src/cats_eye/setup_cmd.py:20-24`). (Review of the fix for stage 1 PR#1 #10.)
+- `setup_cmd.windows_quoted`'s docstring could say that a Windows path never holds `"`, which is why only trailing backslashes are doubled (`src/cats_eye/setup_cmd.py:20-24`). (Review of the fix for stage 1 PR#1 #10.)
 - `mail.send_test` loads the settings, then `_send_saved` loads them again (`src/cats_eye/mail.py:299-300`). (From CrossCheck on PR #20, #26.)
 - doctor reads the probe from the password store twice in a row, in `_current_probe` and again just after (`src/cats_eye/doctor.py:407`, `:444`). (From CrossCheck on PR #20, #38.)
 - The downtime email clamps the seconds between two moments itself instead of using `durations.between` (`src/cats_eye/alerts.py:156-158`). (From CrossCheck on PR #20, #39.)

@@ -8,7 +8,7 @@ import tomllib
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, tzinfo
-from pathlib import Path
+from pathlib import Path, PurePath
 
 from cats_eye import (
     __version__,
@@ -21,6 +21,7 @@ from cats_eye import (
     keeper,
     mail,
     paths,
+    proc,
     rules,
     runner,
     said,
@@ -31,6 +32,7 @@ from cats_eye import (
     store,
     stored_secrets,
     today,
+    tray,
 )
 from cats_eye.clock import Clock, SystemClock, local_zone, to_text
 from cats_eye.connections import KINDS
@@ -39,6 +41,9 @@ from cats_eye.model import JobsFile, Request, State
 STOP_WAIT_S = 60.0  # how long `restart` waits to see a scheduler that accepted it stop
 SAY_WAITING_AFTER_S = 3.0  # `restart` says it is waiting once it has waited this long
 DASHBOARD_STOP_WAIT_S = 15.0  # how long `restart dashboard` waits to see the dashboard stop
+TRAY_START_WAIT_S = 10.0  # how long a command waits to see the tray icon it started
+# why a tray icon that was asked to close may still be there, and what to do
+ICON_HELD = "It may have been started as an administrator: right-click it and close it there."
 
 
 def _scheduler(args: argparse.Namespace) -> int:
@@ -52,6 +57,162 @@ def _dashboard(args: argparse.Namespace) -> int:
     return process.run(
         paths.home(str(args.home) if args.home else None), args.clock, port=args.port
     )
+
+
+def _tray(args: argparse.Namespace) -> int:
+    """`tray` shows the icon until it is closed. `tray on` makes it start at each sign-in and
+    starts it now; `tray off` undoes both."""
+    if tray.PLATFORM != "win32":
+        return _windows_only()
+    if args.what == "on":
+        return _tray_on(args)
+    if args.what == "off":
+        return _tray_off(args)
+    # Imported here, and its names unknown to a type checker elsewhere: they exist on Windows only.
+    from cats_eye import tray_win
+
+    show = tray_win.show  # pyright: ignore[reportAttributeAccessIssue]
+    windowless = tray.is_windowless(Path(sys.executable))
+    return show(_home(args), args.clock, _zone(args), windowless=windowless)
+
+
+def _windows_only() -> int:
+    print("The tray icon is Windows only.")
+    return 1
+
+
+def _tray_on(args: argparse.Namespace) -> int:
+    """Save the command that starts the icon at each sign-in, then start the icon now when none is
+    showing."""
+    home = _home(args)
+    parts = tray.windows_parts(home)
+    python = tray.python_to_use(Path(sys.executable), parts.signed)
+    value = tray.run_value(python, home)
+    length = tray.run_length(value)
+    if length > tray.RUN_LIMIT:
+        print(
+            f"Not done: the command to start the icon at sign-in is {length} characters long, "
+            f"and Windows runs none longer than {tray.RUN_LIMIT}. Use a data folder or a Python "
+            "with a shorter path, or start the icon after each sign-in with: "
+            "python -m cats_eye tray"
+        )
+        return 1
+    replaced = _folder_of_another(_sign_in_value(parts), home)
+    try:
+        parts.key.set(value)
+    except OSError as error:
+        print(f"Not done: the sign-in value could not be saved: {_why(error)}.")
+        return 1
+    print("Saved, for the tray icon to start at each sign-in, as the value cats-eye in")
+    print(r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run:")
+    print(f"  {value}")
+    if replaced is not None:
+        print(f"It replaces the one for the data folder {replaced}.")
+    # `tray off` for another data folder than this one would leave the value.
+    given = f"--home {setup_cmd.windows_quoted(str(home))} " if args.home else ""
+    print(f"To undo this, run: python -m cats_eye {given}tray off")
+    if not tray.is_windowless(python):
+        print(
+            "pythonw.exe is missing or not signed, so the tray starts through python.exe: a "
+            "window shows for a moment at sign-in."
+        )
+    policy = parts.key.policy_off()
+    if policy:
+        print(
+            "A policy keeps programs from starting at sign-in on this PC, so start the icon "
+            "after each sign-in with: python -m cats_eye tray"
+        )
+    code = 0
+    if parts.showing():
+        print("The tray icon is already showing.")
+    else:
+        code = _start_icon(parts, python, home, "The tray icon is showing.")
+    if not policy and parts.key.switched_off():
+        # Only said: that switch is Windows' own, and the choice was the user's.
+        print(
+            "It is switched off in Windows' Startup apps, so it will not start at sign-in until "
+            "you switch it on in Settings > Apps > Startup."
+        )
+    return code
+
+
+def _tray_off(args: argparse.Namespace) -> int:
+    """Remove the value that starts the icon at sign-in, unless it starts another data folder's,
+    and close the icon of this session. Each is done whatever became of the other."""
+    home = _home(args)
+    parts = tray.windows_parts(home)
+    code = 0
+    try:
+        other = _folder_of_another(parts.key.get(), home)
+        if other is not None:
+            print(
+                f"The sign-in value starts the icon of another data folder ({other}), so it was "
+                "left. To remove it, run: python -m cats_eye "
+                f"--home {setup_cmd.windows_quoted(other)} tray off"
+            )
+        elif parts.key.delete():
+            print("The sign-in value is removed: the tray icon no longer starts at sign-in.")
+        else:
+            print("The tray icon was not set to start at sign-in.")
+    except OSError as error:
+        print(f"The sign-in value could not be removed: {_why(error)}.")
+        code = 1
+    if not parts.showing():
+        print("No tray icon was showing in this session.")
+    elif _icon_closes(parts):
+        print("The tray icon is closed.")
+    else:
+        print(f"The tray icon did not close. {ICON_HELD}")
+        code = 1
+    return code
+
+
+def _sign_in_value(parts: tray.WindowsParts) -> str | None:
+    """The saved command that starts an icon at sign-in; None too when it cannot be read."""
+    try:
+        return parts.key.get()
+    except OSError:
+        return None
+
+
+def _folder_of_another(value: str | None, home: Path) -> str | None:
+    """The data folder whose icon a sign-in value starts, when that is not `home`'s; None too for
+    a value that no data folder can be read from."""
+    folder = doctor.home_argument(value) if value is not None else None
+    if folder is None or '"' in folder or doctor.same_folder(folder, str(home)):
+        return None
+    return folder
+
+
+def _icon_closes(parts: tray.WindowsParts) -> bool:
+    """Ask a showing icon to close; False when it still shows after `close`'s wait."""
+    return parts.close() or not parts.showing()  # it may have been closed by hand just before
+
+
+def _start_icon(parts: tray.WindowsParts, python: PurePath, home: Path, done: str) -> int:
+    """Start the icon and print `done` once it is showing, else that it did not start; the
+    command's exit code."""
+    why = ""
+    try:
+        parts.start(tray.command(python, home))
+    except OSError as error:
+        why = f": {_why(error)}"
+    except proc.CannotStart as error:
+        why = f": {error}"
+    else:
+        began = time.monotonic()
+        while time.monotonic() - began < TRAY_START_WAIT_S:
+            if parts.showing():
+                print(done)
+                return 0
+            time.sleep(0.1)
+    logs = paths.logs_dir(home)
+    print(f"The tray icon did not start{why}. See {logs / 'tray.out'} and {logs / 'tray.log'}.")
+    return 1
+
+
+def _why(error: OSError) -> str:
+    return error.strerror or type(error).__name__
 
 
 def _keeper(args: argparse.Namespace) -> int:
@@ -118,9 +279,7 @@ def _dashboard_port(args: argparse.Namespace) -> int:
 
 def _where_the_dashboard_is(conn: sqlite3.Connection, now: datetime) -> str:
     saved = dashboard.port_of(conn)
-    beat = store.heartbeat(conn, "dashboard")
-    running = beat is not None and scheduler.heartbeat_is_fresh(beat.beat_at, now)
-    serving = dashboard.serving_port(conn) if running else None
+    serving = dashboard.running_port(conn, now)
     if serving is None or serving == saved:
         return f"The dashboard is at {dashboard.address(saved)}"
     return (
@@ -577,17 +736,6 @@ def _stop(args: argparse.Namespace) -> int:
     return _control(args, "stop")
 
 
-def _keep_alive_works(conn: sqlite3.Connection, now: datetime) -> bool:
-    """The keep-alive checked in within scheduler.KEEPALIVE_MISSED (two passes; not dated ahead) and
-    the scheduler has not found it silent, so something will start the scheduler again."""
-    beat = store.heartbeat(conn, "keeper")
-    return (
-        beat is not None
-        and not scheduler.keepalive_is_missed(beat.beat_at, now)
-        and store.get_setting(conn, scheduler.KEEPALIVE_PROBLEM) is None
-    )
-
-
 def _same_process(a: store.Heartbeat, b: store.Heartbeat) -> bool:
     return (a.pid, a.started_at) == (b.pid, b.started_at)
 
@@ -628,13 +776,21 @@ def _still_running(conn: sqlite3.Connection, before: store.Heartbeat | None) -> 
 
 
 def _restart(args: argparse.Namespace) -> int:
-    """`restart [scheduler|dashboard|all]`; `restart` alone is the scheduler. `all` does the
-    scheduler, then the dashboard, and gives the larger exit code."""
+    """`restart [scheduler|dashboard|tray|all]`; `restart` alone is the scheduler. `all` does the
+    scheduler, then the dashboard, then the tray icon when one is showing, whatever became of the
+    ones before, and gives the largest exit code. An error in the first two, such as a
+    database they cannot open, comes out after the icon's part, which needs none."""
     if args.what == "dashboard":
         return _restart_dashboard(args)
+    if args.what == "tray":
+        return _restart_tray(args)
     if args.what == "all":
-        scheduler_code = _restart_scheduler(args)
-        return max(scheduler_code, _restart_dashboard(args))
+        try:
+            code = max(_restart_scheduler(args), _restart_dashboard(args))
+        except Exception:
+            _restart_any_icon(args)
+            raise
+        return max(code, _restart_any_icon(args))
     return _restart_scheduler(args)
 
 
@@ -653,7 +809,7 @@ def _restart_scheduler(args: argparse.Namespace) -> int:
     Done only once the scheduler is seen to stop (`_still_running`): a scheduler running an older
     version accepts the request but has no way to stop, so it is named, with what to do."""
     with _database(args) as conn:
-        works = _keep_alive_works(conn, args.clock.now())
+        works = scheduler.keepalive_works(conn, args.clock.now())
         if not works and not args.force:
             return _refused_with_no_keep_alive("scheduler")
         request = Request("shutdown")
@@ -693,7 +849,7 @@ def _restart_dashboard(args: argparse.Namespace) -> int:
     stands in its place (the keep-alive started a new one); otherwise END_ASKED is unset, so it
     cannot end the dashboard at some later moment, and the process is named."""
     with _database(args) as conn:
-        works = _keep_alive_works(conn, args.clock.now())
+        works = scheduler.keepalive_works(conn, args.clock.now())
         if not works and not args.force:
             return _refused_with_no_keep_alive("dashboard")
         seen = store.heartbeat(conn, "dashboard")
@@ -737,6 +893,45 @@ def _dashboard_stopped(conn: sqlite3.Connection, seen: store.Heartbeat) -> bool:
         time.sleep(ask.ASK_EVERY_S)
 
 
+def _restart_tray(args: argparse.Namespace) -> int:
+    """Close the tray icon of this session and start it again. No keep-alive has a part in it, so
+    --force means nothing here."""
+    if tray.PLATFORM != "win32":
+        return _windows_only()
+    code = _restart_showing_icon(args)
+    if code is None:
+        print(
+            "Not done: no tray icon is showing in this session. "
+            "Start it with: python -m cats_eye tray"
+        )
+        return 1
+    return code
+
+
+def _restart_any_icon(args: argparse.Namespace) -> int:
+    """`restart all`'s part for the tray icon: 0, with nothing said, when there is none."""
+    return (_restart_showing_icon(args) or 0) if tray.PLATFORM == "win32" else 0
+
+
+def _restart_showing_icon(args: argparse.Namespace) -> int | None:
+    """Close the icon of this session and start it again, with the Python it starts with at
+    sign-in when that is one of this environment's and still there, else the one `tray on` would
+    choose. The exit code; None, with nothing said, when no icon is showing."""
+    home = _home(args)
+    parts = tray.windows_parts(home)
+    if not parts.showing():
+        return None
+    executable = Path(sys.executable)
+    # Chosen before the icon closes, since reading a signature can take seconds.
+    python = tray.python_named(_sign_in_value(parts), executable, home)
+    if python is None or not Path(python).is_file():
+        python = tray.python_to_use(executable, parts.signed)
+    if not _icon_closes(parts):
+        print(f"Not done: the tray icon did not close, so none was started. {ICON_HELD}")
+        return 1
+    return _start_icon(parts, python, home, "The tray icon was closed and started again.")
+
+
 def _skip(args: argparse.Namespace) -> int:
     return _control(args, "skip")
 
@@ -770,6 +965,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--port", type=_port, help="listen on this port for this run only (it is not saved)"
     )
     dashboard_parser.set_defaults(func=_dashboard)
+    tray_parser = commands.add_parser("tray", help="show the Windows tray icon until it is closed")
+    tray_parser.add_argument(
+        "what",
+        nargs="?",
+        choices=("on", "off"),
+        help="on: start it at each sign-in, and now; off: no longer, and close it",
+    )
+    tray_parser.set_defaults(func=_tray)
     port = commands.add_parser("port", help="show the dashboard's address, or change its port")
     port.add_argument("number", nargs="?", type=_port, help="the port to use from its next start")
     port.set_defaults(func=_dashboard_port)
@@ -915,17 +1118,21 @@ def build_parser() -> argparse.ArgumentParser:
     move.add_argument("--from", dest="from_", metavar="HH:MM", help="which of today's runs")
     move.set_defaults(func=_move)
     restart = commands.add_parser(
-        "restart", help="stop the scheduler or the dashboard; the keep-alive starts it again"
+        "restart",
+        help="stop the scheduler or the dashboard, for the keep-alive to start again, or "
+        "restart the tray icon",
     )
     restart.add_argument(
         "what",
         nargs="?",
-        choices=("scheduler", "dashboard", "all"),
+        choices=("scheduler", "dashboard", "tray", "all"),
         default="scheduler",
-        help="what to restart (default: the scheduler)",
+        help="what to restart (default: the scheduler); all takes the tray icon when it shows",
     )
     restart.add_argument(
-        "--force", action="store_true", help="stop it even when no keep-alive would start it again"
+        "--force",
+        action="store_true",
+        help="stop the scheduler or the dashboard even when no keep-alive would start it again",
     )
     restart.set_defaults(func=_restart)
     return parser
