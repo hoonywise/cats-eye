@@ -310,9 +310,10 @@ class FakeRunKey:
         value: str | None = None,
         *,
         policy: bool | None = False,
+        off: bool = False,
         error: Exception | None = None,
     ) -> None:
-        self.value, self.policy, self.error = value, policy, error
+        self.value, self.policy, self.off, self.error = value, policy, off, error
 
     def get(self) -> str | None:
         if self.error is not None:
@@ -329,3 +330,6 @@ class FakeRunKey:
         if self.error is not None:
             raise self.error
         return self.policy
+
+    def switched_off(self) -> bool:
+        return self.off

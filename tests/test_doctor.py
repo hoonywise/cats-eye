@@ -693,6 +693,32 @@ def test_the_sign_in_line_warns_when_a_policy_turns_sign_in_programs_off(  # typ
     )
 
 
+def test_the_sign_in_line_warns_when_the_start_is_switched_off_in_windows(  # type: ignore[no-untyped-def]
+    home: Path, fake_keyring, pythons: Path
+) -> None:
+    value = tray.run_value(pythons / "pythonw.exe", home)
+    assert tray_lines(home, FakeRunKey(value, off=True))["Tray at sign-in"] == doctor.Result(
+        "warn",
+        "Tray at sign-in: it is switched off in Windows' Startup apps; "
+        "switch it on in Settings > Apps > Startup",
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "policy", "said"),
+    [
+        (None, False, "off (optional"),
+        ("another program", False, "it starts another Python or data folder"),
+        (None, True, "a policy stops programs"),
+    ],
+)
+def test_a_start_switched_off_in_windows_is_said_of_this_icon_s_value_only(  # type: ignore[no-untyped-def]
+    value: str | None, policy: bool, said: str, home: Path, fake_keyring, pythons: Path
+) -> None:
+    line = tray_lines(home, FakeRunKey(value, policy=policy, off=True))["Tray at sign-in"]
+    assert line.text.startswith(f"Tray at sign-in: {said}")
+
+
 def test_a_policy_that_could_not_be_read_says_nothing(  # type: ignore[no-untyped-def]
     home: Path, fake_keyring, pythons: Path
 ) -> None:

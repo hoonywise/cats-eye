@@ -111,15 +111,24 @@ def _tray_on(args: argparse.Namespace) -> int:
             "pythonw.exe is missing or not signed, so the tray starts through python.exe: a "
             "window shows for a moment at sign-in."
         )
-    if parts.key.policy_off():
+    policy = parts.key.policy_off()
+    if policy:
         print(
             "A policy keeps programs from starting at sign-in on this PC, so start the icon "
             "after each sign-in with: python -m cats_eye tray"
         )
+    code = 0
     if parts.showing():
         print("The tray icon is already showing.")
-        return 0
-    return _start_icon(parts, python, home, "The tray icon is showing.")
+    else:
+        code = _start_icon(parts, python, home, "The tray icon is showing.")
+    if not policy and parts.key.switched_off():
+        # Only said: that switch is Windows' own, and the choice was the user's.
+        print(
+            "It is switched off in Windows' Startup apps, so it will not start at sign-in until "
+            "you switch it on in Settings > Apps > Startup."
+        )
+    return code
 
 
 def _tray_off(args: argparse.Namespace) -> int:

@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
@@ -379,6 +379,51 @@ def test_a_policy_in_either_place_turns_it_off(
             "DisableCurrentUserRun",
         )
     }
+
+
+APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+
+
+def test_a_start_switched_off_in_windows_startup_apps_is_seen():
+    """Windows' own values are 12 bytes: 02 first for a start that is on, 03 or 01 for one that is
+    switched off, then the moment it was."""
+    import winreg
+
+    name = f"cats-eye-test-{uuid.uuid4()}"
+    key = tray_win.WindowsRunKey(name)
+    assert key.switched_off() is False  # no value: it was never touched there
+    try:
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER, APPROVED, access=winreg.KEY_SET_VALUE
+        ) as approved:
+            for kind, data, off in (
+                (winreg.REG_BINARY, bytes([3, *range(11)]), True),
+                (winreg.REG_BINARY, bytes([2, *range(11)]), False),
+                (winreg.REG_BINARY, bytes([1, *range(11)]), True),
+                (winreg.REG_BINARY, b"", False),
+                (winreg.REG_DWORD, 3, False),
+                (winreg.REG_SZ, "3", False),
+            ):
+                winreg.SetValueEx(approved, name, 0, kind, data)
+                assert key.switched_off() is off, (kind, data)
+    finally:
+        with (
+            suppress(FileNotFoundError),
+            winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, APPROVED, access=winreg.KEY_SET_VALUE
+            ) as approved,
+        ):
+            winreg.DeleteValue(approved, name)
+
+
+def test_a_startup_apps_value_that_cannot_be_read_counts_as_on(monkeypatch: pytest.MonkeyPatch):
+    import winreg
+
+    def refused(root: int, path: str) -> Any:
+        raise PermissionError("made up")
+
+    monkeypatch.setattr(winreg, "OpenKey", refused)
+    assert tray_win.WindowsRunKey().switched_off() is False
 
 
 class FakeKey:

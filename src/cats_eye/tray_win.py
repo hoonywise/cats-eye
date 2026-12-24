@@ -673,6 +673,7 @@ if sys.platform == "win32":
 
         _RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
         _POLICY = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
+        _APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 
         def __init__(self, name: str = "cats-eye") -> None:
             self._name = name
@@ -708,6 +709,18 @@ if sys.platform == "win32":
             if True in answers:
                 return True
             return None if answers == [None, None] else False
+
+        def switched_off(self) -> bool:
+            """Whether Windows keeps the value from starting since it was switched off in Startup
+            apps. Windows says so in a value of the same name, which it does not document: its
+            first byte was seen to be 2 for a start that is on, and 3 or 1 for one that is off.
+            So an odd one is off, and anything else is on. It is only read, never changed."""
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self._APPROVED) as key:
+                    said, kind = winreg.QueryValueEx(key, self._name)
+            except OSError:
+                return False
+            return kind == winreg.REG_BINARY and bool(said) and said[0] % 2 == 1
 
         def _policy_of(self, root: int) -> bool | None:
             try:

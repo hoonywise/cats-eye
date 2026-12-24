@@ -98,7 +98,7 @@ What the owner sees:
 **Commands (Windows):**
 
 - `python -m cats_eye tray` shows the icon in this session until it is closed. A second one in the same session for the same data folder does nothing and says so.
-- `python -m cats_eye tray on` makes the icon start at every sign-in, then starts it now if it is not running. It writes one value, named `cats-eye`, under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`: the full path of this environment's `pythonw.exe` (the windowless Python next to `sys.executable`), then `-m cats_eye --home "<data folder>" tray`. The data folder is always written, so the icon reads the same data whatever the environment says at sign-in. It prints what it wrote.
+- `python -m cats_eye tray on` makes the icon start at every sign-in, then starts it now if it is not running. It writes one value, named `cats-eye`, under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`: the full path of this environment's `pythonw.exe` (the windowless Python next to `sys.executable`), then `-m cats_eye --home "<data folder>" tray`. The data folder is always written, so the icon reads the same data whatever the environment says at sign-in. It prints what it wrote. When the start was switched off in Windows' Startup apps, it says so and leaves that switch alone.
 - **When `pythonw.exe` is missing or not signed** (doctor's check, 5.3), `tray on` writes `python.exe` instead and says so; the icon then starts itself again with no window and lets its console close, so only a brief flash shows at sign-in. A terminal it was typed into is not its own, and stays. A blocked start is reported to IT on a locked-down PC, so the setup guide's order is: `doctor` first (it checks the signature without running anything), then `tray` once by hand, then `tray on`.
 - `python -m cats_eye tray off` removes that value and closes the icon running in this session.
 - `python -m cats_eye restart all` also closes the icon running in this session and starts it again, when one is running. `restart tray` does only that. So the workpc update step (pull, install, `restart all`) brings the icon onto the new code too.
@@ -136,7 +136,7 @@ What the owner sees:
 On Windows, two new lines:
 
 - **Tray Python:** `pythonw.exe` next to this Python exists and is signed, checked as `python.exe` is. Missing or not signed is a warning, not a failure: the tray icon is optional.
-- **Tray at sign-in:** whether the `Run` value is set. When set, a warning if it names another Python or another data folder than this one. A warning too when a policy switches off the account's `Run` list (the "Do not process the run list" policy, read from the registry where it can be read); the line then says to start the icon with `tray` by hand.
+- **Tray at sign-in:** whether the `Run` value is set. When set, a warning if it names another Python or another data folder than this one. A warning too when a policy switches off the account's `Run` list (the "Do not process the run list" policy, read from the registry where it can be read); the line then says to start the icon with `tray` by hand. And a warning when the start was switched off in Windows' Startup apps (Settings or Task Manager), which leaves the `Run` value there; the line says where to switch it on.
 
 ### 5.4 The re-check of the stage 1 findings
 

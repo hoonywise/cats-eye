@@ -215,6 +215,11 @@ class RunKey(Protocol):
         """Whether a policy keeps `Run` values from starting; None when it could not be read."""
         ...
 
+    def switched_off(self) -> bool:
+        """Whether the value's start was switched off in Windows' Startup apps (in Settings or
+        Task Manager), which leaves the value there; False too when that could not be read."""
+        ...
+
 
 @dataclass(frozen=True)
 class WindowsParts:

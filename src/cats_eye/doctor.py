@@ -350,6 +350,13 @@ def _tray_at_sign_in(home: Path, run_key: tray.RunKey | None) -> list[Result]:
                 "point it here with: python -m cats_eye tray on"
             )
         ]
+    if key.switched_off():
+        return [
+            _warn(
+                f"{label}: it is switched off in Windows' Startup apps; "
+                "switch it on in Settings > Apps > Startup"
+            )
+        ]
     return [_ok(f"{label}: the icon starts at each sign-in")]
 
 

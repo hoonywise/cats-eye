@@ -31,6 +31,7 @@ class Windows:
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.value: str | None = None
         self.policy: bool | None = False
+        self.off = False  # the start is switched off in Windows' Startup apps
         self.registry_fails: OSError | None = None
         self.icon = False  # one is showing
         self.icon_shows = True  # one that is started shows
@@ -73,6 +74,9 @@ class Windows:
 
     def policy_off(self) -> bool | None:
         return self.policy
+
+    def switched_off(self) -> bool:
+        return self.off
 
     def _registry(self) -> None:
         if self.registry_fails is not None:
@@ -221,6 +225,33 @@ def test_tray_on_says_when_a_policy_keeps_programs_from_starting_at_sign_in(
     assert windows.done == ["saved", "started"]
     windows.policy = None  # it could not be read: nothing is said of what is not known
     assert "A policy keeps" not in run_cli(home, "tray", "on")[1]
+
+
+SWITCHED_OFF = (
+    "It is switched off in Windows' Startup apps, so it will not start at sign-in until you "
+    "switch it on in Settings > Apps > Startup.\n"
+)
+
+
+@pytest.mark.parametrize("icon", [False, True])
+def test_tray_on_says_when_the_start_is_switched_off_in_windows(
+    icon: bool, home: Path, windows: Windows
+):
+    windows.off = True
+    windows.icon = icon
+    code, out = run_cli(home, "tray", "on")
+    shown = "The tray icon is already showing.\n" if icon else "The tray icon is showing.\n"
+    assert (code, out) == (0, saved_words(tray.run_value(PYTHONW, home)) + shown + SWITCHED_OFF)
+    assert windows.done == (["saved"] if icon else ["saved", "started"])
+
+
+def test_tray_on_does_not_send_to_startup_apps_when_a_policy_is_what_stops_the_start(
+    home: Path, windows: Windows
+):
+    windows.off = windows.policy = True
+    code, out = run_cli(home, "tray", "on")
+    assert code == 0 and "A policy keeps" in out
+    assert SWITCHED_OFF not in out
 
 
 @pytest.mark.parametrize("length", [260, 261])
