@@ -24,11 +24,18 @@ _COMMAND = re.compile(r"(?:\S*[\\/])?pythonw?(?:\.exe)?\s+-m\s+cats_eye(?:\s+(?P
 _OURS = re.compile(r"cats_eye|-m\s+cats-eye")
 
 # A launcher as a program that a line starts, with the folder it is in before it or not: first in
-# the line, or after a `;`, `|`, `&&` or PowerShell's `&`.
+# the line, or after a `;`, `|`, `&&` or PowerShell's `&`. Only a path in quotes can hold a space.
+_LAUNCHER_NAME = r"(?:cats-eye|pip[\d.]*)(?:\.exe)?"
 _LAUNCHER = re.compile(
-    r"(?:^|[;&|])\s*[\"']?(?:\S*[\\/])?(?:cats-eye|pip[\d.]*)(?:\.exe)?[\"']?(?:\s|$)",
+    r"(?:^|[;&|])\s*(?:"
+    rf"(?P<quote>[\"'])(?:(?:(?!(?P=quote)).)*[\\/])?{_LAUNCHER_NAME}(?P=quote)"
+    rf"|(?:[^\s\"']*[\\/])?{_LAUNCHER_NAME}(?:\s|$)"
+    r")",
     re.IGNORECASE,
 )
+
+# An argument with the same quote at both ends.
+_QUOTED = re.compile(r"^([\"'])(.*)\1$")
 
 
 def _code_lines(document: str) -> list[tuple[str, str]]:
@@ -49,6 +56,12 @@ def _code_lines(document: str) -> list[tuple[str, str]]:
     return lines
 
 
+def _arguments(text: str) -> list[str]:
+    """The arguments of a command, as PowerShell gives them to the program: without the quotes
+    around one. A backslash is only a letter there, as in `"C:\\work\\local.db"`."""
+    return [_QUOTED.sub(r"\2", argument) for argument in shlex.split(text, posix=False)]
+
+
 @pytest.mark.parametrize("document", DOCUMENTS)
 def test_every_documented_command_parses(document: str, capsys: pytest.CaptureFixture[str]):
     commands = [(where, line) for where, line in _code_lines(document) if _OURS.search(line)]
@@ -60,7 +73,7 @@ def test_every_documented_command_parses(document: str, capsys: pytest.CaptureFi
             wrong.append(f"{where}: {line}\n  it is not in the form python -m cats_eye ...")
             continue
         try:
-            cli.build_parser().parse_args(shlex.split(command["rest"] or "", posix=False))
+            cli.build_parser().parse_args(_arguments(command["rest"] or ""))
         except SystemExit as stop:
             if stop.code != 0:  # `--version` and `--help` end with 0
                 said = capsys.readouterr().err.strip().splitlines()[-1]
@@ -90,6 +103,10 @@ def test_the_documents_never_name_a_launcher(document: str):
         ("echo y | pip uninstall cats-eye", True),
         (r"& .\.venv\Scripts\pip.exe install cats-eye", True),
         (r'& ".\.venv\Scripts\pip.exe" install cats-eye', True),
+        (r'& "C:\Program Files\Python313\Scripts\pip.exe" install x', True),
+        (r"cd x; & 'C:\Program Files\Python313\Scripts\pip' install x", True),
+        (r'& "C:\Program Files\Python313\python.exe" -m pip install x', False),
+        (r'& "C:\pip tools\python.exe" -m pip install x', False),
         (r".\.venv\Scripts\python -m pip install cats-eye", False),
         (r".\.venv\Scripts\python -m cats_eye doctor", False),
         ('Stop-ScheduledTask -TaskName "cats-eye keep-alive"', False),
@@ -111,3 +128,16 @@ def test_a_launcher_is_told_from_python(line: str, is_one: bool):
 )
 def test_a_line_meant_to_start_cats_eye_is_seen(line: str, is_one: bool):
     assert bool(_OURS.search(line)) is is_one
+
+
+@pytest.mark.parametrize(
+    ("text", "arguments"),
+    [
+        ('tray "on"', ["tray", "on"]),
+        ("tray 'on'", ["tray", "on"]),
+        (r'--home "D:\cats-eye data" doctor', ["--home", r"D:\cats-eye data", "doctor"]),
+        ("""run-now "it's" """, ["run-now", "it's"]),
+    ],
+)
+def test_the_quotes_around_an_argument_are_not_part_of_it(text: str, arguments: list[str]):
+    assert _arguments(text) == arguments
