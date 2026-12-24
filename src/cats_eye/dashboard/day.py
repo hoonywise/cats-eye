@@ -11,6 +11,7 @@ import bisect
 import sqlite3
 from collections import Counter
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, tzinfo
 from typing import Any
 
@@ -77,6 +78,26 @@ class NoSuchDay(ValueError):
     """A day after today, or before the oldest day kept. Its text is a sentence to show."""
 
 
+@dataclass(frozen=True)
+class Glance:
+    """What the home page's header says of today: the eye, its words and the summary."""
+
+    eye: str
+    words: str
+    summary: str
+
+
+def glance(conn: sqlite3.Connection, now: datetime, tz: tzinfo) -> Glance:
+    """Today's eye, words and summary, the same as today's `document` has, without making the
+    rest of it. Read at one moment (`store.one_reading`)."""
+    with store.one_reading(conn):
+        state = store.load_state(conn, now)
+        shown = today.shown(conn, now, tz, state=state)
+        carried = today.carried_over(conn, now, tz)
+        eye, summary = _eye_and_summary(conn, now, tz, shown, state, carried)
+    return Glance(eye, _EYE_WORDS[eye], summary)
+
+
 def document(
     conn: sqlite3.Connection,
     now: datetime,
@@ -122,7 +143,6 @@ def _document(
         state = None
         jobs = store.jobs(conn)
     shown = today.shown(conn, now, tz, shown_day, state=state)
-    running, waiting = today.counts(state.runs) if state is not None else (0, 0)
     names = {key: job.name for key, job in jobs.items()}
     shared = store.shared(conn)
 
@@ -148,7 +168,7 @@ def _document(
     ]
 
     carried = today.carried_over(conn, now, tz) if is_today else []
-    eye = _eye(conn, now, shown, state, is_today, running + waiting, bool(carried))
+    eye, summary = _eye_and_summary(conn, now, tz, shown, state, carried)
     notices = today.header(conn, now, tz, carried=carried)[1:]
     if shown.plan_failed:
         notices.append(today.PLAN_FAILED)
@@ -165,7 +185,7 @@ def _document(
         "today": this_day.isoformat(),
         "eye": eye,
         "eye_words": _EYE_WORDS[eye],
-        "summary": _summary(shown, is_today, running, waiting, tz),
+        "summary": summary,
         "notices": notices,
         "now_label": f"now, {show_time(now, tz)}" if is_today else None,
         "ranges": _ranges(shown_day, tz, moments),
@@ -447,6 +467,22 @@ def _hour(moment: datetime, tz: tzinfo) -> str:
 
 def _day(shown_day: date) -> dict[str, str]:
     return {"day": shown_day.isoformat(), "title": show_day(shown_day)}
+
+
+def _eye_and_summary(
+    conn: sqlite3.Connection,
+    now: datetime,
+    tz: tzinfo,
+    shown: today.Shown,
+    state: State | None,
+    carried: list[tuple[Run, str]],
+) -> tuple[str, str]:
+    """The eye and the summary of the day `shown`. `state` is today's, and None for an earlier
+    day; `carried` is what `today.carried_over` found, none for an earlier day."""
+    is_today = state is not None
+    running, waiting = today.counts(state.runs) if state is not None else (0, 0)
+    eye = _eye(conn, now, shown, state, is_today, running + waiting, bool(carried))
+    return eye, _summary(shown, is_today, running, waiting, tz)
 
 
 def _summary(shown: today.Shown, is_today: bool, running: int, waiting: int, tz: tzinfo) -> str:

@@ -220,6 +220,77 @@ def test_a_run_due_yesterday_and_missed_today_turns_todays_eye_red(home):
     assert "Nightly export (due yesterday) was missed." in doc["notices"]
 
 
+def all_passed(home, *, beat_at=None):
+    """ "Build" ran at 8:00 and succeeded; the scheduler last beat at `beat_at`, else just now."""
+    w = World(job("build", start=at("08:00")), start=local(7))
+    w.to(local(8, 10))
+    w.finish("build")
+    conn = saved(home, w)
+    beat_at = beat_at or local(9, 29, 30)
+    store.beat(conn, "scheduler", 1, beat_at, started_at=beat_at)
+    return conn, local(9, 30)
+
+
+def stale_scheduler(home):
+    return all_passed(home, beat_at=local(8, 30))
+
+
+def failed_today(home):
+    w = World(job("refresh", start=at("08:45")), start=local(8))
+    w.to(local(9))
+    w.finish("refresh", exit_code=3)  # no tries left: failed
+    conn = saved(home, w)
+    store.beat(conn, "scheduler", 1, local(9, 29, 30), started_at=local(9, 29, 30))
+    return conn, local(9, 30)
+
+
+def one_running(home):
+    w = World(job("build", start=at("09:00")), start=local(8))
+    w.to(local(9, 1))
+    conn = saved(home, w)
+    store.beat(conn, "scheduler", 1, local(9, 29, 30), started_at=local(9, 29, 30))
+    return conn, local(9, 30)
+
+
+def carried_from_yesterday(home):
+    return overnight_failure(home), local(8)
+
+
+@pytest.mark.parametrize(
+    ("set_up", "eye"),
+    [
+        (stale_scheduler, "bad"),
+        (failed_today, "bad"),
+        (one_running, "busy"),
+        (all_passed, "good"),
+        (carried_from_yesterday, "bad"),
+    ],
+)
+def test_glance_says_what_the_home_header_says(home, set_up, eye):
+    conn, now = set_up(home)
+    g = day.glance(conn, now, LA)
+    assert not conn.in_transaction
+    doc = day.document(conn, now, LA)
+    assert g.eye == eye
+    assert (g.eye, g.words, g.summary) == (doc["eye"], doc["eye_words"], doc["summary"])
+
+
+def test_a_glance_is_one_reading_of_the_database(home, monkeypatch):
+    conn = morning_in_the_database(home)
+    store.beat(conn, "scheduler", 1, local(9, 29, 30), started_at=local(9, 29, 30))
+    before = day.glance(conn, local(9, 30), LA)
+    real = today.shown
+
+    def refresh_ends_first(*args, **kwargs):
+        # Refresh fails after the glance loaded the state: read apart, the eye would turn red.
+        ended_elsewhere(home, "refresh", local(9, 30), exit_code=3)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(today, "shown", refresh_ends_first)
+    assert before.eye == "busy"
+    assert day.glance(conn, local(9, 30), LA) == before
+
+
 def test_the_eye_is_red_while_a_run_tries_again(home):
     w = World(job("build", start=at("08:00"), tries=1, retry_wait_s=600), start=local(7))
     w.to(local(8, 10))

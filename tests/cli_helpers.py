@@ -129,14 +129,14 @@ def morning_in_the_database(home: Path) -> sqlite3.Connection:
     return saved(home, morning(), dict(USUAL))
 
 
-def ended_elsewhere(home: Path, job_key: str, now: datetime) -> None:
-    """The job's running try ends with exit code 0, written through a connection of its own as its
+def ended_elsewhere(home: Path, job_key: str, now: datetime, *, exit_code: int = 0) -> None:
+    """The job's running try ends with `exit_code`, written through a connection of its own as its
     runner writes it: the try's end and the run's new state in one write. The database must exist
     already."""
     with contextlib.closing(db.connect(home)) as other, db.transaction(other):
         (run,) = [r for r in store.recent_runs(other, job_key, 10) if r.state is RunState.RUNNING]
         job = store.get_job(other, job_key)
         assert job is not None
-        ended = rules.finish_try(run, job, now, exit_code=0)
-        store.end_try(other, store.tries(other, run.id)[-1].id, now, 0, ended.state.value)
+        ended = rules.finish_try(run, job, now, exit_code=exit_code)
+        store.end_try(other, store.tries(other, run.id)[-1].id, now, exit_code, ended.state.value)
         assert store.save_run(other, ended, only_if_try=run.tries_used)
