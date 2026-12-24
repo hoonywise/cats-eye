@@ -14,20 +14,24 @@ def pixels(look: str, size: int) -> bytes:
     body, pupil = _bgr(_BODY[look]), _bgr(_PUPIL)
     ring = 0
     if look == "bad":
-        # The ring and the gap inside it, each `ring` thick, take their room from the eye. They
-        # and the eye's half height are whole pixels, so that a small icon keeps a clear gap.
+        # The ring and the gap inside it, each `ring` whole pixels thick, take their room from
+        # the eye.
         ring = max(1, round(size / 18))
     across = size / 2 - 2 * ring
     down = across * _TALL
+    whole = round(down)  # sizes the bad look's pupil, which the snapping below must not shrink
     if ring:
-        down = round(down)
+        # Top and bottom of the eye and the ring go on pixel edges, which in an icon of odd size
+        # are half a pixel off the whole numbers, so that a small icon keeps a clear gap.
+        edge = size % 2 / 2
+        down = round(down - edge) + edge
     # the pupil's half width and half height, by the header's sizes in its eye 28 wide
     half = {
         "good": (across * 2 / 14, across * 6.5 / 14),  # a slit
         "busy": (across * 4.5 / 14, across * 4.5 / 14),
         # wider for its eye than the header's: the eye is smaller here, and this pupil must
         # still be clearly the widest of the three
-        "bad": (down * 0.86, down * 0.86),
+        "bad": (whole * 0.86, whole * 0.86),
         "none": None,
     }[look]
 

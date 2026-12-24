@@ -8,7 +8,7 @@ import pytest
 from cats_eye import tray_art
 
 LOOKS = ("good", "busy", "bad", "none")
-SIZES = (16, 20, 24, 32, 48)
+SIZES = (16, 17, 20, 24, 28, 32, 40, 48)
 BODY = {"good": "#0aac23", "busy": "#fbb315", "bad": "#dc3c3d", "none": "#666666"}
 PUPIL = "#0b0b0b"
 CLEAR = bytes(4)
