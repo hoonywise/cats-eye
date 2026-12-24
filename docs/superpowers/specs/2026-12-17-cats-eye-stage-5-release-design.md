@@ -127,7 +127,7 @@ What the owner sees:
 ### 5.2 The tab icon
 
 - On the home page, each time the header eye is drawn, the tab's icon becomes the same eye: one small SVG per look (good, busy, bad, none), made to match the header's colours and pupils.
-- The tab title becomes "cats-eye · " + the eye's words, for example "cats-eye · needs attention". When the dashboard does not answer, it is "cats-eye · not answering", not the full error sentence.
+- The tab title becomes "cats-eye · " + the eye's words, for example "cats-eye · needs attention". When the dashboard does not answer, it is "cats-eye · not answering", not the full error sentence. When it answers with a reason instead of a day, such as a day no longer kept, the tab has the grey eye and the plain title "cats-eye".
 - It follows the header exactly, so an earlier day shown on the page shows that day's eye, as the header does.
 - Other pages keep the plain eye and the title they have.
 

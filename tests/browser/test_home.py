@@ -413,6 +413,8 @@ def test_a_day_that_is_not_kept_is_said_and_the_page_stays_usable(served, page, 
     url, _, _ = served
     page.goto(url + "/?day=2026-09-01")
     expect(page.locator("#notices")).to_have_text("That day is no longer kept.")
+    expect(page.locator("#tab-icon")).to_have_attribute("href", ends("eye-none.svg"))
+    expect(page).to_have_title("cats-eye")  # the dashboard did answer
     page.locator("#today").click()
     expect(page.locator(".ce-row[data-job=refresh] .ce-lab")).to_have_text(
         "● running, ends about 10:02 AM"
@@ -947,9 +949,16 @@ def test_the_tab_icon_is_written_only_when_the_look_changes(served, page, let_go
     assert page.evaluate("window.writes") == 1
 
 
-@pytest.mark.parametrize("failure", ["no answer", "an error"])
-def test_the_tab_says_not_answering_when_the_dashboard_stops(
-    served, page, page_errors, let_go, failure
+@pytest.mark.parametrize(
+    ("failure", "title"),
+    [
+        ("no answer", "cats-eye · not answering"),
+        ("not the dashboard's answer", "cats-eye · not answering"),
+        ("a reason", "cats-eye"),
+    ],
+)
+def test_the_tab_says_not_answering_only_when_the_dashboard_did_not_answer(
+    served, page, page_errors, let_go, failure, title
 ):
     url, _, _ = served
     page.goto(url)
@@ -959,12 +968,14 @@ def test_the_tab_says_not_answering_when_the_dashboard_stops(
     def refused(route):
         if failure == "no answer":
             route.abort()
-        else:
+        elif failure == "a reason":
             route.fulfill(status=500, json={"error": "Something went wrong."})
+        else:
+            route.fulfill(status=502, body="Bad gateway")
 
     page.route("**/api/day", refused)
     expect(icon).to_have_attribute("href", ends("eye-none.svg"), timeout=6000)
-    expect(page).to_have_title("cats-eye · not answering")
+    expect(page).to_have_title(title)
     page.unroute("**/api/day")
     expect(icon).to_have_attribute("href", ends("eye-busy.svg"), timeout=6000)
     expect(page).to_have_title("cats-eye · running or waiting")
