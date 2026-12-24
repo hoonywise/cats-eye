@@ -108,7 +108,9 @@ def _tray_on(args: argparse.Namespace) -> int:
     print(f"  {value}")
     if replaced is not None:
         print(f"It replaces the one for the data folder {replaced}.")
-    print("To undo this, run: python -m cats_eye tray off")
+    # `tray off` for another data folder than this one would leave the value.
+    given = f"--home {setup_cmd.windows_quoted(str(home))} " if args.home else ""
+    print(f"To undo this, run: python -m cats_eye {given}tray off")
     if not tray.is_windowless(python):
         print(
             "pythonw.exe is missing or not signed, so the tray starts through python.exe: a "

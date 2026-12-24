@@ -165,11 +165,12 @@ def test_tray_takes_on_or_off_only(home: Path, capsys: pytest.CaptureFixture[str
 
 
 def saved_words(value: str, replaced: str = "") -> str:
+    folder = doctor.home_argument(value)  # given with --home, as `run_cli` does
     return (
         "Saved, for the tray icon to start at each sign-in, as the value cats-eye in\n"
         r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run:"
         f"\n  {value}\n{replaced}"
-        "To undo this, run: python -m cats_eye tray off\n"
+        f'To undo this, run: python -m cats_eye --home "{folder}" tray off\n'
     )
 
 
@@ -280,6 +281,23 @@ def test_tray_on_saves_no_value_that_windows_would_not_run(
     )
     assert windows.value == "as it was"
     assert windows.done == []
+
+
+@pytest.mark.parametrize("home_given", [True, False])
+def test_what_tray_on_says_undoes_it_does(
+    home_given: bool, home: Path, windows: Windows, capsys: pytest.CaptureFixture[str]
+):
+    """Typed as it is told, also when the data folder was given with --home: a `tray off` for
+    another folder would leave the value."""
+    if home_given:
+        home = home.parent / "given home"  # not the one CATS_EYE_HOME names
+    assert cli.main([*(["--home", str(home)] if home_given else []), "tray", "on"]) == 0
+    assert windows.value == tray.run_value(PYTHONW, home)
+    (undo,) = [line for line in capsys.readouterr().out.splitlines() if "To undo" in line]
+    words = doctor.split_windows_command_line(undo.partition("run: ")[2])
+    assert words[:3] == ["python", "-m", "cats_eye"]
+    assert cli.main(words[3:]) == 0
+    assert (windows.value, windows.icon) == (None, False)
 
 
 def test_tray_on_says_when_it_replaces_the_value_of_another_data_folder(
