@@ -385,18 +385,24 @@ if sys.platform == "win32":
 
         The one started never starts another. Its console has no window, and the mark in its
         environment tells it even if some Windows should say otherwise."""
-        command = [sys.executable, "-m", "cats_eye", "--home", str(home), "tray"]
+        command = tray.command(Path(sys.executable), home)
         out = paths.logs_dir(home) / "tray.out"
         os.environ[_STARTED_AGAIN] = "1"
         try:
             out.parent.mkdir(parents=True, exist_ok=True)
-            proc.spawn_detached(command, out)
+            spawned = proc.spawn_detached(command, out)
         except (proc.CannotStart, OSError):
             log = logs.setup(home, "tray")
             log.exception("could not start again without a window, so the icon shows from here")
             return False
         finally:
             del os.environ[_STARTED_AGAIN]
+        if not spawned.left_parent_group:
+            with logs.scoped(home, "tray") as log:
+                log.warning(
+                    "the icon started again (process %d) could not leave this one's group",
+                    spawned.pid,
+                )
         return True
 
     def _make_icon(look: str, size: int) -> int:
@@ -444,6 +450,8 @@ if sys.platform == "win32":
             self._reason: str | None = None  # why the data could not be read, as last logged
             self._icons: dict[tuple[str, int], int] = {}  # made so far, by look and size
             self._taken: bool | None = None  # whether the taskbar has the icon, as last logged
+            # the look, size and hover line the taskbar has; None when it may not have them
+            self._held: tuple[str, int, str] | None = None
             self._menu_open = False
             self._ending = threading.Event()  # the reading thread stops
             self._gone = threading.Event()  # the icon and its window are no more
@@ -557,19 +565,29 @@ if sys.platform == "win32":
         def _put(self, window: int) -> None:
             """Make the taskbar show the latest reading. When it does not have the icon, since it
             was not ready or Explorer has started again, the icon is added; when it does not take
-            it, that is tried again every ADD_EVERY_S."""
+            it, that is tried again every ADD_EVERY_S.
+
+            A picture and a hover line that it has are not sent again, since that can make a hover
+            line on the screen blink. What is sent then changes nothing, and fails when the icon
+            is gone."""
             shown = self._shown
             if shown is None:
                 return  # none yet, rather than a grey one: that says the data cannot be read
             size = self._size(window)
             data = self._data(window)
-            data.uFlags = _NIF_MESSAGE | _NIF_ICON | _NIF_TIP
             data.uCallbackMessage = _ICON
             data.hIcon = self._icon(shown.look, size)
             data.szTip = shown.tip
+            everything = _NIF_MESSAGE | _NIF_ICON | _NIF_TIP
+            wanted = (shown.look, size, shown.tip)
             # Changing it is tried even when the last try to add it failed: a taskbar that was
             # slow to answer can have added it all the same, and would refuse a second one.
-            taken = self._tell_taskbar(_NIM_MODIFY, data) or self._tell_taskbar(_NIM_ADD, data)
+            data.uFlags = _NIF_MESSAGE if wanted == self._held else everything
+            taken = self._tell_taskbar(_NIM_MODIFY, data)
+            if not taken:
+                data.uFlags = everything
+                taken = self._tell_taskbar(_NIM_ADD, data)
+            self._held = wanted if taken else None
             if taken:
                 _user32.KillTimer(window, _ADD_AGAIN)
             else:

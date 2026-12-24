@@ -131,9 +131,7 @@ def _dashboard_port(args: argparse.Namespace) -> int:
 
 def _where_the_dashboard_is(conn: sqlite3.Connection, now: datetime) -> str:
     saved = dashboard.port_of(conn)
-    beat = store.heartbeat(conn, "dashboard")
-    running = beat is not None and scheduler.heartbeat_is_fresh(beat.beat_at, now)
-    serving = dashboard.serving_port(conn) if running else None
+    serving = dashboard.running_port(conn, now)
     if serving is None or serving == saved:
         return f"The dashboard is at {dashboard.address(saved)}"
     return (

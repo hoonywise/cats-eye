@@ -252,6 +252,18 @@ def test_a_console_shared_with_a_terminal_is_not_its_own(attached, in_venv, own)
     assert tray.console_is_its_own(attached, 10, 9, in_venv=in_venv) is own
 
 
+def test_the_command_that_shows_the_icon_of_a_data_folder():
+    python = PureWindowsPath(r"C:\Program Files\Py\python.exe")
+    assert tray.command(python, PureWindowsPath("D:/")) == [
+        r"C:\Program Files\Py\python.exe",
+        "-m",
+        "cats_eye",
+        "--home",
+        "D:\\",
+        "tray",
+    ]
+
+
 def test_the_run_value_quotes_a_folder_with_spaces_and_a_drive_root():
     python = PureWindowsPath(r"C:\Program Files\Py\pythonw.exe")
     assert tray.run_value(python, PureWindowsPath(r"D:\cats eye")) == (

@@ -147,7 +147,8 @@ def connect(home: Path) -> sqlite3.Connection:
 
 def connect_to_read(home: Path) -> sqlite3.Connection:
     """The database opened read-only, for a part that only looks. It never makes the folder or
-    the database and never upgrades one: it raises NoDatabase, OlderDatabase or NewerDatabase."""
+    the database and never upgrades one: it raises NoDatabase, OlderDatabase or NewerDatabase.
+    SQLite may leave its own `-wal` and `-shm` files beside a database it only read."""
     file = paths.db_file(home)
     if not file.is_file():
         raise NoDatabase

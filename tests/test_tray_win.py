@@ -131,9 +131,9 @@ def with_database(home: Path) -> None:
 
 
 class Taskbar:
-    """Stands in for the taskbar: it holds one icon, as (hover line, size), and refuses what the
-    real one refuses. `up` False is a session whose Explorer is not running; `late` True, one so
-    busy that it adds an icon and Windows says it did not."""
+    """Stands in for the taskbar: it holds one icon, as (hover line, size), takes only what the
+    flags name, and refuses what the real one refuses. `up` False is a session whose Explorer is
+    not running; `late` True, one so busy that it adds an icon and Windows says it did not."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.up = True
@@ -141,19 +141,26 @@ class Taskbar:
         self.icon: tuple[str, int] | None = None
         self.handle = 0  # the picture it was last given
         self.told: list[int] = []
+        self.flags: list[int] = []  # what each of them named as given
         monkeypatch.setattr(tray_win._shell32, "Shell_NotifyIconW", self._notify)
 
     def _notify(self, action: int, given: Any) -> int:
         self.told.append(action)
         data = given._obj  # what `ctypes.byref` was given
+        self.flags.append(data.uFlags)
         there = self.icon is not None
         if not self.up or there != (action != tray_win._NIM_ADD):
             return 0
         if action == tray_win._NIM_DELETE:
             self.icon = None
             return 1
-        self.handle = data.hIcon
-        self.icon = (data.szTip, picture(data.hIcon)[0])
+        tip, size = self.icon or ("", 0)
+        if data.uFlags & tray_win._NIF_TIP:
+            tip = data.szTip
+        if data.uFlags & tray_win._NIF_ICON:
+            self.handle = data.hIcon
+            size = picture(data.hIcon)[0]
+        self.icon = (tip, size)
         return 0 if self.late and action == tray_win._NIM_ADD else 1
 
 
@@ -506,6 +513,32 @@ def test_an_icon_started_as_an_administrator_counts_as_showing(
         free(described)
 
 
+def test_an_icon_ended_by_an_error_logs_it_and_lets_another_start(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    taskbar = Taskbar(monkeypatch)
+    Reads(monkeypatch, GOOD)
+    raised: list[OSError] = []
+
+    def run() -> None:
+        try:
+            tray_win.show(home, SystemClock(), LA, windowless=True)
+        except OSError as error:
+            raised.append(error)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(tray_win._user32, "GetMessageW", lambda *args: -1)  # an error, it says
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(5)
+        assert not thread.is_alive()
+    assert len(raised) == 1
+    assert "ERROR ended by an error\nTraceback" in log_of(home)
+    assert tray_win.showing(home) is False
+    with an_icon_here(home):
+        wait_until(lambda: taskbar.icon)
+
+
 CTRL_C = """
 import ctypes, signal, subprocess, sys, time
 from pathlib import Path
@@ -517,7 +550,10 @@ ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)  # Ctrl+C may be off w
 signal.signal(signal.SIGINT, lambda *args: None)
 started = subprocess.Popen([sys.executable, "-m", "cats_eye", "--home", str(home), "tray"])
 try:
+    until = time.monotonic() + 10  # before this script's own time limit, so its `finally` runs
     while not tray_win._user32.FindWindowW("cats-eye-tray", tray.window_title(home)):
+        if time.monotonic() > until:
+            raise TimeoutError("the icon's window did not come")
         time.sleep(0.05)
     time.sleep(1)  # past the first read, so the window only waits
     began = time.monotonic()
@@ -653,6 +689,35 @@ def test_the_taskbar_holds_the_icon(home: Path):
         assert where.right > where.left and where.bottom > where.top
 
 
+@pytest.mark.skipif(not tray_win.taskbar_present(), reason="this session has no taskbar")
+def test_the_real_taskbar_tells_that_it_lost_the_icon(home: Path, monkeypatch: pytest.MonkeyPatch):
+    """It refuses a change of an icon it does not have even when that names nothing new, so the
+    icon is added again."""
+    real = tray_win._shell32.Shell_NotifyIconW
+    added: list[int] = []
+
+    def notify(action: int, given: Any) -> int:
+        taken = real(action, given)
+        if action == tray_win._NIM_ADD and taken:
+            added.append(given._obj.uFlags)
+        return taken
+
+    monkeypatch.setattr(tray_win._shell32, "Shell_NotifyIconW", notify)
+    reads = Reads(monkeypatch, GOOD)
+    with an_icon_here(home):
+        wait_until(lambda: rect_of(home))
+        reads.wait_for_more()
+        assert len(added) == 1  # nothing new, and no second one
+        gone = tray_win._NotifyIconData(
+            cbSize=ctypes.sizeof(tray_win._NotifyIconData),
+            hWnd=window_of(home),
+            uID=tray_win._ICON_ID,
+        )
+        assert real(tray_win._NIM_DELETE, ctypes.byref(gone))
+        wait_until(lambda: len(added) == 2)
+        wait_until(lambda: rect_of(home))
+
+
 def test_windows_does_not_stretch_what_the_icon_draws(home: Path):
     of_window = USER32.GetWindowDpiAwarenessContext
     of_window.argtypes, of_window.restype = (wintypes.HWND,), wintypes.HANDLE
@@ -748,8 +813,46 @@ def test_an_icon_that_cannot_be_changed_is_added_again(home: Path, monkeypatch: 
     Reads(monkeypatch, GOOD)
     with an_icon_here(home):
         wait_until(lambda: taskbar.icon)
+        there = taskbar.icon
         taskbar.icon = None  # gone, and nobody said so
         wait_until(lambda: taskbar.icon)
+        assert taskbar.icon == there  # with its picture and its hover line
+
+
+def test_a_reading_with_nothing_new_sends_no_picture_and_no_hover_line(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Sent again, they can make a hover line that is on the screen blink."""
+    taskbar = Taskbar(monkeypatch)
+    reads = Reads(monkeypatch, GOOD)
+    everything = tray_win._NIF_MESSAGE | tray_win._NIF_ICON | tray_win._NIF_TIP
+    with an_icon_here(home):
+        # At first two that name everything: a change, refused, and then the add. After that one
+        # for another look, and one for another hover line.
+        for look, tip, whole in (("good", GOOD.tip, 2), ("bad", GOOD.tip, 3), ("bad", "new", 4)):
+            reads.now = tray.Shown(look, tip, GOOD.address)
+            wait_until(lambda whole=whole: taskbar.flags.count(everything) == whole)
+            before = len(taskbar.flags)
+            reads.wait_for_more()
+            assert set(taskbar.flags[before:]) == {tray_win._NIF_MESSAGE}
+            size, pixels = picture(taskbar.handle)
+            assert pixels == tray_art.pixels(look, size)
+            assert taskbar.icon == (tip, size)
+
+
+def test_a_change_the_taskbar_did_not_take_is_sent_again(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(tray_win, "ADD_EVERY_S", 0.05)
+    taskbar = Taskbar(monkeypatch)
+    reads = Reads(monkeypatch, GOOD)
+    with an_icon_here(home):
+        wait_until(lambda: taskbar.icon)
+        taskbar.up = False  # it has the icon still, and answers nothing
+        reads.now = BUSY
+        wait_until(lambda: "the taskbar has not taken the icon" in log_of(home))
+        taskbar.up = True
+        wait_until(lambda: taskbar.icon and taskbar.icon[0] == BUSY.tip)
 
 
 def test_the_icon_is_drawn_again_when_the_screen_s_scaling_changes(
@@ -894,6 +997,33 @@ def test_the_icon_can_be_closed_while_its_menu_is_open(home: Path, monkeypatch: 
     assert opened == []
 
 
+def test_a_second_right_click_leaves_the_open_menu_there(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    with an_open_menu(home, monkeypatch) as (_, menus, opened):
+        post(home, tray_win._ICON, 1, 0x0205)
+        time.sleep(0.2)
+        assert len(menus) == 1
+        press(home, DOWN, ENTER)
+        wait_until(lambda: opened == [GOOD.address])
+    assert len(menus) == 1
+
+
+def test_a_new_taskbar_is_given_the_icon_while_the_menu_is_open(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    with an_open_menu(home, monkeypatch) as (taskbar, _, opened):
+        monkeypatch.setattr(tray, "wait_after", lambda took_s: 60)  # no read puts it back
+        time.sleep(0.2)
+        taskbar.icon = None
+        time.sleep(0.2)
+        assert taskbar.icon is None
+        post(home, tray_win._user32.RegisterWindowMessageW("TaskbarCreated"))
+        wait_until(lambda: taskbar.icon)
+        press(home, DOWN, ENTER)  # and the menu still answers
+        wait_until(lambda: opened == [GOOD.address])
+
+
 # ---------------------------------------------------------------- the log
 
 
@@ -950,6 +1080,7 @@ class Console:
         self.others: list[int] = []
         self.window: int | None = 77
         self.fails: Exception | None = None
+        self.left_group = True
         self.started: list[tuple[list[str], Path, str | None]] = []
         monkeypatch.setattr(tray_win._kernel32, "GetConsoleProcessList", self._attached)
         monkeypatch.setattr(tray_win._kernel32, "GetConsoleWindow", lambda: self.window)
@@ -965,7 +1096,7 @@ class Console:
         self.started.append((args, log, os.environ.get(tray_win._STARTED_AGAIN)))
         if self.fails is not None:
             raise self.fails
-        return proc.Spawned(4242, left_parent_group=True)
+        return proc.Spawned(4242, left_parent_group=self.left_group)
 
 
 def test_an_icon_with_a_console_of_its_own_starts_again_without_one(
@@ -976,8 +1107,19 @@ def test_an_icon_with_a_console_of_its_own_starts_again_without_one(
     command = [sys.executable, "-m", "cats_eye", "--home", str(home), "tray"]
     assert console.started == [(command, paths.logs_dir(home) / "tray.out", "1")]
     assert paths.logs_dir(home).is_dir()  # `spawn_detached` opens the file there
+    assert log_of(home) == ""
     assert tray_win._STARTED_AGAIN not in os.environ
     assert tray_win.showing(home) is False
+
+
+def test_an_icon_started_again_that_could_not_leave_the_group_is_logged(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    console = Console(monkeypatch)
+    console.left_group = False
+    show_that_returns(home)
+    assert len(console.started) == 1
+    assert "WARNING the icon started again (process 4242) could not leave" in log_of(home)
 
 
 def test_an_icon_with_a_console_of_its_own_says_when_one_is_showing(
@@ -1055,6 +1197,36 @@ def processes_of(home: Path) -> dict[int, int]:
     return {int(pid): int(parent) for pid, parent in pairs}
 
 
+def end_what_is_left(home: Path) -> None:
+    """End every process of this data folder's icons. When they cannot be listed that is printed,
+    not raised, so that a failure before this is the one told, and the process of the icon's
+    window is ended: while the window is there, its process id is the icon's and no other's."""
+    try:
+        left = list(processes_of(home))
+    except (AssertionError, OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"the icon's processes could not be listed: {error!r}")
+        owner = wintypes.DWORD()
+        window = tray_win._user32.FindWindowW("cats-eye-tray", tray.window_title(home))
+        USER32.GetWindowThreadProcessId(wintypes.HWND(window), ctypes.byref(owner))
+        left = [owner.value] if owner.value else []
+    for pid in left:
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, check=False)
+
+
+def test_an_icon_is_ended_even_when_its_processes_cannot_be_listed(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    def fails(home: Path) -> dict[int, int]:
+        raise subprocess.TimeoutExpired("powershell.exe", 30)
+
+    monkeypatch.setattr(sys.modules[__name__], "processes_of", fails)
+    with an_icon(home) as started:
+        window_of(home)
+        end_what_is_left(home)
+        exit_code(started)
+        assert tray_win.showing(home) is False
+
+
 def terminal_windows() -> set[int]:
     """Every console or terminal window to be seen in this session, a minimized one too."""
     found: set[int] = set()
@@ -1117,5 +1289,4 @@ def test_no_window_stays_for_an_icon_that_was_given_a_console(home: Path):
         tray_win.close(home)
         if first.poll() is None:
             first.kill()
-        for pid in processes_of(home):
-            subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, check=False)
+        end_what_is_left(home)

@@ -14,7 +14,7 @@ from datetime import datetime, tzinfo
 from pathlib import Path, PurePath
 from typing import Protocol
 
-from cats_eye import dashboard, db, scheduler, store
+from cats_eye import dashboard, db, store
 from cats_eye.dashboard import day
 
 TIP_LIMIT = 127  # the longest hover line Windows takes, in UTF-16 units
@@ -52,11 +52,8 @@ def read(home: Path, now: datetime, tz: tzinfo) -> Shown:
     try:
         with contextlib.closing(db.connect_to_read(home)) as conn, store.one_reading(conn):
             seen = day.glance(conn, now, tz)
-            beat = store.heartbeat(conn, "dashboard")
-            running = beat is not None and scheduler.heartbeat_is_fresh(beat.beat_at, now)
-            # a dashboard that died leaves its port behind: it counts only while one is running
-            serving = dashboard.serving_port(conn) if running else None
-            port = serving or dashboard.port_of(conn)
+            running = dashboard.is_running(conn, now)
+            port = dashboard.running_port(conn, now) or dashboard.port_of(conn)
         line = tip(seen.words, seen.summary, dashboard_running=running)
         return Shown(seen.eye, line, dashboard.address(port))
     except Exception as error:
@@ -107,9 +104,14 @@ def console_is_its_own(attached: Collection[int], pid: int, parent: int, *, in_v
     return bool(attached) and set(attached) <= own
 
 
+def command(python: PurePath, home: PurePath) -> list[str]:
+    """The program and its arguments that show the icon of a data folder."""
+    return [str(python), "-m", "cats_eye", "--home", str(home), "tray"]
+
+
 def run_value(python: PurePath, home: PurePath) -> str:
     """The command line saved in the `Run` key, which starts the icon at sign-in."""
-    return subprocess.list2cmdline([str(python), "-m", "cats_eye", "--home", str(home), "tray"])
+    return subprocess.list2cmdline(command(python, home))
 
 
 def windowless_python(executable: PurePath) -> PurePath:

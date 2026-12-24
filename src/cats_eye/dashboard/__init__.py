@@ -4,8 +4,9 @@ The rest of cats-eye imports this, so it imports nothing from Flask or Waitress:
 the dashboard must work without them (`process.run` imports them)."""
 
 import sqlite3
+from datetime import datetime
 
-from cats_eye import store
+from cats_eye import scheduler, store
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 2287
@@ -28,8 +29,20 @@ def port_of(conn: sqlite3.Connection) -> int:
 
 
 def serving_port(conn: sqlite3.Connection) -> int | None:
-    """The port the running dashboard opened; None when unset or not a port."""
+    """The port the last dashboard opened (see `running_port`); None when unset or not a port."""
     return _port(store.get_setting(conn, SERVING_PORT))
+
+
+def is_running(conn: sqlite3.Connection, now: datetime) -> bool:
+    """Whether a dashboard is running at `now`: its heartbeat is fresh."""
+    beat = store.heartbeat(conn, "dashboard")
+    return beat is not None and scheduler.heartbeat_is_fresh(beat.beat_at, now)
+
+
+def running_port(conn: sqlite3.Connection, now: datetime) -> int | None:
+    """`serving_port` while a dashboard is running, else None: one that died leaves its port
+    behind."""
+    return serving_port(conn) if is_running(conn, now) else None
 
 
 def _port(saved: str | None) -> int | None:
