@@ -16,11 +16,12 @@ from datetime import datetime, tzinfo
 from pathlib import Path, PurePath
 from typing import Protocol
 
-from cats_eye import dashboard, db, logs, paths, proc, store
+from cats_eye import dashboard, db, logs, paths, proc, scheduler, store
 from cats_eye.dashboard import day
 
 TIP_LIMIT = 127  # the longest hover line Windows takes, in UTF-16 units
-NOT_SERVING = "The dashboard is not running; the keep-alive starts it within 5 minutes."
+NOT_SERVING = "The dashboard is not running."
+STARTS_SOON = "The dashboard is not running; the keep-alive starts it within 5 minutes."
 RUN_LIMIT = 260  # the longest `Run` value that Windows runs, in UTF-16 units
 READ_EVERY_S = 5.0
 READ_SHARE = 10  # a wait is this many times as long as the read before it, up to:
@@ -38,15 +39,15 @@ class Shown:
     address: str
 
 
-def tip(words: str, summary: str, *, dashboard_running: bool) -> str:
-    """The hover line: the eye's words, the summary and, with no dashboard, NOT_SERVING, which
-    stays whole while what is before it is cut."""
+def tip(words: str, summary: str, *, dashboard_running: bool, keepalive_works: bool = False) -> str:
+    """The hover line: the eye's words, the summary and, with no dashboard, NOT_SERVING or, when a
+    keep-alive will start it, STARTS_SOON. That stays whole while what is before it is cut."""
     said = _one_line(f"cats-eye: {words}. {summary}")
     if dashboard_running:
         return _cut(said, TIP_LIMIT)
     if not said.endswith("."):
         said += "."
-    end = f" {NOT_SERVING}"
+    end = f" {STARTS_SOON if keepalive_works else NOT_SERVING}"
     return _cut(said, TIP_LIMIT - _units(end)) + end
 
 
@@ -57,8 +58,9 @@ def read(home: Path, now: datetime, tz: tzinfo) -> Shown:
         with contextlib.closing(db.connect_to_read(home)) as conn, store.one_reading(conn):
             seen = day.glance(conn, now, tz)
             running = dashboard.is_running(conn, now)
+            works = scheduler.keepalive_works(conn, now)
             port = dashboard.running_port(conn, now) or dashboard.port_of(conn)
-        line = tip(seen.words, seen.summary, dashboard_running=running)
+        line = tip(seen.words, seen.summary, dashboard_running=running, keepalive_works=works)
         return Shown(seen.eye, line, dashboard.address(port))
     except Exception as error:
         line = _one_line(f"cats-eye: cannot read its data: {_reason(error)}")

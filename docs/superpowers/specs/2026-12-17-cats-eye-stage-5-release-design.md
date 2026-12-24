@@ -108,7 +108,7 @@ What the owner sees:
 
 - **The icon** is the eye in the header's four looks: green with a slit pupil, amber with a round pupil, red with a large round pupil and a ring, grey with no pupil. Colour is never the only sign.
 - **Grey** means the icon could not read cats-eye's data. The hover line gives the reason, for example "cats-eye: cannot read its data: this database was made by a newer cats-eye".
-- **The hover line** is "cats-eye: " + the eye's words + ". " + the summary, cut to Windows' limit of 127 characters. When the dashboard is not running (its heartbeat is stale) the line ends with "The dashboard is not running; the keep-alive starts it within 5 minutes." in place of the summary's tail if needed.
+- **The hover line** is "cats-eye: " + the eye's words + ". " + the summary, cut to Windows' limit of 127 characters. When the dashboard is not running (its heartbeat is stale) the line ends with "The dashboard is not running; the keep-alive starts it within 5 minutes." in place of the summary's tail if needed; with no working keep-alive, by the rule `restart` uses, it ends with "The dashboard is not running." only.
 - It always shows today, whatever day an open page shows.
 
 **What it does.**

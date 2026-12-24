@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
-from cats_eye import dashboard, db, doctor, paths, proc, store, tray, tray_win
+from cats_eye import dashboard, db, doctor, paths, proc, scheduler, store, tray, tray_win
 from cats_eye.dashboard import day
 from tests.builders import LA, World, at, job, local
 from tests.cli_helpers import saved
@@ -48,10 +48,22 @@ def test_the_tip_is_the_eye_words_then_the_summary():
     assert said == "cats-eye: running or waiting. 1 running, all done by about 10:04"
 
 
-def test_the_tip_says_when_the_dashboard_is_not_running():
-    said = tray.tip("nothing needs attention", "nothing running", dashboard_running=False)
-    assert said == f"cats-eye: nothing needs attention. nothing running. {tray.NOT_SERVING}"
+@pytest.mark.parametrize(
+    ("works", "end"),
+    [
+        (True, "The dashboard is not running; the keep-alive starts it within 5 minutes."),
+        (False, "The dashboard is not running."),
+    ],
+)
+def test_the_tip_says_when_the_dashboard_is_not_running(works, end):
+    said = tray.tip(
+        "nothing needs attention", "nothing running", dashboard_running=False, keepalive_works=works
+    )
+    assert said == f"cats-eye: nothing needs attention. nothing running. {end}"
     assert units(said) <= tray.TIP_LIMIT
+    cut = tray.tip("needs attention", "x" * 200, dashboard_running=False, keepalive_works=works)
+    assert len(cut) == 127
+    assert cut.endswith(f"x… {end}")
 
 
 def test_a_long_tip_is_cut_to_127_characters():
@@ -59,15 +71,17 @@ def test_a_long_tip_is_cut_to_127_characters():
     assert len(up) == 127
     assert up.startswith("cats-eye: needs attention. x")
     assert up.endswith("x…")
-    down = tray.tip("needs attention", "x" * 200, dashboard_running=False)
-    assert len(down) == 127
-    assert down.endswith(f"x… {tray.NOT_SERVING}")
 
 
-@pytest.mark.parametrize("running", [True, False])
+@pytest.mark.parametrize(("running", "works"), [(True, False), (False, False), (False, True)])
 @pytest.mark.parametrize("shift", ["", "a"])
-def test_an_emoji_counts_as_two_and_is_never_cut_through(running, shift):
-    said = tray.tip("needs attention", shift + "\U0001f408" * 200, dashboard_running=running)
+def test_an_emoji_counts_as_two_and_is_never_cut_through(running, works, shift):
+    said = tray.tip(
+        "needs attention",
+        shift + "\U0001f408" * 200,
+        dashboard_running=running,
+        keepalive_works=works,
+    )
     said.encode("utf-16-le")  # half of a pair would not encode
     assert tray.TIP_LIMIT - 1 <= units(said) <= tray.TIP_LIMIT
     assert "\U0001f408…" in said
@@ -79,9 +93,9 @@ def test_a_tip_that_just_fits_is_not_cut():
     assert said == f"cats-eye: good. {summary}"
 
 
-@pytest.mark.parametrize("running", [True, False])
-def test_the_tip_is_never_too_long_whatever_it_is_given(running):
-    said = tray.tip("w" * 300, "s" * 300, dashboard_running=running)
+@pytest.mark.parametrize(("running", "works"), [(True, False), (False, False), (False, True)])
+def test_the_tip_is_never_too_long_whatever_it_is_given(running, works):
+    said = tray.tip("w" * 300, "s" * 300, dashboard_running=running, keepalive_works=works)
     assert units(said) <= tray.TIP_LIMIT
 
 
@@ -94,14 +108,36 @@ def test_read_opens_the_port_the_dashboard_opened(home):
     with_settings(home, saved_port=2287, serving=2290, beat_at=NOW)
     shown = tray.read(home, NOW, LA)
     assert shown.address == "http://127.0.0.1:2290"
-    assert tray.NOT_SERVING not in shown.tip
+    assert "The dashboard" not in shown.tip
 
 
 def test_read_takes_the_saved_port_when_the_dashboard_is_down(home):
     with_settings(home, saved_port=2291, serving=2290, beat_at=local(8))  # it died
     shown = tray.read(home, NOW, LA)
     assert shown.address == "http://127.0.0.1:2291"
-    assert shown.tip.endswith(tray.NOT_SERVING)
+    assert shown.tip.endswith(" The dashboard is not running.")
+
+
+@pytest.mark.parametrize(
+    ("beat_at", "problem", "works"),
+    [
+        (local(9, 27), None, True),
+        (None, None, False),  # there is no keep-alive on this PC
+        (local(9, 20), None, False),  # it has missed two passes
+        (local(9, 27), "the keep-alive has stopped checking in", False),
+    ],
+)
+def test_read_says_the_keep_alive_starts_the_dashboard_only_when_it_works(
+    home, beat_at, problem, works
+):
+    """By the same rule as `restart`, which is refused when nothing would start it again."""
+    with closing(db.connect(home)) as conn:
+        if beat_at is not None:
+            store.beat(conn, "keeper", 1, beat_at, started_at=beat_at)
+        store.set_setting(conn, scheduler.KEEPALIVE_PROBLEM, problem)
+    promise = "The dashboard is not running; the keep-alive starts it within 5 minutes."
+    end = promise if works else "The dashboard is not running."
+    assert tray.read(home, NOW, LA).tip.endswith(f" {end}")
 
 
 def test_read_falls_back_to_the_saved_port(home):

@@ -734,17 +734,6 @@ def _stop(args: argparse.Namespace) -> int:
     return _control(args, "stop")
 
 
-def _keep_alive_works(conn: sqlite3.Connection, now: datetime) -> bool:
-    """The keep-alive checked in within scheduler.KEEPALIVE_MISSED (two passes; not dated ahead) and
-    the scheduler has not found it silent, so something will start the scheduler again."""
-    beat = store.heartbeat(conn, "keeper")
-    return (
-        beat is not None
-        and not scheduler.keepalive_is_missed(beat.beat_at, now)
-        and store.get_setting(conn, scheduler.KEEPALIVE_PROBLEM) is None
-    )
-
-
 def _same_process(a: store.Heartbeat, b: store.Heartbeat) -> bool:
     return (a.pid, a.started_at) == (b.pid, b.started_at)
 
@@ -815,7 +804,7 @@ def _restart_scheduler(args: argparse.Namespace) -> int:
     Done only once the scheduler is seen to stop (`_still_running`): a scheduler running an older
     version accepts the request but has no way to stop, so it is named, with what to do."""
     with _database(args) as conn:
-        works = _keep_alive_works(conn, args.clock.now())
+        works = scheduler.keepalive_works(conn, args.clock.now())
         if not works and not args.force:
             return _refused_with_no_keep_alive("scheduler")
         request = Request("shutdown")
@@ -855,7 +844,7 @@ def _restart_dashboard(args: argparse.Namespace) -> int:
     stands in its place (the keep-alive started a new one); otherwise END_ASKED is unset, so it
     cannot end the dashboard at some later moment, and the process is named."""
     with _database(args) as conn:
-        works = _keep_alive_works(conn, args.clock.now())
+        works = scheduler.keepalive_works(conn, args.clock.now())
         if not works and not args.force:
             return _refused_with_no_keep_alive("dashboard")
         seen = store.heartbeat(conn, "dashboard")
