@@ -20,7 +20,7 @@ from tests.dash_helpers import served_from
 expect: Any = pytest.importorskip("playwright.sync_api").expect
 
 if TYPE_CHECKING:
-    from playwright.sync_api import Locator, Page, Response, Route
+    from playwright.sync_api import Locator, Page, Request, Response, Route
 
 NOT_ANSWERING = (
     "The dashboard is not answering. It may be restarting. This page will catch up by itself."
@@ -94,6 +94,18 @@ def set_when_given(given: dict[str, str | None], key: str) -> Callable[[dict[str
             doc[key] = given[key]
 
     return change
+
+
+def forgotten_once_it_reloads(page: "Page", boot: dict[str, str | None]) -> None:
+    """Stops saying that the dashboard started again as soon as the page asks to load anew. The
+    page it gets is that start's own page, so a day document that still said otherwise would
+    have it reload again and again."""
+
+    def forget(request: "Request") -> None:
+        if request.is_navigation_request():
+            boot["boot"] = None
+
+    page.on("request", forget)
 
 
 # ---------------------------------------------------------------- the dialog before a change
@@ -825,6 +837,7 @@ def test_the_page_reloads_itself_when_the_dashboard_has_restarted(served, page, 
     page.goto(url)
     expect(page.locator(".ce-row[data-job=build]")).to_have_count(1)
     page.evaluate("window.kept = true")
+    forgotten_once_it_reloads(page, boot)
     with page.expect_event("load", timeout=6000):
         boot["boot"] = "a later start"
     assert page.evaluate("window.kept") is None
@@ -869,6 +882,7 @@ def test_a_page_with_a_dialog_open_reloads_when_it_closes(served, page, let_go):
     boot["boot"] = "a later start"
     asks(page, 2)
     assert page.evaluate("window.kept") is True  # not while the dialog is open
+    forgotten_once_it_reloads(page, boot)
     with page.expect_event("load", timeout=6000):
         dialog.get_by_role("button", name="Cancel").click()
     assert page.evaluate("window.kept") is None
@@ -896,6 +910,7 @@ def test_a_page_left_open_across_a_restart_says_so_and_reloads(served, page, pag
     expect(dialog).to_contain_text(RESTARTED)
     expect(dialog.get_by_role("button", name="Do it")).to_be_hidden()
     page.evaluate("window.kept = true")
+    forgotten_once_it_reloads(page, boot)
     with page.expect_event("load", timeout=6000):
         dialog.get_by_role("button", name="Close").click()
     assert page.evaluate("window.kept") is None
