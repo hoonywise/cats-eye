@@ -110,6 +110,10 @@ def test_the_page_links_its_stylesheet_and_icon_and_both_are_served(home):
     assert 'href="/static/cats-eye.css"' in body and 'href="/static/eye.svg"' in body
     assert client.get("/static/cats-eye.css").status_code == 200
     assert client.get("/static/eye.svg").status_code == 200
+    for look in ("good", "busy", "bad", "none"):  # the home page's script puts these in its place
+        assert f'data-{look}="/static/eye-{look}.svg"' in body
+        answer = client.get(f"/static/eye-{look}.svg")
+        assert (answer.status_code, answer.mimetype) == (200, "image/svg+xml")
 
 
 def test_the_page_has_no_inline_script_or_style(home):

@@ -9,7 +9,11 @@
 <meta name="cats-eye-boot" content="{{ boot }}">
 <title>{% block title %}cats-eye{% endblock %}</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='cats-eye.css') }}">
-<link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='eye.svg') }}">
+<link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='eye.svg') }}" id="tab-icon"
+  data-good="{{ url_for('static', filename='eye-good.svg') }}"
+  data-busy="{{ url_for('static', filename='eye-busy.svg') }}"
+  data-bad="{{ url_for('static', filename='eye-bad.svg') }}"
+  data-none="{{ url_for('static', filename='eye-none.svg') }}">
 <script src="{{ url_for('static', filename='theme.js') }}"></script>
 {% block scripts %}{% endblock %}
 </head>

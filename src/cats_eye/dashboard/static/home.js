@@ -83,9 +83,20 @@ function rangeOf(doc) {
 
 // ---------------------------------------------------------------- the parts of the page
 
+// The tab's icon and title as the eye is: the icon's file for the state (the addresses are the
+// link's own data attributes), and the state's words, or "not answering" when there is none. The
+// icon is written only when it changes: some browsers fetch it again, or blink it, at each write.
+function drawTab(state, words) {
+  const icon = byId("tab-icon");
+  const look = icon.dataset[state ?? "none"];
+  if (icon.getAttribute("href") !== look) icon.setAttribute("href", look);
+  document.title = `cats-eye · ${state === null ? "not answering" : words}`;
+}
+
 // The eye in its state's colour and shape (none: grey, with no pupil), with its words as its
-// title, its label and the text after the brand name.
+// title, its label and the text after the brand name; and the browser tab's likewise.
 function drawEye(state, words) {
+  drawTab(state, words);
   const eye = byId("eye");
   eye.className = state === null ? "ce-eye" : `ce-eye ${state}`;
   eye.title = words;

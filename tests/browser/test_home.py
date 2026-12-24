@@ -881,6 +881,104 @@ def test_each_state_of_the_eye_has_a_pupil_of_its_own(served, page, page_errors)
     page_errors.clear()  # the refused requests, as the browser logs them
 
 
+# ---------------------------------------------------------------- the browser tab
+
+
+def ends(name: str) -> re.Pattern[str]:
+    """An address that ends in the file `name`."""
+    return re.compile(rf"/{re.escape(name)}$")
+
+
+@pytest.fixture
+def served_passed(home):
+    """A dashboard whose day has one run, which succeeded."""
+    w = World(job("build", start=at("05:30")), start=local(5))
+    w.to(local(6, 12))
+    w.finish("build")
+    w.to(local(9, 30))
+    saved(home, w).close()
+    with served_from(home) as served:
+        yield served
+
+
+@pytest.mark.parametrize(
+    ("dashboard", "look", "words"),
+    [
+        ("served", "busy", "running or waiting"),
+        ("served_looks", "bad", "needs attention"),
+        ("served_passed", "good", "nothing needs attention"),
+    ],
+)
+def test_the_tab_icon_and_title_follow_the_eye(request, page, dashboard, look, words):
+    url, _, _ = request.getfixturevalue(dashboard)
+    page.goto(url)
+    expect(page.locator("#tab-icon")).to_have_attribute("href", ends(f"eye-{look}.svg"))
+    expect(page).to_have_title(f"cats-eye · {words}")
+    address = page.locator("#tab-icon").get_attribute("href")
+    assert page.request.get(url + address).headers["content-type"].startswith("image/svg+xml")
+
+
+def test_the_tab_icon_is_written_only_when_the_look_changes(served, page, let_go):
+    url, _, _ = served
+    shown = {"eye": "busy", "words": "first"}
+
+    def rewritten(route):  # the document Python made, with the eye changed
+        doc = route.fetch().json()
+        doc["eye"], doc["eye_words"] = shown["eye"], shown["words"]
+        route.fulfill(json=doc)
+
+    page.route("**/api/day", rewritten)
+    page.goto(url)
+    expect(page).to_have_title("cats-eye · first")
+    page.evaluate(
+        """() => {
+            window.writes = 0;
+            const count = (changes) => { window.writes += changes.length; };
+            new MutationObserver(count).observe(document.getElementById("tab-icon"), {
+                attributes: true,
+            });
+        }"""
+    )
+    shown["words"] = "second"  # the header is drawn again, with the same look
+    expect(page).to_have_title("cats-eye · second", timeout=6000)
+    assert page.evaluate("window.writes") == 0
+    shown["eye"] = "good"
+    expect(page.locator("#tab-icon")).to_have_attribute("href", ends("eye-good.svg"), timeout=6000)
+    assert page.evaluate("window.writes") == 1
+
+
+@pytest.mark.parametrize("failure", ["no answer", "an error"])
+def test_the_tab_says_not_answering_when_the_dashboard_stops(
+    served, page, page_errors, let_go, failure
+):
+    url, _, _ = served
+    page.goto(url)
+    icon = page.locator("#tab-icon")
+    expect(icon).to_have_attribute("href", ends("eye-busy.svg"))
+
+    def refused(route):
+        if failure == "no answer":
+            route.abort()
+        else:
+            route.fulfill(status=500, json={"error": "Something went wrong."})
+
+    page.route("**/api/day", refused)
+    expect(icon).to_have_attribute("href", ends("eye-none.svg"), timeout=6000)
+    expect(page).to_have_title("cats-eye · not answering")
+    page.unroute("**/api/day")
+    expect(icon).to_have_attribute("href", ends("eye-busy.svg"), timeout=6000)
+    expect(page).to_have_title("cats-eye · running or waiting")
+    page_errors.clear()  # the refused requests, as Chromium logs them
+
+
+def test_other_pages_keep_the_plain_eye(served, page):
+    url, _, _ = served
+    page.goto(url + "/settings")
+    page.wait_for_load_state("networkidle")
+    expect(page.locator("#tab-icon")).to_have_attribute("href", ends("eye.svg"))
+    expect(page).to_have_title("Settings - cats-eye")
+
+
 # ---------------------------------------------------------------- the hours
 
 
