@@ -39,6 +39,12 @@ BUSY = tray.Shown("busy", "cats-eye: running or waiting. 1 running", "http://127
 # ---------------------------------------------------------------- helpers
 
 
+@pytest.fixture(autouse=True)
+def the_current_folder_is_put_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An icon changes the current folder of its process, which for one in a thread is this one."""
+    monkeypatch.chdir(Path.cwd())
+
+
 def start(home: Path) -> subprocess.Popen[str]:
     return subprocess.Popen(
         [sys.executable, "-m", "cats_eye", "--home", str(home), "tray"],
@@ -393,6 +399,71 @@ def test_an_icon_shows_and_closes(home: Path):
         assert exit_code(started) == 0
         assert tray_win.showing(home) is False
         assert printed(started) == ""
+
+
+@pytest.fixture
+def started_from(tmp_path: Path) -> Path:
+    folder = tmp_path / "started from"
+    folder.mkdir()
+    return folder
+
+
+def test_an_icon_lets_go_of_the_folder_it_was_started_from(
+    home: Path, started_from: Path, monkeypatch: pytest.MonkeyPatch
+):
+    taskbar = Taskbar(monkeypatch)
+    Reads(monkeypatch, GOOD)
+    monkeypatch.chdir(started_from)
+    with an_icon_here(home):
+        wait_until(lambda: taskbar.icon)
+        assert Path.cwd().samefile(home)
+        started_from.rmdir()  # Windows refuses while a process has it as its current folder
+
+
+def test_an_icon_shows_even_when_it_cannot_leave_its_folder(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+):
+    taskbar = Taskbar(monkeypatch)
+    Reads(monkeypatch, GOOD)
+
+    def refused(folder: object) -> None:
+        raise PermissionError("made-up refusal")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(os, "chdir", refused)
+        with an_icon_here(home):
+            wait_until(lambda: taskbar.icon)
+    said = log_of(home)
+    assert "WARNING the icon stays in the folder it was started from" in said
+    assert "made-up refusal" in said
+
+
+@pytest.mark.parametrize("given_a_console", [False, True], ids=["by tray on", "started again"])
+def test_a_folder_an_icon_was_started_from_can_be_removed_while_it_shows(
+    given_a_console: bool, home: Path, started_from: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Real processes: as `tray on` starts it from a terminal in that folder, and as an icon
+    given a console of its own starts itself again."""
+    with_database(home)
+    monkeypatch.chdir(started_from)
+    try:
+        if given_a_console:
+            first = subprocess.Popen(
+                [sys.executable, "-m", "cats_eye", "--home", str(home), "tray"],
+                creationflags=subprocess.CREATE_NEW_CONSOLE,
+            )
+            assert first.wait(timeout=10) == 0
+        else:
+            tray.start(tray.command(Path(sys.executable), home), home)
+        monkeypatch.chdir(home.parent)
+        window_of(home)
+        started_from.rmdir()
+        assert tray_win.showing(home)
+        assert tray_win.close(home) is True
+        wait_until(lambda: not processes_of(home))
+    finally:
+        tray_win.close(home)
+        end_what_is_left(home)
 
 
 def test_closing_with_no_icon_says_so(home: Path):
@@ -1083,6 +1154,7 @@ class Console:
         self.fails: Exception | None = None
         self.left_group = True
         self.started: list[tuple[list[str], Path, str | None]] = []
+        self.folders: list[Path | None] = []
         monkeypatch.setattr(tray_win._kernel32, "GetConsoleProcessList", self._attached)
         monkeypatch.setattr(tray_win._kernel32, "GetConsoleWindow", lambda: self.window)
         monkeypatch.setattr(proc, "spawn_detached", self._spawn)
@@ -1093,7 +1165,8 @@ class Console:
             room[: len(pids)] = pids
         return len(pids)
 
-    def _spawn(self, args: list[str], log: Path) -> proc.Spawned:
+    def _spawn(self, args: list[str], log: Path, *, cwd: Path | None) -> proc.Spawned:
+        self.folders.append(cwd)
         self.started.append((args, log, os.environ.get(tray_win._STARTED_AGAIN)))
         if self.fails is not None:
             raise self.fails
@@ -1108,6 +1181,7 @@ def test_an_icon_with_a_console_of_its_own_starts_again_without_one(
     command = [sys.executable, "-m", "cats_eye", "--home", str(home), "tray"]
     assert console.started == [(command, paths.logs_dir(home) / "tray.out", "1")]
     assert paths.logs_dir(home).is_dir()  # `spawn_detached` opens the file there
+    assert console.folders == [home]
     assert log_of(home) == ""
     assert tray_win._STARTED_AGAIN not in os.environ
     assert tray_win.showing(home) is False

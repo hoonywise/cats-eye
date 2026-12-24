@@ -522,6 +522,15 @@ def test_the_signature_status_of_a_file_is_the_word_windows_gives(
     assert r"-LiteralPath 'C:\the owner''s\pythonw.exe'" in command
 
 
+@pytest.mark.parametrize("quote", ["\u2018", "\u2019", "\u201a", "\u201b"])
+def test_a_curly_quote_in_a_path_is_doubled_for_powershell(quote: str) -> None:
+    # Windows PowerShell takes each of these as a single quote too, so one alone ends the text.
+    run = _windows_run()
+    doctor.signature_status(run, PureWindowsPath(rf"C:\O{quote}Brien\pythonw.exe"))
+    ((*_, command),) = run.calls  # type: ignore[attr-defined]
+    assert rf"-LiteralPath 'C:\O{quote}{quote}Brien\pythonw.exe'" in command
+
+
 @pytest.mark.parametrize(
     "error", [OSError("this program is blocked"), subprocess.TimeoutExpired("powershell.exe", 30)]
 )

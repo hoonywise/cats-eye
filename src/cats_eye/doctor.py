@@ -258,7 +258,8 @@ def _python() -> list[Result]:
 def _read_signature(run: Run, path: PurePath) -> tuple[str | None, str]:
     """The word that Windows PowerShell gives for a file's Authenticode signature, such as
     `Valid` or `NotSigned`; None, with the reason, when it could not be read."""
-    quoted = str(path).replace("'", "''")
+    # PowerShell takes the four curly quotes as single quotes too, so they are doubled as well.
+    quoted = re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", str(path))
     command = f"(Get-AuthenticodeSignature -LiteralPath '{quoted}').Status"
     powershell = _windows_program("WindowsPowerShell", "v1.0", "powershell.exe")
     try:

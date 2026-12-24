@@ -316,16 +316,25 @@ def test_a_started_icon_s_output_goes_to_its_file(home):
     assert not (paths.logs_dir(home) / "tray.log").exists()
 
 
+def test_what_is_started_is_started_in_the_data_folder(home):
+    # Else it would hold the folder it was started from for as long as it runs: in a virtual
+    # environment on Windows its launcher does, whatever the icon does itself.
+    tray.start([sys.executable, "-c", "import os; print(os.getcwd())"], home)
+    out = paths.logs_dir(home) / "tray.out"
+    wait_until(lambda: out.read_text().endswith("\n"))
+    assert Path(out.read_text().strip()).samefile(home)
+
+
 def test_an_icon_that_could_not_leave_the_group_is_logged(home, monkeypatch):
     started = []
 
-    def spawn(args, log):
-        started.append((args, log))
+    def spawn(args, log, *, cwd):
+        started.append((args, log, cwd))
         return proc.Spawned(4242, left_parent_group=False)
 
     monkeypatch.setattr(proc, "spawn_detached", spawn)
     tray.start(["made", "up"], home)
-    assert started == [(["made", "up"], paths.logs_dir(home) / "tray.out")]
+    assert started == [(["made", "up"], paths.logs_dir(home) / "tray.out", home)]
     log = (paths.logs_dir(home) / "tray.log").read_text(encoding="utf-8")
     assert "WARNING the icon started (process 4242) could not leave the group" in log
 

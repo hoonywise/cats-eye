@@ -294,6 +294,7 @@ if sys.platform == "win32":
         try:
             log = logs.setup(home, "tray")
             try:
+                _leave_folder(home, log)
                 log.info("started (process %d)", os.getpid())
                 _Icon(home, clock, tz, log).run()
                 log.info("closed")
@@ -303,6 +304,15 @@ if sys.platform == "win32":
         finally:
             lock.release()  # the last thing done: `close` takes it for the icon's end
         return 0
+
+    def _leave_folder(home: Path, log: logging.Logger) -> None:
+        """Make the data folder this process's current one. The icon runs for days, and Windows
+        lets no one rename or delete a process's current folder, such as the one it was started
+        from. When it cannot, the icon shows all the same."""
+        try:
+            os.chdir(home)
+        except OSError as error:
+            log.warning("the icon stays in the folder it was started from: %s", error)
 
     def showing(home: Path) -> bool:
         """Whether an icon of this data folder runs in this session, whether or not the taskbar

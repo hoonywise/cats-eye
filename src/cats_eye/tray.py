@@ -155,11 +155,15 @@ def python_named(value: str | None, executable: PurePath, home: PurePath) -> Pur
 
 
 def start(args: Sequence[str], home: Path) -> None:
-    """Start a `command` as a process of its own, what it prints added to `logs/tray.out`. Raises
-    OSError or `proc.CannotStart` when it cannot be started."""
+    """Start a `command` as a process of its own in the data folder, what it prints added to
+    `logs/tray.out`. Raises OSError or `proc.CannotStart` when it cannot be started.
+
+    Not in this process's current folder, which an icon would keep from being renamed or deleted
+    for as long as it runs: in a virtual environment on Windows the small launcher that the
+    command names stays in the folder it was started in."""
     out = paths.logs_dir(home) / "tray.out"
     out.parent.mkdir(parents=True, exist_ok=True)
-    spawned = proc.spawn_detached(args, out)
+    spawned = proc.spawn_detached(args, out, cwd=home)
     if not spawned.left_parent_group:
         with logs.scoped(home, "tray") as log:
             log.warning(
